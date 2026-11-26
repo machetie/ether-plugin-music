@@ -277,6 +277,8 @@ export interface PluginSettings {
   concertNewznabCategories: string;
   curatedSize: CuratedSize;
   enrichMusicBrainz: boolean;
+  /** Country charts to offer: names or ISO codes, "all" or "none". */
+  chartCountries: string;
 }
 
 export interface CanonicalTrack {

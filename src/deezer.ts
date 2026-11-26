@@ -156,6 +156,19 @@ export const PREFETCH_MAX_BATCH = 6;
 /** At most this many pages of one album's track listing are read (100 tracks each). */
 const MAX_TRACK_PAGES = 6;
 
+/** What is kept of a playlist: its card and up to 100 slimmed tracks. */
+function compactPlaylist(r: any): any {
+  return {
+    id: r?.id, title: r?.title, description: r?.description || "", nb_tracks: r?.nb_tracks, fans: r?.fans,
+    picture_xl: r?.picture_xl, picture_big: r?.picture_big, user: r?.creator ? { name: r.creator.name } : undefined,
+    tracks: Array.isArray(r?.tracks?.data) ? r.tracks.data.slice(0, 100).map((t: DeezerTrack) => slimTrack(t, true)) : [],
+  };
+}
+
+function compactChartPlaylists(r: any): any {
+  return { data: Array.isArray(r?.data) ? r.data.map((p: any) => ({ id: p.id, title: p.title, nb_tracks: p.nb_tracks, fans: p.fans, picture_xl: p.picture_xl, picture_big: p.picture_big, user: p.user ? { name: p.user.name } : undefined })) : [] };
+}
+
 export class DeezerClient {
   private env: HostEnv;
   private cache: KVCache;
@@ -510,27 +523,53 @@ export class DeezerClient {
       `dz:chart:${genreId}:playlists:${limit}`,
       6 * HOUR_MS,
       4000,
-      { compact: (r) => ({ data: Array.isArray(r?.data) ? r.data.map((p) => ({ id: p.id, title: p.title, nb_tracks: p.nb_tracks, fans: p.fans, picture_xl: p.picture_xl, picture_big: p.picture_big, user: p.user ? { name: p.user.name } : undefined })) : [] }) }
+      { compact: compactChartPlaylists }
     );
     return Array.isArray(res?.data) ? res!.data : [];
   }
 
-  /** A public playlist and its first tracks (keyless). */
+  /** A public playlist and its first tracks (keyless). One stored copy per playlist, kept for one
+   * hour: a chart read in a new change bucket is never a copy as old as the bucket. A failed fetch
+   * serves the last copy. */
   getPlaylist(playlistId: number, timeoutMs = 4000): DeezerPlaylist | null {
     const res = this.getJson<any>(
       `/playlist/${playlistId}`,
       `dz:playlist:${playlistId}`,
-      6 * HOUR_MS,
+      HOUR_MS,
       timeoutMs,
-      {
-        compact: (r) => ({
-          id: r?.id, title: r?.title, description: r?.description || "", nb_tracks: r?.nb_tracks, fans: r?.fans,
-          picture_xl: r?.picture_xl, picture_big: r?.picture_big, user: r?.creator ? { name: r.creator.name } : undefined,
-          tracks: Array.isArray(r?.tracks?.data) ? r.tracks.data.slice(0, 100).map((t: DeezerTrack) => slimTrack(t, true)) : [],
-        }),
-      }
+      { compact: compactPlaylist }
     );
     return res && res.id ? (res as DeezerPlaylist) : null;
+  }
+
+  /** Same read and the same stored copy as getPlaylist (kept as the name the chart refresh uses). */
+  getPlaylistFresh(playlistId: number, timeoutMs = 4000): DeezerPlaylist | null {
+    return this.getPlaylist(playlistId, timeoutMs);
+  }
+
+  /** getChartPlaylists, with whether the list was actually read (fresh, cached or an older copy)
+   * rather than missing. A rate-limit throw of the strict client is caught and returned as
+   * `rateLimit`, so the caller decides what it means. */
+  getChartPlaylistsEx(genreId = 0, limit = 10): { playlists: Array<Omit<DeezerPlaylist, "tracks">>; read: boolean; rateLimit?: RateLimitError } {
+    try {
+      const res = this.getJsonEx<{ data?: Array<Omit<DeezerPlaylist, "tracks">> }>(
+        `/chart/${genreId}/playlists?limit=${limit}`,
+        `dz:chart:${genreId}:playlists:${limit}`,
+        6 * HOUR_MS,
+        4000,
+        { compact: compactChartPlaylists }
+      );
+      const read = res.outcome === "ok" || res.outcome === "stale";
+      return { playlists: read && Array.isArray(res.value?.data) ? res.value!.data! : [], read };
+    } catch (err) {
+      if (err instanceof RateLimitError) return { playlists: [], read: false, rateLimit: err };
+      throw err;
+    }
+  }
+
+  /** How many Deezer calls fit in the rate window right now (0 while cooling down). */
+  freeRateSlots(): number {
+    return this.cache.freeRateSlots(RATE_BUCKET, 38, 5000);
   }
 
   /** Deezer's keyless artist radio: tracks by the artist and artists like them. */

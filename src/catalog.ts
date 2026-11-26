@@ -24,6 +24,7 @@ import {
   type DeezerTrack,
 } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
+import { DEFAULT_CHART_COUNTRIES, parseChartCountriesEx, type ChartCountry } from "./charts.ts";
 import { GENRE_CHARTS, GENRE_TO_DEEZER_ID, ICONIC_ARTISTS, DECADE_QUERIES } from "./curated.ts";
 import {
   CURATED_CONCERTS,
@@ -226,7 +227,45 @@ function importTrackOf(t: DeezerTrack): ImportTrack {
   };
 }
 export const PLAYLIST_MEMBERS = 50;
+/** A country chart lists all of its (up to 100) songs, in chart order. */
+export const CHART_MEMBERS = 100;
 const PLAYLISTS_BUCKET_KEY = "playlists_bucket";
+/** Where the chart refresh stopped: which picks it was walking and the next one to read. */
+const PLAYLISTS_CURSOR_KEY = "playlists_cursor";
+/** The country chart ids last offered (small control key, never evicted), for removals. */
+const CHARTS_OFFERED_KEY = "kv:charts_offered:v1";
+/** Removed charts whose delete was sent fewer than CHART_DELETE_SENDS times: [{ id, sent }]. */
+const CHARTS_GONE_KEY = "kv:charts_gone:v1";
+/** A delete is sent on this many /changes calls before it is forgotten, so one lost response does
+ * not lose it. Deleting an id the host no longer has is a no-op (it selects by item ref). */
+const CHART_DELETE_SENDS = 2;
+/** The track ids a chart's last emission listed: one record per chart (at most 70 x 100 ids), in the
+ * evictable provider class (dz:). Missing means "emit everything". */
+const chartMembersKey = (playlistId: number) => `dz:chartmem:${playlistId}`;
+/** The member ids a chart's last /changes response carried, not yet known to have been stored by the
+ * host: { seq, members }. Promoted to the chartMembersKey record when a later call proves delivery
+ * (see changes), dropped when that proof is missing. One per chart, evictable (dz:). */
+const chartStageKey = (playlistId: number) => `dz:chartstage:${playlistId}`;
+/** Counter behind the cursor suffix: `v6-<bucket>.<seq>`. Small control key, never evicted. */
+const CHANGES_SEQ_KEY = "kv:changes_seq:v1";
+/** A pick refused with rate-limit semantics (403, 429, quota) on this many calls in a row is
+ * skipped for the pass instead of holding it up. */
+const CHART_PICK_MAX_FAILS = 2;
+
+/** `v6-123.45` is bucket `v6-123`, response number 45; a plain `v6-123` (the browse probe, older
+ * versions) is response number 0, which proves nothing. */
+function splitCursor(since: string): { base: string; seq: number; numbered: boolean } {
+  const m = /^(.*)\.(\d+)$/.exec(since);
+  return m ? { base: m[1], seq: Number(m[2]), numbered: true } : { base: since, seq: 0, numbered: false };
+}
+/** One /browse page stops looking for a readable playlist after this long. */
+const BROWSE_PLAYLIST_BUDGET_MS = 6_000;
+/** The refresh pass stops before a pick unless the Deezer gate has this many free slots (a read
+ * takes one, its retry another, and the stub backfill that follows needs some). */
+const CHART_REFRESH_MIN_SLOTS = 4;
+/** One /changes call stops adding chart playlists after about this many bytes of new items
+ * (the host refuses a response over 8 MiB); the next call continues. */
+const CHART_REFRESH_BYTES = 3_500_000;
 export const MAX_BACKFILL_TRIED = 400;
 const BACKFILL_RETRY_MS = 3 * DAY_MS;
 const BACKFILL_QUEUE_TTL_MS = 14 * DAY_MS;
@@ -356,6 +395,12 @@ export class MusicCatalog {
   private dz: DeezerClient;
   private mb: MusicBrainzClient;
   private settings: PluginSettings;
+  private loggedUnknownCharts = "";
+  /** The response number the host sent back as `since`, and the one this /changes call returns. */
+  private sinceSeq = 0;
+  /** False for a plain cursor (the browse probe, an older version): it proves nothing either way. */
+  private sinceNumbered = false;
+  private callSeq = 0;
 
   constructor(env: HostEnv, cache: KVCache, dz: DeezerClient, mb: MusicBrainzClient, settings: PluginSettings) {
     this.env = env;
@@ -1418,7 +1463,8 @@ export class MusicCatalog {
 
   /**
    * POST /ether/v1/kinds/music/changes
-   * Incremental 6h chart/new-release refresh with deletes: [] so viewer-searched,
+   * Incremental 6h chart/new-release refresh. Deletes are only country chart playlists the owner
+   * dropped from the setting, so viewer-searched,
    * expanded, saved, and played items are NEVER wiped out by a full rewalk diff.
    */
   changes(since: string): KindChangePage {
@@ -1428,10 +1474,23 @@ export class MusicCatalog {
     if (!since) {
       return { upserts: [], deletes: [], nextCursor: bucket, complete: true };
     }
-    if (since === bucket) {
+    // Each response carries a number in its cursor. The host stores the cursor of a response only
+    // after it has stored that response's items (internal/pluginitems/sync.go: syncViaChanges
+    // returns an error before res is used, and the cursor UPDATE at sync.go:432-434 runs only when
+    // syncErr == nil), and sends it back as `since`. So `since` at or past the number of an earlier
+    // response proves that response was stored; a `since` below it proves it was not (lost).
+    const { base: sinceBase, seq: sinceSeq, numbered } = splitCursor(since);
+    this.sinceSeq = sinceSeq;
+    this.sinceNumbered = numbered;
+    this.promoteCharts(sinceSeq);
+    this.callSeq = Math.max(this.cache.get<number>(CHANGES_SEQ_KEY) || 0, sinceSeq) + 1;
+    this.cache.set(CHANGES_SEQ_KEY, this.callSeq, 3650 * DAY_MS);
+    const nextCursor = `${bucket}.${this.callSeq}`;
+    if (sinceBase === bucket) {
       const sameStart = this.env.now();
       const upserts: KindItem[] = [];
       const seen = new Set<string>();
+      const removed = this.removedCharts();
       this.refreshPlaylists(bucket, 12_000, (it) => {
         if (it?.id && !seen.has(it.id)) {
           seen.add(it.id);
@@ -1441,7 +1500,7 @@ export class MusicCatalog {
       for (const it of this.drainStubBackfill(18_000 - (this.env.now() - sameStart))) {
         if (!seen.has(it.id)) upserts.push(it);
       }
-      return { upserts, deletes: [], nextCursor: bucket, complete: true };
+      return { upserts, deletes: removed, nextCursor, complete: true };
     }
 
     // Refresh curated artists, video concerts & top albums cleanly (broader refresh on v6 migration).
@@ -1523,6 +1582,7 @@ export class MusicCatalog {
       }
     }
 
+    const removed = this.removedCharts();
     this.refreshPlaylists(bucket, 20_000 - (this.env.now() - startMs), pushItem);
     this.recordArtlessArtists(upserts);
     // Drain any queued stub artists/albums from prior search()/expand() calls within remaining budget.
@@ -1531,7 +1591,20 @@ export class MusicCatalog {
       pushItem(bf);
     }
 
-    return { upserts, deletes: [], nextCursor: bucket, complete: true };
+    return { upserts, deletes: removed, nextCursor, complete: true };
+  }
+
+  /** Called first in every /changes call with the response number the host sent back. A staged
+   * chart record of a response up to that number was stored: it becomes the trusted record. A
+   * staged record of a later response was lost (the host's cursor is behind it): dropped. */
+  private promoteCharts(sinceSeq: number): void {
+    const offered = this.cache.get<number[]>(CHARTS_OFFERED_KEY) || [];
+    for (const id of offered) {
+      const staged = this.cache.get<{ seq: number; members: string[] }>(chartStageKey(id));
+      if (!staged) continue;
+      if (Array.isArray(staged.members) && Number(staged.seq) <= sinceSeq) this.cache.set(chartMembersKey(id), staged.members, 30 * DAY_MS);
+      this.cache.delete(chartStageKey(id));
+    }
   }
 
   /** Whether Deezer's album record says the album's tracks come from the /tracks endpoint too. */
@@ -2527,9 +2600,41 @@ export class MusicCatalog {
     });
   }
 
-  /** The editorial playlists the library offers: Deezer's worldwide chart playlists. */
-  private playlistPicks(): Array<{ id: number }> {
-    return this.dz.getChartPlaylists(0, PLAYLIST_PICKS).filter((p) => p && p.id);
+  /** The country charts the owner selected, in the order written; unknown entries are logged once. */
+  private selectedCharts(): ChartCountry[] {
+    const setting = this.settings.chartCountries ?? DEFAULT_CHART_COUNTRIES;
+    const { countries, unknown } = parseChartCountriesEx(setting);
+    if (unknown.length > 0 && unknown.join("|") !== this.loggedUnknownCharts) {
+      this.loggedUnknownCharts = unknown.join("|");
+      this.env.log("warn", `music: ignoring unknown country chart entries: ${unknown.join(", ")}`);
+    }
+    return countries;
+  }
+
+  /** The playlists the library offers: the selected country charts first (the owner's order),
+   * then Deezer's worldwide chart playlists, each playlist once. The country charts do not depend
+   * on the editorial list: when it cannot be read they are still returned. */
+  private playlistPicks(): Array<{ id: number; chart?: ChartCountry }> {
+    return this.playlistPicksEx().picks;
+  }
+
+  /** playlistPicks, and whether the editorial (worldwide) list was actually read in this call
+   * (fresh, cached or an older copy). When it was not, `picks` holds the selected charts only. */
+  private playlistPicksEx(): { picks: Array<{ id: number; chart?: ChartCountry }>; editorialRead: boolean; rateLimit?: RateLimitError } {
+    const out: Array<{ id: number; chart?: ChartCountry }> = [];
+    const seen = new Set<number>();
+    for (const chart of this.selectedCharts()) {
+      if (seen.has(chart.playlistId)) continue;
+      seen.add(chart.playlistId);
+      out.push({ id: chart.playlistId, chart });
+    }
+    const editorial = this.dz.getChartPlaylistsEx(0, PLAYLIST_PICKS);
+    for (const p of editorial.playlists) {
+      if (!p || !p.id || seen.has(p.id)) continue;
+      seen.add(p.id);
+      out.push({ id: p.id });
+    }
+    return { picks: out, editorialRead: editorial.read, rateLimit: editorial.rateLimit };
   }
 
   /** A playlist's tracks as stored items: the canonical album and its tracks when cached, else
@@ -2583,62 +2688,276 @@ export class MusicCatalog {
   }
 
   /**
-   * Browse the playlist level: one editorial playlist per page, its tracks first (with the albums
-   * and artists they need) and the playlist with its members last. Cursor: the playlist's place.
+   * Browse the playlist level: one playlist per page, its tracks first (with the albums and
+   * artists they need) and the playlist with its members last. Cursor: the playlist's place.
+   *
+   * A playlist that cannot be read is passed over, because an empty page ends the host's walk
+   * (it stops on `next == "" || len(items) == 0`). The search for a readable one has a time budget
+   * (an unreadable playlist can cost a 4 s timeout plus its retry). When the budget is used up:
+   * with a page in hand it is returned with `nextCursor` at the next pick; with none, the playlist
+   * walk ends for this run, because an empty page with a cursor would end it anyway and a page
+   * built past the deadline could overrun the host's call limit. The /changes refresh walks every
+   * pick from its own saved cursor, so what the walk left out arrives there. A rate-limit throw of
+   * the strict client is not caught: the host retries the same cursor after the pause, so the
+   * walk position is kept; the editorial list failing that way is the same.
    */
   private browsePlaylists(cursor: string): KindPage {
-    const picks = this.playlistPicks();
-    const at = Math.max(0, Number(cursor || 0) || 0);
-    const pick = picks[at];
-    if (!pick) return { items: [] };
-    const next = at + 1 < picks.length ? String(at + 1) : undefined;
-    return { items: this.playlistItems(pick.id), nextCursor: next };
+    const startMs = this.env.now();
+    const { picks, editorialRead, rateLimit } = this.playlistPicksEx();
+    if (!editorialRead && rateLimit) throw rateLimit;
+    let at = Math.max(0, Number(cursor || 0) || 0);
+    for (; at < picks.length; at++) {
+      if (this.env.now() - startMs > BROWSE_PLAYLIST_BUDGET_MS) return { items: [] };
+      const items = this.playlistItems(picks[at], false);
+      if (items.length === 0) continue;
+      this.noteOffered(picks[at]);
+      const next = at + 1 < picks.length ? String(at + 1) : undefined;
+      return { items, nextCursor: next };
+    }
+    return { items: [] };
   }
 
-  /** One chart playlist as stored items: its tracks (with their albums and artists) first,
-   * then the playlist itself listing them as members. */
-  private playlistItems(id: number): KindItem[] {
-    const playlist = this.dz.getPlaylist(id, 4000);
+  /**
+   * One chart playlist as stored items: its tracks (with their albums and artists) first, then
+   * the playlist itself listing them as members.
+   *
+   * `incremental` (the /changes refresh): for a country chart with a record of the track ids its
+   * last emission listed, only tracks that were not in that record get track/album/artist items;
+   * the playlist item always carries the full ordered members. With no record (first time, or
+   * evicted, or its last emission not yet proven stored) everything is emitted. The current members
+   * are staged for promotion to the record. A browse page (`incremental` false) always emits all
+   * items and neither reads nor writes the record. Besides the size, this stops bare stubs from overwriting fuller stored album and track records.
+   */
+  private playlistItems(pick: { id: number; chart?: ChartCountry }, incremental: boolean): KindItem[] {
+    const chart = pick.chart;
+    const playlist = this.dz.getPlaylistFresh(pick.id, 4000);
     if (!playlist || playlist.tracks.length === 0) return [];
     const out: KindItem[] = [];
     const members: string[] = [];
     const artists = new Set<number>();
     const albums = new Set<number>();
-    for (const tr of playlist.tracks.slice(0, PLAYLIST_MEMBERS)) {
+    const previous = chart && incremental ? this.cache.get<string[]>(chartMembersKey(pick.id)) : null;
+    const had = new Set(Array.isArray(previous) ? previous : []);
+    for (const tr of playlist.tracks.slice(0, chart ? CHART_MEMBERS : PLAYLIST_MEMBERS)) {
+      if (tr?.id && had.has(trackExternalId(tr.id))) {
+        if (!members.includes(trackExternalId(tr.id))) members.push(trackExternalId(tr.id));
+        continue;
+      }
       const id = this.playlistTrackItems(tr, artists, albums, out);
       if (id && !members.includes(id)) members.push(id);
     }
-    const by = playlist.user?.name ? playlist.user.name.replace(/\s*-\s*Deezer\s+/i, " · ") : "";
+    const by = playlist.user?.name ? `by ${playlist.user.name}` : "";
     out.push({
       id: `pl-${playlist.id}`,
       level: "playlist",
-      title: playlist.title,
-      summary: [playlist.description, by].filter(Boolean).join(" · ") || `${members.length} songs`,
+      title: chart ? `Top 100: ${chart.name}` : playlist.title,
+      summary: chart
+        ? `Daily chart · ${members.length} songs`
+        : [playlist.description, by].filter(Boolean).join(" · ") || `${members.length} songs`,
       rating: popularityToRating(playlist.fans || 0, 0),
       art: makeArt(playlist.picture_xl, playlist.picture_big),
       childCount: members.length,
       leafCount: members.length,
-      fields: { curation: ["Editorial Playlist"], popularity: playlist.fans || 0 },
+      fields: chart
+        ? { curation: ["Chart"], country: chart.name, popularity: playlist.fans || 0 }
+        : { curation: ["Editorial Playlist"], popularity: playlist.fans || 0 },
       members,
     } as KindItem);
+    // Staged, not trusted: the host may never store this response (see changes / promoteCharts).
+    if (chart && incremental) this.cache.set(chartStageKey(pick.id), { seq: this.callSeq, members }, 30 * DAY_MS);
     return out;
   }
 
-  /** Chart playlists once per change bucket (charts move; a plugin upgrade mid-bucket still
-   * brings them in without a full walk), within the time left of this /changes call. */
-  private refreshPlaylists(bucket: string, budgetMs: number, push: (it: KindItem) => void): void {
-    if (budgetMs <= 0 || this.cache.get<string>(PLAYLISTS_BUCKET_KEY) === bucket) return;
-    const startMs = this.env.now();
+  /** Remember which country charts were handed to the host, so a removed one can be deleted. */
+  private noteOffered(pick: { id: number; chart?: ChartCountry }): void {
+    if (!pick.chart) return;
+    const gone = this.cache.get<Array<{ id: number; sent: number }>>(CHARTS_GONE_KEY) || [];
+    if (gone.some((g) => g.id === pick.id)) {
+      this.cache.set(CHARTS_GONE_KEY, gone.filter((g) => g.id !== pick.id), 3650 * DAY_MS);
+    }
+    const offered = this.cache.get<number[]>(CHARTS_OFFERED_KEY) || [];
+    if (offered.includes(pick.id)) return;
+    this.cache.set(CHARTS_OFFERED_KEY, [...offered, pick.id], 3650 * DAY_MS);
+  }
+
+  /**
+   * Playlist items to delete: country charts handed over earlier that the owner no longer selects
+   * (and that are not a worldwide pick either). Only the playlist item goes; its tracks, albums
+   * and artists stay, as other items and viewers may use them. A full browse walk reconciles the
+   * same way, so a missed delete is corrected by the next walk.
+   *
+   * Nothing is decided unless the editorial list was read in this call (a failed read would make a
+   * still-offered worldwide playlist look removed); the decision waits for a later call. A decided
+   * delete is sent on CHART_DELETE_SENDS /changes calls before it is forgotten, so one lost
+   * response does not lose it (the host's DeleteItems selects by item ref: an id it no longer has
+   * is a no-op). If the offered record is lost, removals are simply not sent.
+   */
+  private removedCharts(): string[] {
+    const offered = this.cache.get<number[]>(CHARTS_OFFERED_KEY) || [];
+    let pending = this.cache.get<Array<{ id: number; sent: number }>>(CHARTS_GONE_KEY) || [];
+    if (offered.length === 0 && pending.length === 0) return [];
+    let read: { picks: Array<{ id: number }>; editorialRead: boolean };
     try {
-      for (const pick of this.playlistPicks()) {
-        if (this.env.now() - startMs > budgetMs) return;
-        for (const it of this.playlistItems(pick.id)) push(it);
-      }
+      read = this.playlistPicksEx();
     } catch (err) {
       rethrowHostFault(err);
+      return [];
+    }
+    if (!read.editorialRead) return [];
+    const keep = new Set(read.picks.map((p) => p.id));
+    const gone = offered.filter((id) => !keep.has(id));
+    if (gone.length > 0) {
+      // A later re-add must emit every track again: the host may have pruned them meanwhile.
+      for (const id of gone) {
+        this.cache.delete(chartMembersKey(id));
+        this.cache.delete(chartStageKey(id));
+      }
+      this.cache.set(CHARTS_OFFERED_KEY, offered.filter((id) => keep.has(id)), 3650 * DAY_MS);
+    }
+    pending = pending.filter((g) => !keep.has(g.id));
+    for (const id of gone) if (!pending.some((g) => g.id === id)) pending.push({ id, sent: 0 });
+    if (pending.length === 0) return [];
+    const out = pending.map((g) => `pl-${g.id}`);
+    const rest = pending.map((g) => ({ id: g.id, sent: g.sent + 1 })).filter((g) => g.sent < CHART_DELETE_SENDS);
+    this.cache.set(CHARTS_GONE_KEY, rest, 3650 * DAY_MS);
+    return out;
+  }
+
+  /**
+   * Playlists once per pass, within the time left of this /changes call. The pass is resumable:
+   * where it stopped is kept (PLAYLISTS_CURSOR_KEY), so the next call continues there instead of
+   * starting over; the bucket is marked done only once every pick was handed over, and a later
+   * bucket starts a new pass. A change of the selection starts the pass over.
+   *
+   * Faults: a pick that cannot be read is skipped (logged) and blocks nothing; any other exception
+   * on one pick is logged once, that pick skipped, and the pass goes on. The background client
+   * throws RateLimitError when the Deezer gate is spent; the pass does not run into it (it stops
+   * before a pick unless CHART_REFRESH_MIN_SLOTS are free; that general stop is not held against the
+   * pick) and, if it is thrown anyway, the pass stops with the cursor at the pick that failed and a
+   * failure count for it in the cursor; after CHART_PICK_MAX_FAILS failures on that pick in
+   * different calls it is skipped for the pass (one warning), so one playlist that always answers
+   * 403 cannot hold the pass up. The country charts have fixed ids and are refreshed first and
+   * whether or not Deezer's editorial list can be read. At most one log line per call says why the
+   * call ended early or what was skipped.
+   *
+   * Delivery: items of a chart and the "bucket done" marker are only trusted once a later call's
+   * `since` proves the response was stored (see changes, promoteCharts); an unproven marker is
+   * dropped and the pass redone.
+   *
+   * Cost: a chart that was handed over before is re-read and only its new tracks are emitted
+   * (see playlistItems), so a re-read is one Deezer call (~0.4 s) and a few KB. Worst case with
+   * `all` (70 playlists): a /changes call has 12 s (same bucket) or about 20 s minus the other
+   * refresh work (new bucket), i.e. about 30 to 45 picks, so a steady-state pass takes 2 calls,
+   * at most about 12 h at the 6 h pull. The first pass emits everything (~300 items, ~150 KB per
+   * chart against the 3.5 MB cap, about 20 charts per call): about 4 calls, up to 24 h.
+   */
+  private refreshPlaylists(bucket: string, budgetMs: number, push: (it: KindItem) => void): void {
+    // "Done" counts only once the response that marked it is proven stored (sinceSeq reached it).
+    const marker = this.cache.get<{ bucket: string; seq: number }>(PLAYLISTS_BUCKET_KEY);
+    if (marker && typeof marker === "object" && marker.bucket === bucket) {
+      // A plain cursor cannot say whether the marking response was stored; it only occurs between
+      // the browse probe and the first stored /changes response, and the marker is trusted as
+      // before (a lost response then costs this bucket's pass; chart records are not promoted).
+      if (Number(marker.seq) <= this.sinceSeq || !this.sinceNumbered) return;
+      this.cache.delete(PLAYLISTS_BUCKET_KEY);
+    }
+    if (budgetMs <= 0) {
+      this.env.log("warn", "music: charts: not started, no time left in this call");
       return;
     }
-    this.cache.set(PLAYLISTS_BUCKET_KEY, bucket, 12 * HOUR_MS);
+    const startMs = this.env.now();
+    let at = 0;
+    let total = 0;
+    let sig = "";
+    let fail: { id: number; n: number } | undefined;
+    let bytes = 0;
+    const notes: string[] = [];
+    const skipped: string[] = [];
+    let firstError = "";
+    const nameOf = (p: { id: number; chart?: ChartCountry }) => `${p.chart ? p.chart.name : "playlist"} (${p.id})`;
+    let picks: Array<{ id: number; chart?: ChartCountry }> = [];
+    const save = () => {
+      const keep = fail && picks[at] && fail.id === picks[at].id ? fail : undefined;
+      this.cache.set(PLAYLISTS_CURSOR_KEY, { sig, next: at, ...(keep ? { fail: keep } : {}) }, 2 * DAY_MS);
+    };
+    let complete = false;
+    try {
+      const read = this.playlistPicksEx();
+      picks = read.picks;
+      total = picks.length;
+      const countries = picks.filter((p) => p.chart);
+      // The signature is the selected country charts only: a reordering of Deezer's editorial list
+      // does not restart a pass. Country charts come first, so their positions are stable.
+      sig = countries.length > 0 ? countries.map((p) => p.id).join(",") : "none";
+      if (!read.editorialRead) notes.push("worldwide list unreadable, country charts only");
+      const saved = this.cache.get<{ sig: string; next: number; fail?: { id: number; n: number } }>(PLAYLISTS_CURSOR_KEY);
+      if (saved && saved.sig === sig) {
+        at = Math.max(0, Math.floor(saved.next) || 0);
+        fail = saved.fail && Number.isFinite(saved.fail.n) ? saved.fail : undefined;
+      }
+      if (!read.editorialRead && at > countries.length) {
+        // The saved pass was into the worldwide part: keep it for when that list can be read.
+        notes.push(`waiting at ${at}`);
+        return;
+      }
+      for (; at < picks.length; at++) {
+        const pick = picks[at];
+        if (this.env.now() - startMs > budgetMs) { notes.push(`stopped at ${at}/${total}: time budget`); return save(); }
+        if (bytes > CHART_REFRESH_BYTES) { notes.push(`stopped at ${at}/${total}: byte cap`); return save(); }
+        const free = this.dz.freeRateSlots();
+        // A general stop: the gate is low before trying; the pick is not blamed.
+        if (free < CHART_REFRESH_MIN_SLOTS) { notes.push(`stopped at ${at}/${total}: gate low (${free} free)`); return save(); }
+        let items: KindItem[];
+        try {
+          items = this.playlistItems(pick, true);
+        } catch (err) {
+          rethrowHostFault(err);
+          const msg = err instanceof Error ? err.message : String(err);
+          if (err instanceof RateLimitError) {
+            const n = fail && fail.id === pick.id ? fail.n + 1 : 1;
+            if (n >= CHART_PICK_MAX_FAILS) {
+              notes.push(`${nameOf(pick)} refused ${n} times (${msg}), skipped for this pass`);
+              fail = undefined;
+              continue;
+            }
+            fail = { id: pick.id, n };
+            notes.push(`stopped at ${at}/${total}: rate limited at ${nameOf(pick)} (${msg})`);
+            return save();
+          }
+          skipped.push(nameOf(pick));
+          firstError ||= msg;
+          continue;
+        }
+        if (items.length === 0) {
+          skipped.push(nameOf(pick));
+          continue;
+        }
+        if (fail && fail.id === pick.id) fail = undefined;
+        this.noteOffered(pick);
+        for (const it of items) {
+          bytes += JSON.stringify(it).length;
+          push(it);
+        }
+      }
+      this.cache.delete(PLAYLISTS_CURSOR_KEY);
+      complete = true;
+    } catch (err) {
+      rethrowHostFault(err);
+      const msg = err instanceof Error ? err.message : String(err);
+      if (err instanceof RateLimitError) {
+        notes.push(`stopped at ${at}/${total}: rate limited (${msg})`);
+        if (sig) save();
+      } else {
+        notes.push(`error at ${at}/${total}: ${msg}`);
+      }
+    } finally {
+      // One line per call, however many picks were unreadable.
+      if (skipped.length > 0) {
+        notes.push(`${skipped.length} unreadable, skipped until the next pass: ${skipped.slice(0, 3).join(", ")}${skipped.length > 3 ? ", ..." : ""}${firstError ? ` (first error: ${firstError})` : ""}`);
+      }
+      if (notes.length > 0) this.env.log("warn", `music: charts: ${notes.join("; ")}`);
+    }
+    if (complete) this.cache.set(PLAYLISTS_BUCKET_KEY, { bucket, seq: this.callSeq }, 12 * HOUR_MS);
   }
 
   /**

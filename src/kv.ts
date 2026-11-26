@@ -6,6 +6,7 @@ import type {
   VideoQualityPreference,
   CuratedSize,
 } from "./types.ts";
+import { DEFAULT_CHART_COUNTRIES } from "./charts.ts";
 
 const FATAL_FAULT_CODES = new Set([
   "aborted",
@@ -115,6 +116,7 @@ export function readSettings(env: HostEnv, reqSettings?: Record<string, unknown>
     String(base?.concertNewznabCategories || "2000,2040,2045,3020,5000").trim() ||
     "2000,2040,2045,3020,5000";
   const enrichMusicBrainz = base?.enrichMusicBrainz !== false;
+  const chartCountries = typeof base?.chartCountries === "string" ? base.chartCountries : DEFAULT_CHART_COUNTRIES;
   return {
     qualityPreference,
     newznabCategories: cats,
@@ -122,6 +124,7 @@ export function readSettings(env: HostEnv, reqSettings?: Record<string, unknown>
     concertNewznabCategories: concertCats,
     curatedSize,
     enrichMusicBrainz,
+    chartCountries,
   };
 }
 
@@ -176,7 +179,7 @@ const WRITE_FAIL_LOG_INTERVAL_MS = 60_000;
  *   -1 never evicted: rate gates and small control keys (rl:, ss:, kv:)
  *    0 dead legacy prefixes
  *    1 search memos and probe/retry counters (sq_v1:, search_retry:, exp:artist:keys:, imdb_concert_v1:,
- *      dz:search:, playlists_bucket)
+ *      dz:search:, playlists_bucket, playlists_cursor)
  *    2 rebuildable provider data (dz:*, mb:, caa:, lrc:, artist_art_v1:, curated:, rec_plan_v1:)
  *    3 catalogue data (album_v2:, concert_meta_v1:, backfill:, exp:alb_parent:) and unknown prefixes
  *    4 verified results and in-progress stage state (alb_rel_v12:, concert_rel_v2:, alb_stage_v6:, concert_stage_v2:)
@@ -186,7 +189,7 @@ export function kvKeyClass(key: string): number {
   for (const p of LEGACY_BLOAT_PREFIXES) if (key.startsWith(p)) return 0;
   if (
     key.startsWith("sq_v1:") || key.startsWith("search_retry:") || key.startsWith("exp:artist:keys:") ||
-    key.startsWith("imdb_concert_v1:") || key.startsWith("dz:search:") || key === "playlists_bucket"
+    key.startsWith("imdb_concert_v1:") || key.startsWith("dz:search:") || key === "playlists_bucket" || key === "playlists_cursor"
   ) return 1;
   if (
     key.startsWith("dz:") || key.startsWith("mb:") || key.startsWith("caa:") || key.startsWith("lrc:") ||
@@ -579,6 +582,22 @@ export class KVCache {
     stamps.push(now);
     this.putPersisted(bucketKey + ":win", JSON.stringify(stamps));
     return true;
+  }
+
+  /** How many requests the sliding-window gate would still let through right now (0 while cooling
+   * down). Does not take a slot. */
+  freeRateSlots(bucketKey: string, maxInWindow: number, windowMs: number): number {
+    const now = this.env.now();
+    if (this.getNumber(bucketKey + ":cooldown") > now) return 0;
+    let used = 0;
+    try {
+      const raw = this.env.kv.get(bucketKey + ":win");
+      const parsed = raw ? JSON.parse(raw) : [];
+      if (Array.isArray(parsed)) used = parsed.filter((t) => typeof t === "number" && now - t < windowMs).length;
+    } catch (err) {
+      rethrowHostFault(err);
+    }
+    return Math.max(0, maxInWindow - used);
   }
 
   /**
