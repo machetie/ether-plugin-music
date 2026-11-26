@@ -1,5 +1,6 @@
 import type {
   HostEnv,
+  HttpFetchRequest,
   PluginSettings,
   QualityPreference,
   VideoQualityPreference,
@@ -81,6 +82,9 @@ export function defaultHostEnv(): HostEnv {
     },
     http: {
       fetch: (req) => g.http.fetch(req),
+      ...(typeof g.http.fetchMany === "function"
+        ? { fetchMany: (reqs: HttpFetchRequest[], opts?: { concurrency?: number }) => g.http.fetchMany(reqs, opts) }
+        : {}),
     },
     settings: {
       get: () => {

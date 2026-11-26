@@ -1,9 +1,22 @@
-import type { HostEnv } from "./types.ts";
+import type { HostEnv, HttpFetchResponse } from "./types.ts";
 import { KVCache, HOUR_MS, DAY_MS, rethrowHostFault } from "./kv.ts";
 
 const DEEZER_BASE = "https://api.deezer.com";
 const USER_AGENT = "EtherMusic/0.2.6 (https://ether.media)";
 const RATE_BUCKET = "rl:deezer";
+const DEEZER_HEADERS = {
+  "Accept": "application/json",
+  "User-Agent": USER_AGENT,
+};
+
+/** One Deezer GET for prefetch: where it goes, how it is cached, and how long it may take. */
+export interface DeezerSpec {
+  path: string;
+  cacheKey: string;
+  ttlMs: number;
+  timeoutMs: number;
+  options?: { persist?: boolean; compact?: (raw: any) => any };
+}
 
 function slimArtist(a: DeezerArtist): DeezerArtist {
   const out: DeezerArtist = { id: a.id, name: a.name };
@@ -133,6 +146,13 @@ export interface DeezerAlbumDetail extends DeezerAlbumSummary {
   tracks?: { data?: DeezerTrack[] };
 }
 
+/**
+ * The host allows 6 concurrent fetches per origin (shared across all of Ether) and time spent
+ * waiting for a slot counts against each request's own timeout. So one prefetch batch never
+ * holds more than this many requests; callers pass specs in priority order and the rest is dropped.
+ */
+export const PREFETCH_MAX_BATCH = 6;
+
 /** At most this many pages of one album's track listing are read (100 tracks each). */
 const MAX_TRACK_PAGES = 6;
 
@@ -200,47 +220,24 @@ export class DeezerClient {
         const resp = this.env.http.fetch({
           method: "GET",
           url: `${DEEZER_BASE}${path}`,
-          headers: {
-            "Accept": "application/json",
-            "User-Agent": USER_AGENT,
-          },
+          headers: DEEZER_HEADERS,
           timeoutMs: remaining,
         });
 
-        if (resp.status === 403 || resp.status === 429) {
-          this.cache.setCooldown(RATE_BUCKET, 12_000);
-          const res = failed();
-          if (res.value === null && this.strictRateLimit) {
-            throw new RateLimitError(12, `Deezer returned HTTP ${resp.status}`);
-          }
-          return res;
-        }
-        if (resp.status === 404) return { value: null, outcome: "not_found" };
-        if (resp.status >= 500) {
+        const step = this.interpret<T>(resp, cacheKey, ttlMs, options);
+        if (step.kind === "ok") return { value: step.value, outcome: "ok" };
+        if (step.kind === "not_found") return { value: null, outcome: "not_found" };
+        if (step.kind === "retry") {
           retryable = true;
-        } else if (resp.status < 200 || resp.status >= 300 || !resp.body) {
+        } else if (step.kind === "failed") {
           return failed();
         } else {
-          const parsed = JSON.parse(resp.body) as any;
-          if (parsed && parsed.error) {
-            const code = Number(parsed.error.code);
-            // Deezer quota error code 4 -> cool down cleanly.
-            if (code === 4) {
-              this.cache.setCooldown(RATE_BUCKET, 8_000);
-              const res = failed();
-              if (res.value === null && this.strictRateLimit) {
-                throw new RateLimitError(8, "Deezer quota limit reached");
-              }
-              return res;
-            }
-            // 800 = DataException: the object does not exist. Anything else is an upstream fault.
-            if (code === 800 || parsed.error.type === "DataException") return { value: null, outcome: "not_found" };
-            return failed();
+          // Rate-limit or quota answer: cool down, serve a stale copy, never retry.
+          const res = failed();
+          if (res.value === null && this.strictRateLimit) {
+            throw new RateLimitError(step.retryAfterSeconds, step.message);
           }
-
-          const value = options?.compact ? options.compact(parsed as T) : (parsed as T);
-          this.cache.set(cacheKey, value, ttlMs, { persist: options?.persist });
-          return { value, outcome: "ok" };
+          return res;
         }
       } catch (err) {
         rethrowHostFault(err);
@@ -250,6 +247,145 @@ export class DeezerClient {
       if (!retryable) break;
     }
     return failed();
+  }
+
+  /**
+   * Turn one Deezer HTTP answer into a step: store a good body in the cache (compacted, with the
+   * caller's persist choice), set the cooldown for rate-limit and quota answers, and say what
+   * happened. Shared by getJsonEx and prefetch so both treat answers the same way.
+   */
+  private interpret<T>(
+    resp: HttpFetchResponse,
+    cacheKey: string,
+    ttlMs: number,
+    options?: { persist?: boolean; compact?: (raw: T) => T }
+  ):
+    | { kind: "ok"; value: T }
+    | { kind: "not_found" }
+    | { kind: "retry" }
+    | { kind: "failed" }
+    | { kind: "limited"; retryAfterSeconds: number; message: string } {
+    if (resp.status === 403 || resp.status === 429) {
+      this.cache.setCooldown(RATE_BUCKET, 12_000);
+      return { kind: "limited", retryAfterSeconds: 12, message: `Deezer returned HTTP ${resp.status}` };
+    }
+    if (resp.status === 404) return { kind: "not_found" };
+    if (resp.status >= 500) return { kind: "retry" };
+    if (resp.status < 200 || resp.status >= 300 || !resp.body) return { kind: "failed" };
+    const parsed = JSON.parse(resp.body) as any;
+    if (parsed && parsed.error) {
+      const code = Number(parsed.error.code);
+      // Deezer quota error code 4 -> cool down cleanly.
+      if (code === 4) {
+        this.cache.setCooldown(RATE_BUCKET, 8_000);
+        return { kind: "limited", retryAfterSeconds: 8, message: "Deezer quota limit reached" };
+      }
+      // 800 = DataException: the object does not exist. Anything else is an upstream fault.
+      if (code === 800 || parsed.error.type === "DataException") return { kind: "not_found" };
+      return { kind: "failed" };
+    }
+    const value = options?.compact ? options.compact(parsed as T) : (parsed as T);
+    this.cache.set(cacheKey, value, ttlMs, { persist: options?.persist });
+    return { kind: "ok", value };
+  }
+
+  /**
+   * Warm the cache for several GETs at once with one http.fetchMany call, so the getters find
+   * their answers cached. Entries already cached are skipped; each request takes one slot of the
+   * rate gate (entries that get no slot are dropped). At most PREFETCH_MAX_BATCH requests are
+   * sent: later specs (lower priority) are dropped. A failed, slow or odd answer is simply not
+   * cached; there is no retry. Returns how many answers were cached, or -1 when the host has no
+   * fetchMany (the caller then keeps its sequential path).
+   */
+  prefetch(specs: DeezerSpec[]): number {
+    const many = this.env.http.fetchMany;
+    if (typeof many !== "function") return -1;
+    const todo: DeezerSpec[] = [];
+    const seen = new Set<string>();
+    for (const sp of specs) {
+      if (seen.has(sp.cacheKey)) continue;
+      seen.add(sp.cacheKey);
+      if (this.cache.get(sp.cacheKey, { memOnly: sp.options?.persist === false }) !== null) continue;
+      if (todo.length >= PREFETCH_MAX_BATCH) break;
+      if (!this.cache.tryAcquireRateSlot(RATE_BUCKET, 38, 5000)) break;
+      todo.push(sp);
+    }
+    if (todo.length === 0) return 0;
+    let answers: Array<HttpFetchResponse | { error: { code: string; message: string } }>;
+    try {
+      answers = many.call(
+        this.env.http,
+        todo.map((sp) => ({
+          method: "GET",
+          url: `${DEEZER_BASE}${sp.path}`,
+          headers: DEEZER_HEADERS,
+          timeoutMs: sp.timeoutMs,
+        })),
+        { concurrency: Math.min(PREFETCH_MAX_BATCH, todo.length) }
+      );
+    } catch (err) {
+      rethrowHostFault(err);
+      return 0;
+    }
+    let stored = 0;
+    for (let i = 0; i < todo.length; i++) {
+      const ans = Array.isArray(answers) ? (answers[i] as any) : null;
+      if (!ans || ans.error || typeof ans.status !== "number") continue;
+      try {
+        const sp = todo[i];
+        const step = this.interpret<any>(ans as HttpFetchResponse, sp.cacheKey, sp.ttlMs, sp.options);
+        if (step.kind === "ok") stored++;
+      } catch (err) {
+        rethrowHostFault(err);
+      }
+    }
+    return stored;
+  }
+
+  /** The cached answer for a spec (fresh only), or null. Never touches the network. */
+  peek<T>(spec: { cacheKey: string; options?: { persist?: boolean } }): T | null {
+    return this.cache.get<T>(spec.cacheKey, { memOnly: spec.options?.persist === false });
+  }
+
+  /** Specs: one definition of path, cache key, TTL and storage per call, used by the getters and by prefetch. */
+  searchArtistsSpec(query: string, limit = 8): Omit<DeezerSpec, "timeoutMs"> | null {
+    const q = encodeURIComponent(query.trim());
+    if (!q) return null;
+    return { path: `/search/artist?q=${q}&limit=${limit}`, cacheKey: `dz:search:ar:${query.trim().toLowerCase()}:${limit}`, ttlMs: 15 * 60 * 1000, options: { persist: false } };
+  }
+
+  searchAlbumsSpec(query: string, limit = 10): Omit<DeezerSpec, "timeoutMs"> | null {
+    const q = encodeURIComponent(query.trim());
+    if (!q) return null;
+    return { path: `/search/album?q=${q}&limit=${limit}`, cacheKey: `dz:search:al:${query.trim().toLowerCase()}:${limit}`, ttlMs: 15 * 60 * 1000, options: { persist: false } };
+  }
+
+  searchTracksSpec(query: string, limit = 12): Omit<DeezerSpec, "timeoutMs"> | null {
+    const q = encodeURIComponent(query.trim());
+    if (!q) return null;
+    return { path: `/search/track?q=${q}&limit=${limit}`, cacheKey: `dz:search:tr:${query.trim().toLowerCase()}:${limit}`, ttlMs: 15 * 60 * 1000, options: { persist: false } };
+  }
+
+  albumSpec(albumId: number): Omit<DeezerSpec, "timeoutMs"> {
+    return { path: `/album/${albumId}`, cacheKey: `dz:album:${albumId}`, ttlMs: 30 * 60 * 1000, options: { persist: false } };
+  }
+
+  /** The first page of an album's track listing (what getAlbumTracksEx reads first). */
+  albumTracksSpec(albumId: number, limit = 100): Omit<DeezerSpec, "timeoutMs"> {
+    return { path: `/album/${albumId}/tracks?limit=${limit}`, cacheKey: `dz:album:${albumId}:tracks:${limit}`, ttlMs: 30 * 60 * 1000, options: { persist: false } };
+  }
+
+  artistAlbumsSpec(artistId: number, limit = 30): Omit<DeezerSpec, "timeoutMs"> {
+    return {
+      path: `/artist/${artistId}/albums?limit=${limit}`,
+      cacheKey: `dz:artist:${artistId}:albums:${limit}`,
+      ttlMs: 2 * DAY_MS,
+      options: { compact: (r: { data?: DeezerAlbumSummary[] }) => ({ data: Array.isArray(r?.data) ? r.data.map(slimAlbumSummary) : [] }) },
+    };
+  }
+
+  artistSpec(artistId: number): Omit<DeezerSpec, "timeoutMs"> {
+    return { path: `/artist/${artistId}`, cacheKey: `dz:artist:${artistId}`, ttlMs: 7 * DAY_MS, options: { compact: slimArtist } };
   }
 
   getGlobalChartArtists(limit = 30): DeezerArtist[] {
@@ -301,23 +437,13 @@ export class DeezerClient {
   }
 
   getArtist(artistId: number, timeoutMs = 4000): DeezerArtist | null {
-    return this.getJson<DeezerArtist>(
-      `/artist/${artistId}`,
-      `dz:artist:${artistId}`,
-      7 * DAY_MS,
-      timeoutMs,
-      { compact: slimArtist }
-    );
+    const sp = this.artistSpec(artistId);
+    return this.getJson<DeezerArtist>(sp.path, sp.cacheKey, sp.ttlMs, timeoutMs, sp.options);
   }
 
   getArtistAlbums(artistId: number, limit = 30, timeoutMs = 4000): DeezerAlbumSummary[] {
-    const res = this.getJson<{ data?: DeezerAlbumSummary[] }>(
-      `/artist/${artistId}/albums?limit=${limit}`,
-      `dz:artist:${artistId}:albums:${limit}`,
-      2 * DAY_MS,
-      timeoutMs,
-      { compact: (r) => ({ data: Array.isArray(r?.data) ? r.data.map(slimAlbumSummary) : [] }) }
-    );
+    const sp = this.artistAlbumsSpec(artistId, limit);
+    const res = this.getJson<{ data?: DeezerAlbumSummary[] }>(sp.path, sp.cacheKey, sp.ttlMs, timeoutMs, sp.options);
     return Array.isArray(res?.data) ? res!.data : [];
   }
 
@@ -422,24 +548,14 @@ export class DeezerClient {
   getAlbum(albumId: number, timeoutMs = 4000): DeezerAlbumDetail | null {
     // MusicCatalog caches the compact CanonicalAlbum under album_v2:al-{id}; persisting raw
     // 20 KB Deezer album payloads alongside it would double-cache and exhaust the 50 MiB KV quota.
-    return this.getJson<DeezerAlbumDetail>(
-      `/album/${albumId}`,
-      `dz:album:${albumId}`,
-      30 * 60 * 1000,
-      timeoutMs,
-      { persist: false }
-    );
+    const sp = this.albumSpec(albumId);
+    return this.getJson<DeezerAlbumDetail>(sp.path, sp.cacheKey, sp.ttlMs, timeoutMs, sp.options);
   }
 
   /** getAlbum, with the outcome (see getJsonEx) so callers can tell "no such album" from "no answer". */
   getAlbumEx(albumId: number, timeoutMs = 4000) {
-    return this.getJsonEx<DeezerAlbumDetail>(
-      `/album/${albumId}`,
-      `dz:album:${albumId}`,
-      30 * 60 * 1000,
-      timeoutMs,
-      { persist: false }
-    );
+    const sp = this.albumSpec(albumId);
+    return this.getJsonEx<DeezerAlbumDetail>(sp.path, sp.cacheKey, sp.ttlMs, timeoutMs, sp.options);
   }
 
   /**
@@ -464,7 +580,7 @@ export class DeezerClient {
         complete = false;
         break;
       }
-      const key = index === 0 ? `dz:album:${albumId}:tracks:${limit}` : `dz:album:${albumId}:tracks:${limit}:i${index}`;
+      const key = index === 0 ? this.albumTracksSpec(albumId, limit).cacheKey : `dz:album:${albumId}:tracks:${limit}:i${index}`;
       keys.push(key);
       const res = this.getJsonEx<{ data?: DeezerTrack[]; total?: number; next?: string }>(
         index === 0 ? `/album/${albumId}/tracks?limit=${limit}` : `/album/${albumId}/tracks?limit=${limit}&index=${index}`,
@@ -530,39 +646,24 @@ export class DeezerClient {
   searchArtists(query: string, limit = 8, timeoutMs = 1500): DeezerArtist[] {
     const q = encodeURIComponent(query.trim());
     if (!q) return [];
-    const res = this.getJson<{ data?: DeezerArtist[] }>(
-      `/search/artist?q=${q}&limit=${limit}`,
-      `dz:search:ar:${query.trim().toLowerCase()}:${limit}`,
-      15 * 60 * 1000,
-      timeoutMs,
-      { persist: false }
-    );
+    const sp = this.searchArtistsSpec(query, limit)!;
+    const res = this.getJson<{ data?: DeezerArtist[] }>(sp.path, sp.cacheKey, sp.ttlMs, timeoutMs, sp.options);
     return Array.isArray(res?.data) ? res!.data : [];
   }
 
   searchAlbums(query: string, limit = 10, timeoutMs = 1500): DeezerAlbumSummary[] {
     const q = encodeURIComponent(query.trim());
     if (!q) return [];
-    const res = this.getJson<{ data?: DeezerAlbumSummary[] }>(
-      `/search/album?q=${q}&limit=${limit}`,
-      `dz:search:al:${query.trim().toLowerCase()}:${limit}`,
-      15 * 60 * 1000,
-      timeoutMs,
-      { persist: false }
-    );
+    const sp = this.searchAlbumsSpec(query, limit)!;
+    const res = this.getJson<{ data?: DeezerAlbumSummary[] }>(sp.path, sp.cacheKey, sp.ttlMs, timeoutMs, sp.options);
     return Array.isArray(res?.data) ? res!.data : [];
   }
 
   searchTracks(query: string, limit = 12, timeoutMs = 1500): DeezerTrack[] {
     const q = encodeURIComponent(query.trim());
     if (!q) return [];
-    const res = this.getJson<{ data?: DeezerTrack[] }>(
-      `/search/track?q=${q}&limit=${limit}`,
-      `dz:search:tr:${query.trim().toLowerCase()}:${limit}`,
-      15 * 60 * 1000,
-      timeoutMs,
-      { persist: false }
-    );
+    const sp = this.searchTracksSpec(query, limit)!;
+    const res = this.getJson<{ data?: DeezerTrack[] }>(sp.path, sp.cacheKey, sp.ttlMs, timeoutMs, sp.options);
     return Array.isArray(res?.data) ? res!.data : [];
   }
 }

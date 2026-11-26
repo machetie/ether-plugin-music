@@ -17,6 +17,7 @@ import { KVCache, HOUR_MS, DAY_MS, rethrowHostFault } from "./kv.ts";
 import {
   DeezerClient,
   RateLimitError,
+  type DeezerSpec,
   type DeezerAlbumDetail,
   type DeezerAlbumSummary,
   type DeezerArtist,
@@ -188,6 +189,29 @@ export function recordingOf(isrc?: string): string | undefined {
 export const PLAYLIST_PICKS = 10;
 /** At most this many tracks are read from one imported link. */
 const IMPORT_MAX_TRACKS = 500;
+// Live search with parallel HTTP. Every batch timeout comes from one deadline (start + 1800 ms,
+// the host waits about 2 s): a batch gets min(its cap, time left - margin) and is skipped when
+// less than SEARCH_MIN_BATCH_MS remain. Worst case (every batch runs into its timeout), with the
+// batches in this order: round 1 (cap 800) ends at 800; the artist-albums fallback (cap 600) at
+// 1400; round 2 (cap 700, 1800-1400-50 = 350 left) at 1750; the track-page batch finds only 50 ms
+// left and is skipped. Without the fallback: 800 + 700 = 1500, then the track-page batch gets
+// 1800-1500-50 = 250 and ends at 1750. Either way the last request ends by 1750 ms; the only
+// later work is cache reads, and the optional IMDb concert lookup (one request of 550 ms) starts
+// only before 1150 ms, so it ends by 1700 ms.
+const SEARCH_ROUND1_TIMEOUT_MS = 800;
+const SEARCH_ROUND2_TIMEOUT_MS = 700;
+const SEARCH_FALLBACK_TIMEOUT_MS = 600;
+const SEARCH_DEADLINE_MS = 1800;
+const SEARCH_BATCH_MARGIN_MS = 50;
+const SEARCH_MIN_BATCH_MS = 250;
+const SEARCH_ROUND2_MIN_USEFUL_MS = 550;
+const SEARCH_CONCERT_LOOKUP_BEFORE_MS = 1150;
+const SEARCH_BUDGET_MS = 1700;
+/** Albums with more tracks than one /tracks page holds (second page = a sequential fetch). */
+const SEARCH_MAX_ONE_PAGE_TRACKS = 100;
+/** A namesake artist with fewer fans than this (and under 2% of the real hit's) loses "exact name first". */
+const NAMESAKE_FAN_FLOOR = 25_000;
+const NAMESAKE_FAN_RATIO = 0.02;
 /** One /identify call stops starting new lookups after this long (its deadline is 10 s). */
 const IDENTIFY_BUDGET_MS = 6500;
 
@@ -1510,6 +1534,49 @@ export class MusicCatalog {
     return { upserts, deletes: [], nextCursor: bucket, complete: true };
   }
 
+  /** Whether Deezer's album record says the album's tracks come from the /tracks endpoint too. */
+  private albumNeedsTrackEndpoint(detail: DeezerAlbumDetail): boolean {
+    const embedded = detail.tracks?.data || [];
+    return embedded.length === 0 || (detail.nb_tracks || 0) > 25 || (detail.nb_tracks || 0) > embedded.length;
+  }
+
+  /**
+   * True when loadCanonicalAlbum can answer from the cache alone: the canonical album is stored,
+   * or its Deezer record is cached together with the track page it needs. Used by search so a
+   * slow or failed fetch is skipped instead of awaited a second time.
+   */
+  private albumIsWarm(deezerAlbumId: number): boolean {
+    const existing = this.cache.get<CanonicalAlbum>(`album_v2:${albumExternalId(deezerAlbumId)}`);
+    if (existing && existing.tracks.length > 0) return true;
+    const detail = this.dz.peek<DeezerAlbumDetail>(this.dz.albumSpec(deezerAlbumId));
+    if (!detail || !detail.title || !detail.artist?.id) return false;
+    if (!this.albumNeedsTrackEndpoint(detail)) return true;
+    // More than one page of tracks: reading page 2 would be a sequential fetch, so not warm.
+    if ((detail.nb_tracks || 0) > SEARCH_MAX_ONE_PAGE_TRACKS) return false;
+    const page = this.dz.peek<{ data?: DeezerTrack[]; total?: number; next?: string }>(this.dz.albumTracksSpec(deezerAlbumId, 100));
+    if (page === null) return false;
+    const got = Array.isArray(page.data) ? page.data.length : 0;
+    if (page.next || (typeof page.total === "number" && page.total > got)) return false;
+    return true;
+  }
+
+  /**
+   * The album for the batch search path, never fetching: the stored canonical album, one built
+   * from the warm cache, or (same rule as loadCanonicalAlbumResult) an expired stored copy when
+   * the fresh fetch did not arrive (failed, rate gate, quota cooldown), marked stale.
+   */
+  private albumForSearch(deezerAlbumId: number, timeoutMs: number): CanonicalAlbum | null {
+    const metaKey = `album_v2:${albumExternalId(deezerAlbumId)}`;
+    const fresh = this.cache.get<CanonicalAlbum>(metaKey);
+    if (fresh && fresh.tracks.length > 0) return fresh;
+    if (this.albumIsWarm(deezerAlbumId)) {
+      const canonical = this.loadCanonicalAlbum(deezerAlbumId, { allowMusicBrainz: false, timeoutMs });
+      if (canonical) return canonical;
+    }
+    const stale = this.cache.getStale<CanonicalAlbum>(metaKey);
+    return stale && Array.isArray(stale.tracks) && stale.tracks.length > 0 ? { ...stale, stale: true } : null;
+  }
+
   /**
    * POST /ether/v1/kinds/music/search
    * Live search across Deezer artists, albums, and tracks within interactive budget (~1.6s).
@@ -1521,6 +1588,14 @@ export class MusicCatalog {
     if (!q) return { items: [] };
 
     const startMs = this.env.now();
+    // With concurrent HTTP the searches and the album details are fetched in two parallel rounds
+    // and everything below reads the warm cache; without it the calls run one after another.
+    const batch = typeof this.env.http.fetchMany === "function";
+    // Per-request timeout for the next batch from the one deadline; 0 = too little time, skip it.
+    const batchTimeout = (cap: number): number => {
+      const left = startMs + SEARCH_DEADLINE_MS - this.env.now();
+      return left < SEARCH_MIN_BATCH_MS ? 0 : Math.min(cap, left - SEARCH_BATCH_MARGIN_MS);
+    };
     const wantsNovelty = /\b(?:tribute|karaoke|lullab(?:y|ies)|remix(?:es)?|tabata|8-?bit|salute|cover)\b/i.test(q);
     const out: KindItem[] = [];
     const emittedIds = new Set<string>();
@@ -1541,8 +1616,9 @@ export class MusicCatalog {
       const extId = artistExternalId(ar.id);
       const existingIdx = artistIdxById.get(extId);
       let data = ar;
-      if (hydrateIfSparse && !(data.nb_fan && data.nb_fan > 0) && this.env.now() - startMs < 950) {
-        const full = this.dz.getArtist(ar.id);
+      if (hydrateIfSparse && !(data.nb_fan && data.nb_fan > 0) && (batch || this.env.now() - startMs < 950)) {
+        // With parallel fetching only an answer already in the cache is used; nothing waits again.
+        const full = batch ? this.dz.getCachedArtist(ar.id) : this.dz.getArtist(ar.id);
         if (full) {
           data = {
             id: full.id || ar.id,
@@ -1590,7 +1666,20 @@ export class MusicCatalog {
     }
 
     // 1. Live search artists and albums within Ether's 2.0s interactive liveSearch budget.
-    const rawArtists = this.dz.searchArtists(q, 6, 650);
+    //    Round 1 (parallel): artist, album and track search in one batch.
+    let rawTrackHits: DeezerTrack[] = [];
+    if (batch) {
+      const specs = [this.dz.searchArtistsSpec(q, 6), this.dz.searchAlbumsSpec(q, 10), this.dz.searchTracksSpec(q, 15)];
+      const t1 = batchTimeout(SEARCH_ROUND1_TIMEOUT_MS);
+      if (t1 > 0) this.dz.prefetch(specs.filter((sp) => sp !== null).map((sp) => ({ ...sp!, timeoutMs: t1 })));
+      const trs = this.dz.peek<{ data?: DeezerTrack[] }>(specs[2] || { cacheKey: "" });
+      rawTrackHits = Array.isArray(trs?.data) ? trs!.data! : [];
+    }
+    const peekList = <T>(sp: { cacheKey: string; options?: { persist?: boolean } } | null): T[] => {
+      const res = sp ? this.dz.peek<{ data?: T[] }>(sp) : null;
+      return Array.isArray(res?.data) ? res!.data! : [];
+    };
+    const rawArtists = batch ? peekList<DeezerArtist>(this.dz.searchArtistsSpec(q, 6)) : this.dz.searchArtists(q, 6, 650);
     // Skip 0-album ghost duplicates and deduplicate by normalized name (keeping highest fan count).
     const artistsByName = new Map<string, (typeof rawArtists)[number]>();
     for (const a of rawArtists) {
@@ -1603,11 +1692,11 @@ export class MusicCatalog {
         artistsByName.set(key, a);
       }
     }
-    const artists = Array.from(artistsByName.values())
+    let artists = Array.from(artistsByName.values())
       .sort((a, b) => (b.nb_fan || 0) - (a.nb_fan || 0))
       .slice(0, 4);
 
-    const rawAlbums = this.dz.searchAlbums(q, 8, 650);
+    const rawAlbums = batch ? peekList<DeezerAlbumSummary>(this.dz.searchAlbumsSpec(q, 10)) : this.dz.searchAlbums(q, 8, 650);
     // Prioritize canonical full albums over EPs/singles and drop derivative/tribute spam.
     const filteredAlbums = rawAlbums.filter((al) => {
       if (!al?.id || !al.artist?.id) return false;
@@ -1623,26 +1712,174 @@ export class MusicCatalog {
     const candidateAlbums = studioAlbumMatches.length > 0 ? studioAlbumMatches : filteredAlbums;
 
     const albumsToHydrate: number[] = [];
+    const maxChosenAlbums = batch ? 4 : 3;
     for (const al of candidateAlbums) {
-      if (albumsToHydrate.length < 3 && !albumsToHydrate.includes(al.id)) {
+      if (albumsToHydrate.length < maxChosenAlbums && !albumsToHydrate.includes(al.id)) {
         albumsToHydrate.push(al.id);
       }
     }
+    const normQuery = normalizeText(q);
+    // Track hits that may be shown (same filters for the parallel path and the sequential step 4).
+    const trackHitOk = (tr: DeezerTrack): boolean => {
+      if (!tr?.id || !tr.album?.id || !tr.artist?.id) return false;
+      if (!wantsNovelty && isTributeOrNoveltyRelease(tr.artist.name || "", tr.album.title || tr.title)) return false;
+      if (!wantsNovelty && (isDerivativeAlbumEdition(tr.album.title || "") || isRemixOrBSideEdition(tr.album.title || ""))) return false;
+      return true;
+    };
+    // Deezer's order is relevance-ranked; among equal titles the more popular recording goes first.
+    const trackHits: DeezerTrack[] = [];
+    if (batch) {
+      const firstPos = new Map<string, number>();
+      const ok = rawTrackHits.filter(trackHitOk);
+      ok.forEach((tr, i) => { const k = normalizeText(tr.title); if (!firstPos.has(k)) firstPos.set(k, i); });
+      const order = new Map(ok.map((tr, i) => [tr, i] as const));
+      trackHits.push(...ok.sort((a, b) =>
+        (firstPos.get(normalizeText(a.title))! - firstPos.get(normalizeText(b.title))!) ||
+        ((b.rank || 0) - (a.rank || 0)) ||
+        (order.get(a)! - order.get(b)!)));
+    }
+
+    // Albums of the top track hits (distinct) join the album-search picks, so a matched song
+    // becomes a real library track with its full album. The round-2 order is fixed below by
+    // interleaving; the album of the #1 track hit always comes first (a famous song with cover
+    // singles named after it must not lose its own album to them).
+    const trackAlbumIds: number[] = [];
+    if (batch) {
+      for (const tr of trackHits) {
+        if (trackAlbumIds.length < 6 && !trackAlbumIds.includes(tr.album!.id)) trackAlbumIds.push(tr.album!.id);
+      }
+    }
+    const distinctWanted = (): number => new Set([...albumsToHydrate, ...trackAlbumIds]).size;
 
     // 2. If album search had fewer than 2 hits, pull top studio albums for the #1 matched artist
-    if (artists[0] && albumsToHydrate.length < 2 && this.env.now() - startMs < 750) {
-      const topArtistAlbums = this.dz.getArtistAlbums(artists[0].id, 8);
+    if (artists[0] && distinctWanted() < 2 && (batch ? batchTimeout(SEARCH_FALLBACK_TIMEOUT_MS) > 0 : this.env.now() - startMs < 750)) {
+      let topArtistAlbums: DeezerAlbumSummary[];
+      if (batch) {
+        // One more parallel batch (a single request); the answer is read from the cache only.
+        const sp = this.dz.artistAlbumsSpec(artists[0].id, 8);
+        this.dz.prefetch([{ ...sp, timeoutMs: batchTimeout(SEARCH_FALLBACK_TIMEOUT_MS) }]);
+        topArtistAlbums = peekList<DeezerAlbumSummary>(sp);
+      } else {
+        topArtistAlbums = this.dz.getArtistAlbums(artists[0].id, 8);
+      }
       for (const al of topArtistAlbums) {
         if (
           al.id &&
           !isDerivativeAlbumEdition(al.title) &&
           !isRemixOrBSideEdition(al.title) &&
           !albumsToHydrate.includes(al.id) &&
-          albumsToHydrate.length < 2
+          !trackAlbumIds.includes(al.id) &&
+          distinctWanted() < 2
         ) {
           albumsToHydrate.push(al.id);
         }
       }
+    }
+
+    // Round 2 (parallel, at most PREFETCH_MAX_BATCH = 6 requests, in priority order). Albums:
+    // the #1 track hit's album always first, then album-search pick 1, track-hit album 2,
+    // album-search pick 2, track-hit album 3 ... (distinct). Artist records: only the #1 track
+    // hit's artist (fan count for ranking), and only when the artist search did not return it
+    // with fans; it sits after the first two albums so it can never displace them. A failed item
+    // is just not cached.
+    if (batch) {
+      const ordered: number[] = [];
+      const addAlbum = (id: number | undefined) => { if (id && !ordered.includes(id)) ordered.push(id); };
+      addAlbum(trackAlbumIds[0]);
+      for (let i = 0; i < Math.max(albumsToHydrate.length, trackAlbumIds.length); i++) {
+        addAlbum(albumsToHydrate[i]);
+        addAlbum(trackAlbumIds[i + 1]);
+      }
+      albumsToHydrate.length = 0;
+      albumsToHydrate.push(...ordered.slice(0, 8));
+      const known = new Set(artists.filter((a) => (a.nb_fan || 0) > 0).map((a) => a.id));
+      const topArtist = trackHits[0]?.artist?.id;
+      const wantArtists: number[] = [];
+      if (topArtist && !known.has(topArtist) && !this.dz.getCachedArtist(topArtist)) wantArtists.push(topArtist);
+      // The #1 hit's album must be able to get its track page in the next batch: unless it is
+      // warm already, round 2 leaves SEARCH_MIN_BATCH_MS + margin of the deadline for that batch
+      // (only when round 2 still gets a usable timeout that way).
+      const topAlbumId = albumsToHydrate[0];
+      const needTopPage = trackHits.length > 0 && topAlbumId !== undefined && !this.albumIsWarm(topAlbumId);
+      let t2 = batchTimeout(SEARCH_ROUND2_TIMEOUT_MS);
+      if (needTopPage) {
+        const left = startMs + SEARCH_DEADLINE_MS - this.env.now();
+        const reserved = Math.min(SEARCH_ROUND2_TIMEOUT_MS, left - SEARCH_BATCH_MARGIN_MS - (SEARCH_MIN_BATCH_MS + SEARCH_BATCH_MARGIN_MS));
+        // Only when round 2 keeps a timeout Deezer usually meets (~450 ms a call): a shorter one
+        // would time out every album and leave nothing hydrated.
+        if (reserved >= SEARCH_ROUND2_MIN_USEFUL_MS) t2 = reserved;
+      }
+      if (t2 > 0) {
+        const albumSpecs = albumsToHydrate.map((id) => ({ ...this.dz.albumSpec(id), timeoutMs: t2 }));
+        const artistSpecs = wantArtists.map((id) => ({ ...this.dz.artistSpec(id), timeoutMs: t2 }));
+        this.dz.prefetch([...albumSpecs.slice(0, 2), ...artistSpecs, ...albumSpecs.slice(2)]);
+      }
+      // Longer albums list their tracks on a second endpoint; warm its first page too (one more
+      // parallel batch) when the time allows, so loadCanonicalAlbum never fetches on its own.
+      // The #1 hit's album comes first in the batch. An album with more than one page of tracks
+      // is left out (it would need a sequential fetch).
+      const t3 = batchTimeout(SEARCH_ROUND2_TIMEOUT_MS);
+      if (t3 > 0) {
+        const more: DeezerSpec[] = [];
+        for (const id of albumsToHydrate) {
+          if (this.cache.get(`album_v2:${albumExternalId(id)}`)) continue;
+          const d = this.dz.peek<DeezerAlbumDetail>(this.dz.albumSpec(id));
+          if (d && this.albumNeedsTrackEndpoint(d) && (d.nb_tracks || 0) <= SEARCH_MAX_ONE_PAGE_TRACKS) {
+            more.push({ ...this.dz.albumTracksSpec(id, 100), timeoutMs: t3 });
+          }
+        }
+        if (more.length > 0) this.dz.prefetch(more);
+      }
+      // Artist order: exact-name matches first (unless dwarfed, see below), then by fans; the
+      // artists of the top track hits and the top album hit join the list so a namesake with few
+      // fans cannot sit above the real artist.
+      const byName = new Map<string, DeezerArtist>();
+      const consider = (a: DeezerArtist | null | undefined) => {
+        if (!a?.id || !a.name) return;
+        if (!wantsNovelty && isTributeOrNoveltyRelease(a.name)) return;
+        const key = normalizeText(a.name);
+        const prev = byName.get(key);
+        if (!prev || (a.nb_fan || 0) > (prev.nb_fan || 0)) byName.set(key, a);
+      };
+      for (const a of artists) consider(a);
+      const withRecord = (ar: { id: number; name: string }): DeezerArtist => {
+        const cached = this.dz.getCachedArtist(ar.id);
+        return { id: ar.id, name: ar.name, ...(cached ? { nb_fan: cached.nb_fan, nb_album: cached.nb_album, picture_xl: cached.picture_xl, picture_big: cached.picture_big } : {}) };
+      };
+      const trackRank = new Map<number, number>();
+      for (const tr of trackHits.slice(0, 6)) {
+        consider(withRecord(tr.artist!));
+        trackRank.set(tr.artist!.id, Math.max(trackRank.get(tr.artist!.id) || 0, tr.rank || 0));
+      }
+      const topTrackArtistId = trackHits[0]?.artist?.id ?? 0;
+      const topAlbum = candidateAlbums[0];
+      const topAlbumArtistId = topAlbum?.artist?.id ?? 0;
+      if (topAlbum?.artist?.id) consider(withRecord({ id: topAlbum.artist.id, name: topAlbum.artist.name }));
+      // Fan count to rank by. Unknown (not fetched) is not 0 for the artist of the top track or
+      // top album hit: it is estimated from that evidence (the track's Deezer rank; for an album
+      // hit at least the namesake floor), so it stays ahead of artists with tiny fan counts.
+      const fansOf = (a: DeezerArtist): number => {
+        if (typeof a.nb_fan === "number") return a.nb_fan;
+        let est = 0;
+        if (a.id === topTrackArtistId) est = Math.max(est, trackRank.get(a.id) || 0);
+        if (a.id === topAlbumArtistId) est = Math.max(est, NAMESAKE_FAN_FLOOR, topAlbum?.fans || 0);
+        return est;
+      };
+      const all = Array.from(byName.values());
+      const refFans = all
+        .filter((a) => a.id === topTrackArtistId || a.id === topAlbumArtistId)
+        .reduce((m, a) => Math.max(m, fansOf(a)), 0);
+      // Exact-name first, but not for a namesake dwarfed by the artist of the top hit (same
+      // thresholds as exactTitleCollision in emitMatchedArtists).
+      const exactFirst = (a: DeezerArtist): boolean => {
+        if (normalizeText(a.name) !== normQuery) return false;
+        if (a.id === topTrackArtistId || a.id === topAlbumArtistId) return true;
+        const f = fansOf(a);
+        return !(f < NAMESAKE_FAN_FLOOR && f < refFans * NAMESAKE_FAN_RATIO);
+      };
+      artists = all
+        .sort((a, b) => (Number(exactFirst(b)) - Number(exactFirst(a))) || (fansOf(b) - fansOf(a)))
+        .slice(0, 4);
     }
 
     // 3. Hydrate top albums + their primary artists & tracks FIRST so real studio releases
@@ -1650,34 +1887,55 @@ export class MusicCatalog {
     //    any minor artist matches or cover singles.
     const artistGenresSeen = new Map<string, string[]>();
     const hydratedAlbums: CanonicalAlbum[] = [];
-    for (let i = 0; i < albumsToHydrate.length; i++) {
-      if (this.env.now() - startMs > 1200) break;
-      const canonical = this.loadCanonicalAlbum(albumsToHydrate[i], { allowMusicBrainz: false });
-      if (!canonical) continue;
-      hydratedAlbums.push(canonical);
-      // Hydrate the #1 album's artist with real fan count & portrait so e.g. AC/DC ranks authentically.
-      ensureArtist({ id: canonical.deezerArtistId, name: canonical.artistName }, i === 0);
+    const noteAlbumGenres = (canonical: CanonicalAlbum) => {
       if (canonical.genres.length > 0) {
         const prev = artistGenresSeen.get(canonical.artistId) || [];
         artistGenresSeen.set(canonical.artistId, uniqueStrings([...prev, ...canonical.genres]));
       }
-      pushUnique(this.buildAlbumItem(canonical));
-      for (const trItem of this.buildTrackItems(canonical)) {
-        pushUnique(trItem);
-      }
-    }
-
+    };
     // Emit matched artists (skipping tiny namesake tribute acts when a famous album dominated the query).
-    const maxHydratedAlbumFans = hydratedAlbums.reduce((m, a) => Math.max(m, a.fans || 0), 0);
-    const normQuery = normalizeText(q);
-    for (const a of artists) {
-      const exactTitleCollision =
-        !wantsNovelty &&
-        maxHydratedAlbumFans >= 50_000 &&
-        (a.nb_fan || 0) < 25_000 &&
-        hydratedAlbums.some((ha) => normalizeText(ha.title) === normQuery && normalizeText(a.name) === normQuery);
-      if (exactTitleCollision) continue;
-      ensureArtist(a);
+    const emitMatchedArtists = () => {
+      const maxHydratedAlbumFans = hydratedAlbums.reduce((m, a) => Math.max(m, a.fans || 0), 0);
+      for (const a of artists) {
+        const exactTitleCollision =
+          !wantsNovelty &&
+          maxHydratedAlbumFans >= 50_000 &&
+          (a.nb_fan || 0) < 25_000 &&
+          hydratedAlbums.some((ha) => normalizeText(ha.title) === normQuery && normalizeText(a.name) === normQuery);
+        if (exactTitleCollision) continue;
+        ensureArtist(a);
+      }
+    };
+    if (batch) {
+      // Everything is in the warm cache now: read the albums, then list the ranked artists
+      // first and the albums after them. Album tracks follow the direct track hits (below).
+      for (const id of albumsToHydrate) {
+        if (this.env.now() - startMs > SEARCH_BUDGET_MS) break;
+        const canonical = this.albumForSearch(id, 400);
+        if (canonical) hydratedAlbums.push(canonical);
+      }
+      emitMatchedArtists();
+      for (let i = 0; i < hydratedAlbums.length; i++) {
+        const canonical = hydratedAlbums[i];
+        ensureArtist({ id: canonical.deezerArtistId, name: canonical.artistName }, i === 0);
+        noteAlbumGenres(canonical);
+        pushUnique(this.buildAlbumItem(canonical));
+      }
+    } else {
+      for (let i = 0; i < albumsToHydrate.length; i++) {
+        if (this.env.now() - startMs > 1200) break;
+        const canonical = this.loadCanonicalAlbum(albumsToHydrate[i], { allowMusicBrainz: false });
+        if (!canonical) continue;
+        hydratedAlbums.push(canonical);
+        // Hydrate the #1 album's artist with real fan count & portrait so e.g. AC/DC ranks authentically.
+        ensureArtist({ id: canonical.deezerArtistId, name: canonical.artistName }, i === 0);
+        noteAlbumGenres(canonical);
+        pushUnique(this.buildAlbumItem(canonical));
+        for (const trItem of this.buildTrackItems(canonical)) {
+          pushUnique(trItem);
+        }
+      }
+      emitMatchedArtists();
     }
 
     // Backfill real genres onto searched artists whose genre list defaulted to ["Pop"]
@@ -1709,7 +1967,7 @@ export class MusicCatalog {
     // Dynamic zero-auth concert film discovery when the query explicitly asks for live/concert
     // footage and curated matches were sparse.
     const looksConcertQuery = /\b(?:concert|live|unplugged|tour|stadium|wembley|pompeii|festival|montreux|basement|show|film)\b/i.test(q);
-    if (looksConcertQuery && matchedCuratedConcerts.length < 2 && this.env.now() - startMs < 1300) {
+    if (looksConcertQuery && matchedCuratedConcerts.length < 2 && this.env.now() - startMs < (batch ? SEARCH_CONCERT_LOOKUP_BEFORE_MS : 1300)) {
       const topArtist = matchedArtistIdsForConcerts[0];
       if (topArtist) {
         const liveHits = searchLiveConcerts(this.env, this.cache, q, topArtist, 550);
@@ -1720,9 +1978,10 @@ export class MusicCatalog {
     }
 
     // 4. Direct track search results (when searching by song title and budget remains)
-    if (this.env.now() - startMs < 1200) {
-      const tracks = this.dz.searchTracks(q, 6, 550);
-      for (const tr of tracks) {
+    if (batch || this.env.now() - startMs < 1200) {
+      const tracks = batch ? trackHits : this.dz.searchTracks(q, 6, 550);
+      for (let trIdx = 0; trIdx < tracks.length; trIdx++) {
+        const tr = tracks[trIdx];
         if (!tr.id || !tr.album?.id || !tr.artist?.id) continue;
         if (!wantsNovelty && isTributeOrNoveltyRelease(tr.artist.name || "", tr.album.title || tr.title)) continue;
         if (!wantsNovelty && (isDerivativeAlbumEdition(tr.album.title || "") || isRemixOrBSideEdition(tr.album.title || ""))) continue;
@@ -1734,7 +1993,9 @@ export class MusicCatalog {
         // clobber an existing full album record (summary, duration, childCount, year) or
         // pollute the library with 0-track / idx=0 cover singles.
         let canonical = this.cache.get<CanonicalAlbum>(`album_v2:${extAlbId}`);
-        if (!canonical && this.env.now() - startMs < 1350) {
+        if (!canonical && batch) {
+          canonical = this.albumForSearch(tr.album.id, 450);
+        } else if (!canonical && this.env.now() - startMs < 1350) {
           canonical = this.loadCanonicalAlbum(tr.album.id, { allowMusicBrainz: false, timeoutMs: 450 });
         }
         if (canonical) {
@@ -1752,10 +2013,17 @@ export class MusicCatalog {
           if (builtTracks.some((t) => t.title.toLowerCase() === String(tr.title || "").toLowerCase())) {
             continue;
           }
-        } else if (hydratedAlbums.length > 0) {
+        } else if (hydratedAlbums.length > 0 && (!batch || trIdx >= 3)) {
           // Already returned hydrated canonical albums for this query; don't inject bare cover stubs.
           continue;
         } else {
+          // Stub from the track search data, so Deezer's best hits are not lost when their album
+          // did not arrive in time (same shape and hints as playlistTrackItems: the track plays,
+          // the album fills in when opened). Safe: this branch runs only when no canonical album
+          // exists here (not stored fresh, not stored stale, not hydrated this search), the album
+          // item is skipped when its id is already in the response, and tracks of an album that
+          // is in the response hydrated took the canonical branch above; so a stub never
+          // overwrites a fuller record. Only the top 3 hits get a stub next to hydrated albums.
           ensureArtist({ id: tr.artist.id, name: tr.artist.name });
           if (!emittedIds.has(extAlbId)) {
             const rt = classifyReleaseType(undefined, tr.album.title);
@@ -1788,12 +2056,14 @@ export class MusicCatalog {
             id: extTrId,
             level: "track",
             parentId: extAlbId,
-            index: tr.track_position || 1,
+            // The track search carries no album position: no index rather than a false 1.
+            ...(tr.track_position ? { index: tr.track_position } : {}),
             title: tr.title,
             summary: `${tr.artist.name} · ${tr.album.title} · ${formatDuration(tr.duration)}`,
             rating: tr.rank ? Math.round(Math.min(9.9, Math.max(5.5, 5.5 + (Math.min(tr.rank, 1_000_000) / 1_000_000) * 4.2)) * 10) / 10 : 5.5,
             playable: true,
             art: makeArt(tr.album.cover_xl, tr.album.cover_big),
+            recording: recordingOf(tr.isrc),
             fields: {
               genres: ["Pop"],
               artistName: tr.artist.name,
@@ -1803,6 +2073,8 @@ export class MusicCatalog {
               disc: tr.disk_number || 1,
             },
             hints: {
+              trackArtistName: tr.artist.name,
+              isrc: tr.isrc,
               albumId: extAlbId,
               deezerAlbumId: tr.album.id,
               deezerTrackId: tr.id,
@@ -1811,9 +2083,19 @@ export class MusicCatalog {
               albumTitle: tr.album.title,
               durationSec: tr.duration,
               disc: tr.disk_number || 1,
-              trackNumber: tr.track_position || 1,
+              ...(tr.track_position ? { trackNumber: tr.track_position } : {}),
             },
           });
+        }
+      }
+    }
+
+    // The other tracks of the hydrated albums come after the direct track hits (they make the
+    // albums playable). Their index stays the position on the album.
+    if (batch) {
+      for (const canonical of hydratedAlbums) {
+        for (const trItem of this.buildTrackItems(canonical)) {
+          pushUnique(trItem);
         }
       }
     }

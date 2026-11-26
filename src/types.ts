@@ -245,6 +245,11 @@ export interface HostEnv {
   };
   http: {
     fetch: (req: HttpFetchRequest) => HttpFetchResponse;
+    /** Concurrent GETs on the host (v0.3.18+); absent on older hosts and in test fakes. Answers keep input order. */
+    fetchMany?: (
+      reqs: HttpFetchRequest[],
+      opts?: { concurrency?: number }
+    ) => Array<HttpFetchResponse | { error: { code: string; message: string } }>;
   };
   settings: {
     get: () => Record<string, unknown>;
