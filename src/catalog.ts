@@ -1638,7 +1638,7 @@ export class MusicCatalog {
    * from the warm cache, or (same rule as loadCanonicalAlbumResult) an expired stored copy when
    * the fresh fetch did not arrive (failed, rate gate, quota cooldown), marked stale.
    */
-  private albumForSearch(deezerAlbumId: number, timeoutMs: number): CanonicalAlbum | null {
+  private albumForSearch(deezerAlbumId: number, timeoutMs: number): LoadedAlbum | null {
     const metaKey = `album_v2:${albumExternalId(deezerAlbumId)}`;
     const fresh = this.cache.get<CanonicalAlbum>(metaKey);
     if (fresh && fresh.tracks.length > 0) return fresh;
