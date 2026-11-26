@@ -407,6 +407,25 @@ export class DeezerClient {
     return res && res.id ? (res as DeezerPlaylist) : null;
   }
 
+  /** Like getPlaylist, but kept for one hour only, so a chart read in a new change bucket is
+   * never a copy as old as the bucket (getPlaylist keeps 6 h). A failed fetch serves the last copy. */
+  getPlaylistFresh(playlistId: number, timeoutMs = 4000): DeezerPlaylist | null {
+    const res = this.getJson<any>(
+      `/playlist/${playlistId}`,
+      `dz:plfresh:${playlistId}`,
+      HOUR_MS,
+      timeoutMs,
+      {
+        compact: (r) => ({
+          id: r?.id, title: r?.title, description: r?.description || "", nb_tracks: r?.nb_tracks, fans: r?.fans,
+          picture_xl: r?.picture_xl, picture_big: r?.picture_big, user: r?.creator ? { name: r.creator.name } : undefined,
+          tracks: Array.isArray(r?.tracks?.data) ? r.tracks.data.slice(0, 100).map((t: DeezerTrack) => slimTrack(t, true)) : [],
+        }),
+      }
+    );
+    return res && res.id ? (res as DeezerPlaylist) : null;
+  }
+
   /** Deezer's keyless artist radio: tracks by the artist and artists like them. */
   getArtistRadio(artistId: number, limit = 40, timeoutMs = 4000): DeezerTrack[] {
     const res = this.getJson<{ data?: DeezerTrack[] }>(

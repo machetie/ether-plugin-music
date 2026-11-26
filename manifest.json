@@ -96,6 +96,12 @@
           ],
           "default": "standard"
         },
+        "chartCountries": {
+          "type": "string",
+          "title": "Country charts",
+          "description": "Daily Top 100 charts to offer, comma-separated, in the order you want them: country names or two-letter codes (for example USA, UK, DE, Japan, KR). Type all for every chart Deezer has (68 countries and Worldwide), or none for no country charts. Deezer has no chart for India, New Zealand, Greece, Pakistan, Hong Kong, Taiwan, Vietnam or Russia. Unknown entries are ignored. A chart you remove is taken out of the library.",
+          "default": "Worldwide, USA, UK, Australia, Germany, France, Spain, Italy, Brazil, Mexico, Japan, South Korea"
+        },
         "enrichMusicBrainz": {
           "type": "boolean",
           "title": "Enrich releases with MusicBrainz",
