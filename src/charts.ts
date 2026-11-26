@@ -82,17 +82,17 @@ export const CHART_COUNTRIES: readonly ChartCountry[] = [
   { name: "Thailand", code: "TH", playlistId: 1362524475 },
   { name: "Tunisia", code: "TN", playlistId: 1362525375 },
   { name: "Turkey", code: "TR", playlistId: 1116189071 },
-  { name: "UK", code: "GB", playlistId: 1111142221 },
+  { name: "United Kingdom", code: "GB", playlistId: 1111142221 },
   { name: "Ukraine", code: "UA", playlistId: 1362526495 },
   { name: "United Arab Emirates", code: "AE", playlistId: 1362491345 },
-  { name: "USA", code: "US", playlistId: 1313621735 },
+  { name: "United States", code: "US", playlistId: 1313621735 },
   { name: "Venezuela", code: "VE", playlistId: 1362527605 },
 ];
 
 /** Other spellings people type, by code. */
 const ALIASES: Record<string, string> = {
-  "united states": "US", "united states of america": "US", "america": "US", "u s": "US", "u s a": "US",
-  "united kingdom": "GB", "great britain": "GB", "england": "GB", "britain": "GB", "u k": "GB",
+  "usa": "US", "united states of america": "US", "america": "US", "u s": "US", "u s a": "US",
+  "great britain": "GB", "england": "GB", "britain": "GB", "u k": "GB",
   "uk": "GB",
   "uae": "AE", "emirates": "AE",
   "korea": "KR", "republic of korea": "KR",

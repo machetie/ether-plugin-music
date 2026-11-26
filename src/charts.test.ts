@@ -4,7 +4,7 @@ import fs from "node:fs";
 import type { HostEnv, HttpFetchRequest, HttpFetchResponse, KindItem } from "./types.ts";
 import { CHART_COUNTRIES, DEFAULT_CHART_COUNTRIES, parseChartCountries, parseChartCountriesEx } from "./charts.ts";
 import { MusicCatalog, CHART_MEMBERS } from "./catalog.ts";
-import { KVCache, readSettings } from "./kv.ts";
+import { KVCache, readSettings, kvKeyClass as kvClass } from "./kv.ts";
 import { DeezerClient } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
 
@@ -67,7 +67,7 @@ test("the manifest default and the code default for chartCountries are the same 
 
 // A host where every chart playlist has 100 distinct tracks (id = playlist id * 1000 + n, except
 // the first 5, shared by all charts), each fetch costs 1 s of the injected clock.
-function chartHost(opts: { failing?: Set<number>; fetchMs?: number } = {}) {
+function chartHost(opts: { failing?: Set<number>; throwing?: Set<number>; editorialDown?: boolean; fetchMs?: number } = {}) {
   const kvMap = new Map<string, string>();
   let now = Date.UTC(2026, 10, 22, 12, 0, 0);
   const fetched: number[] = [];
@@ -87,6 +87,7 @@ function chartHost(opts: { failing?: Set<number>; fetchMs?: number } = {}) {
           now += opts.fetchMs ?? 1000;
           const id = Number(m[1]);
           fetched.push(id);
+          if (opts.throwing?.has(id)) throw new Error("boom");
           if (opts.failing?.has(id)) return { status: 500, body: "" };
           const data = Array.from({ length: 100 }, (_, i) => {
             const n = i < 5 ? 900000 + i : id * 1000 + i;
@@ -95,6 +96,7 @@ function chartHost(opts: { failing?: Set<number>; fetchMs?: number } = {}) {
           return { status: 200, body: JSON.stringify({ id, title: `Chart ${id}`, description: "d", nb_tracks: 100, fans: 1000, picture_xl: "https://cdn.test/p.jpg", creator: { name: "Deezer Charts" }, tracks: { data } }) };
         }
         if (req.url.includes("/chart/0/playlists")) {
+          if (opts.editorialDown) return { status: 500, body: "" };
           return { status: 200, body: JSON.stringify({ data: [{ id: 3155776842, title: "Top Worldwide" }, { id: 777, title: "Editorial" }] }) };
         }
         return { status: 404, body: "" };
@@ -104,13 +106,14 @@ function chartHost(opts: { failing?: Set<number>; fetchMs?: number } = {}) {
     sources: { resolve: () => ({ candidates: [] }) },
   } as unknown as HostEnv;
   const logs: string[] = [];
-  const make = (chartCountries: string) => {
+  // strict = the client index.ts builds for /changes and /browse (throws RateLimitError at the gate).
+  const make = (chartCountries: string, strict = false) => {
     const cache = new KVCache(env);
     const settings = { ...readSettings(env, {}), chartCountries };
-    return new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings);
+    return new MusicCatalog(env, cache, new DeezerClient(env, cache, strict), new MusicBrainzClient(env, cache), settings);
   };
   const bucket = () => `v6-${Math.floor(now / (6 * 3600_000))}`;
-  return { env, kvMap, fetched, logs, make, bucket, advance: (ms: number) => { now += ms; } };
+  return { env, kvMap, fetched, logs, make, opts, bucket, advance: (ms: number) => { now += ms; } };
 }
 
 const playlistsOf = (items: KindItem[] | undefined) => (items || []).filter((i) => i.level === "playlist") as Array<KindItem & { members: string[] }>;
@@ -223,11 +226,15 @@ test("a chart the owner removes is deleted (playlist item only); kept charts are
   const res = after.changes(bucket);
   assert.deepEqual([...(res.deletes || [])].sort(), ["pl-1111143121", "pl-1362508955"]);
   assert.ok(!(res.deletes || []).some((d) => !d.startsWith("pl-")));
-  // Said once; and an unchanged setting deletes nothing.
+  // Sent on a second call too (one lost response must not lose it), then forgotten; an unchanged
+  // setting deletes nothing.
+  assert.deepEqual([...(after.changes(bucket).deletes || [])].sort(), ["pl-1111143121", "pl-1362508955"]);
   assert.deepEqual(after.changes(bucket).deletes, []);
   assert.deepEqual(h.make("France").changes(bucket).deletes, []);
   // "none" removes the rest of the country charts, but not the worldwide picks.
   assert.deepEqual(h.make("none").changes(bucket).deletes, ["pl-1109890291"]);
+  assert.deepEqual(h.make("none").changes(bucket).deletes, ["pl-1109890291"]);
+  assert.deepEqual(h.make("none").changes(bucket).deletes, []);
 });
 
 test("unknown setting entries are logged once", () => {
@@ -243,7 +250,7 @@ test("KV footprint of chart playlists: small, in an evictable class", async () =
   const h = chartHost();
   const cat = h.make("all");
   for (let i = 0; i < 12; i++) cat.changes(h.bucket());
-  const keys = [...h.kvMap.keys()].filter((k) => k.startsWith("dz:plfresh:"));
+  const keys = [...h.kvMap.keys()].filter((k) => k.startsWith("dz:playlist:"));
   assert.equal(keys.length, 69 + 1);
   for (const k of keys) assert.equal(kvKeyClass(k), 2);
   assert.equal(kvKeyClass("playlists_cursor"), 1);
@@ -251,4 +258,224 @@ test("KV footprint of chart playlists: small, in an evictable class", async () =
   const bytes = keys.reduce((n, k) => n + h.kvMap.get(k)!.length + 256, 0);
   console.log(`chart cache: ${keys.length} entries, ${bytes} bytes (${Math.round(bytes / keys.length)} per entry)`);
   assert.ok(bytes / keys.length < 40_000);
+});
+
+// ---- review fixes ----
+
+test("ISO codes and display names: UK and USA are written out, the short forms stay aliases", () => {
+  const by = (code: string) => CHART_COUNTRIES.find((c) => c.code === code)!;
+  assert.equal(by("GB").name, "United Kingdom");
+  assert.equal(by("US").name, "United States");
+  assert.deepEqual(codes("UK, USA, United Kingdom, United States, GB, US"), ["GB", "US"]);
+  const expected: Record<string, string> = {
+    "South Korea": "KR", "United Kingdom": "GB", "Ivory Coast": "CI", "Czech Republic": "CZ", "United Arab Emirates": "AE",
+    Serbia: "RS", Estonia: "EE", Slovenia: "SI", Slovakia: "SK", Switzerland: "CH", Algeria: "DZ", Morocco: "MA",
+    Lithuania: "LT", Latvia: "LV", Jordan: "JO", Jamaica: "JM", "El Salvador": "SV", Senegal: "SN", "Saudi Arabia": "SA",
+    "South Africa": "ZA", Croatia: "HR", Austria: "AT", Denmark: "DK", Ireland: "IE", Philippines: "PH", Nigeria: "NG",
+    Indonesia: "ID", Netherlands: "NL", Germany: "DE", Spain: "ES", Sweden: "SE", Turkey: "TR", Ukraine: "UA", Paraguay: "PY",
+  };
+  for (const [name, code] of Object.entries(expected)) assert.equal(CHART_COUNTRIES.find((c) => c.name === name)?.code, code, name);
+  assert.equal(parseChartCountries("UK")[0].name, "United Kingdom");
+  const h = chartHost();
+  const pl = playlistsOf(h.make("UK").browse({ level: "playlist", limit: 200 }).items)[0];
+  assert.equal(pl.title, "Top 100: United Kingdom");
+});
+
+test("strict client: 'all' completes over several /changes calls, each resuming where the last stopped", () => {
+  const h = chartHost({ fetchMs: 0 }); // fast answers: the 38-per-5-s gate is what ends a call
+  const cat = h.make("all", true);
+  const seen: string[] = [];
+  let calls = 0;
+  for (; calls < 12; calls++) {
+    const res = cat.changes(h.bucket());
+    assert.ok(res.complete);
+    const pls = playlistsOf(res.upserts);
+    if (pls.length === 0) break;
+    for (const p of pls) {
+      assert.ok(!seen.includes(p.id), `${p.id} once`);
+      seen.push(p.id);
+    }
+    h.advance(6 * 3600_000); // a later call: a fresh gate window and a new bucket
+    if (seen.length >= 70) break;
+  }
+  assert.equal(seen.length, 70);
+  assert.ok(calls >= 2, `took ${calls + 1} calls`);
+  assert.equal(seen[0], "pl-3155776842");
+  assert.equal(new Set(seen).size, 70);
+});
+
+test("strict client: the pass stops before the gate and saves the cursor; a 429 saves it at the failed pick", () => {
+  const h = chartHost({ fetchMs: 0 });
+  const cat = h.make("all", true);
+  for (let i = 0; i < 12 && !h.kvMap.has("playlists_bucket"); i++) { cat.changes(h.bucket()); if (!h.kvMap.has("playlists_bucket")) h.advance(6 * 3600_000); }
+  assert.ok(h.kvMap.has("playlists_bucket"), "the first pass completed");
+  // A steady-state pass (re-reads are small) is ended by the gate, not by an exception.
+  h.advance(6 * 3600_000);
+  const first = playlistsOf(cat.changes(h.bucket()).upserts);
+  assert.ok(first.length >= 30 && first.length < 38, `call read ${first.length}`);
+  assert.equal(h.logs.filter((l) => l.includes("failed")).length, 0);
+  const saved = JSON.parse(h.kvMap.get("playlists_cursor")!).v;
+  assert.equal(saved.next, first.length);
+  // A 429 mid-pass: the cursor stays at the pick that failed.
+  const h2 = chartHost({ fetchMs: 0 });
+  const env2 = h2.env as any;
+  const real = env2.http.fetch;
+  let n = 0;
+  env2.http.fetch = (req: HttpFetchRequest) => (/\/playlist\/\d+$/.test(req.url) && ++n === 4 ? { status: 429, body: "" } : real(req));
+  const cat2 = h2.make("all", true);
+  const got = playlistsOf(cat2.changes(h2.bucket()).upserts);
+  assert.equal(got.length, 3);
+  assert.equal(JSON.parse(h2.kvMap.get("playlists_cursor")!).v.next, 3);
+  assert.equal(h2.kvMap.has("playlists_bucket"), false);
+});
+
+test("a pick that always throws is logged and skipped, and blocks nobody (strict client)", () => {
+  const h = chartHost({ throwing: new Set([1362501015]) });
+  const cat = h.make("Worldwide, Algeria, Argentina, Australia", true);
+  const ids = playlistsOf(cat.changes(h.bucket()).upserts).map((p) => p.id);
+  assert.deepEqual(ids, ["pl-3155776842", "pl-1279119721", "pl-1313616925", "pl-777"]);
+  assert.equal(h.logs.filter((l) => l.includes("1362501015")).length, 1);
+  assert.equal(h.kvMap.has("playlists_cursor"), false);
+  assert.ok(h.kvMap.has("playlists_bucket"));
+});
+
+test("browse has a time budget: with every playlist down it ends the walk quickly instead of spending minutes", () => {
+  const h = chartHost({ failing: new Set(CHART_COUNTRIES.map((c) => c.playlistId)), fetchMs: 4000 });
+  const cat = h.make("all", true);
+  const t0 = h.env.now();
+  const page = cat.browse({ level: "playlist", limit: 200 });
+  assert.deepEqual(page.items, []);
+  assert.equal(page.nextCursor, undefined);
+  assert.ok(h.env.now() - t0 <= 6_000 + 4_000, `spent ${h.env.now() - t0} ms`);
+});
+
+test("browse: a readable page found within the budget is returned with the cursor at the next pick", () => {
+  const h = chartHost({ failing: new Set([3155776842, 1362501015]), fetchMs: 1000 });
+  const page = h.make("Worldwide, Algeria, Argentina", true).browse({ level: "playlist", limit: 200 });
+  assert.equal(playlistsOf(page.items)[0].id, "pl-1279119721");
+  assert.equal(page.nextCursor, "3");
+});
+
+test("browse (strict): a rate-limit answer is thrown for the host to retry the same cursor", () => {
+  const h = chartHost();
+  const env = h.env as any;
+  const real = env.http.fetch;
+  env.http.fetch = (req: HttpFetchRequest) => (/\/playlist\/\d+$/.test(req.url) ? { status: 429, body: "" } : real(req));
+  assert.throws(() => h.make("Germany, France", true).browse({ level: "playlist", cursor: "1", limit: 200 }), { name: "RateLimitError" });
+});
+
+test("refresh emits only new tracks for a chart that was emitted before, with the full ordered members", () => {
+  const h = chartHost();
+  const cat = h.make("Germany");
+  const first = cat.changes(h.bucket()).upserts;
+  const members = new Set(playlistsOf(first).find((p) => p.id === "pl-1111143121")!.members);
+  assert.equal(first.filter((i) => i.level === "track" && members.has(i.id)).length, 100);
+  const key = [...h.kvMap.keys()].find((k) => k.includes("chartmem") && k.includes("1111143121"))!;
+  assert.ok(key);
+  assert.equal(kvClass(key), 2);
+  assert.equal(JSON.parse(h.kvMap.get(key)!).v.length, 100);
+  // Next bucket: the same chart, one song replaced.
+  h.advance(6 * 3600_000);
+  const env = h.env as any;
+  const real = env.http.fetch;
+  env.http.fetch = (req: HttpFetchRequest) => {
+    const r = real(req);
+    if (!/\/playlist\/1111143121$/.test(req.url)) return r;
+    const body = JSON.parse(r.body);
+    body.tracks.data[7] = { id: 424242, title: "New", duration: 180, artist: { id: 9, name: "N" }, album: { id: 8, title: "NA" } };
+    return { status: 200, body: JSON.stringify(body) };
+  };
+  h.advance(2 * 3600_000); // past the 1 h copy
+  const second = h.make("Germany").changes(h.bucket()).upserts;
+  const secondMembers = new Set(playlistsOf(second).find((p) => p.id === "pl-1111143121")!.members);
+  assert.deepEqual(second.filter((i) => i.level === "track" && secondMembers.has(i.id) && !i.id.startsWith("tr-9000")).map((i) => i.id), ["tr-424242"]);
+  const albumIds = second.filter((i) => i.level === "album").map((i) => i.id);
+  assert.ok(albumIds.includes("al-8"));
+  assert.ok(!albumIds.some((id) => id.startsWith("al-1111143121")), "no album of an unchanged chart song is re-emitted");
+  const pl = playlistsOf(second)[0];
+  assert.equal(pl.members.length, 100);
+  assert.equal(pl.members[7], "tr-424242");
+  assert.equal(pl.members[0], "tr-900000");
+  // Evicted record: everything again.
+  h.kvMap.delete(key);
+  h.advance(6 * 3600_000);
+  const third = h.make("Germany").changes(h.bucket()).upserts;
+  assert.equal(third.filter((i) => i.level === "track" && secondMembers.has(i.id)).length, 100); // (the 5 shared songs also come with the editorial playlist)
+});
+
+test("refresh: all 70 records stay small (at most 70 x 100 ids) and a steady-state pass is cheap", () => {
+  const h = chartHost();
+  const cat = h.make("all");
+  for (let i = 0; i < 12; i++) cat.changes(h.bucket());
+  const recs = [...h.kvMap.keys()].filter((k) => k.startsWith("dz:chartmem:"));
+  assert.equal(recs.length, 69);
+  assert.ok(recs.every((k) => JSON.parse(h.kvMap.get(k)!).v.length <= 100));
+  // Next pass: every chart re-read, nothing new, so only the 70 playlist items, plus the one editorial (non-chart) playlist's 50 songs.
+  h.advance(7 * 3600_000);
+  let items = 0;
+  let calls = 0;
+  for (; calls < 6; calls++) {
+    const res = cat.changes(h.bucket());
+    items += res.upserts.filter((i) => i.level === "playlist" || i.level === "track").length;
+    h.advance(6 * 3600_000);
+    if (playlistsOf(res.upserts).length === 0) break;
+  }
+  assert.ok(items <= 70 + 50, `${items} items`);
+});
+
+test("the byte cap counts every item the refresh pushes", () => {
+  const h = chartHost({ fetchMs: 0 });
+  const cat = h.make("all");
+  let bytes = 0;
+  const res = cat.changes(h.bucket());
+  for (const it of res.upserts) bytes += JSON.stringify(it).length;
+  // The cap is checked before each pick, so one chart (~150 KB) can go past it, no more.
+  assert.ok(bytes < 3_500_000 + 400_000, `${bytes} bytes`);
+});
+
+test("a chart removed while the editorial list is unreadable is not deleted if the list still offers it", () => {
+  const h = chartHost();
+  const bucket = h.bucket();
+  assert.equal(playlistsOf(h.make("Worldwide, Germany").changes(bucket).upserts).length >= 2, true);
+  // Worldwide leaves the setting while Deezer's editorial list cannot be read (no stale copy).
+  h.kvMap.delete("dz:chart:0:playlists:10");
+  h.opts.editorialDown = true;
+  const down = h.make("Germany").changes(bucket);
+  assert.deepEqual(down.deletes, []);
+  // Later the list is readable and still names Worldwide: still no delete, and nothing is pending.
+  h.opts.editorialDown = false;
+  assert.deepEqual(h.make("Germany").changes(bucket).deletes, []);
+  assert.deepEqual(h.make("Germany").changes(bucket).deletes, []);
+  // A chart the list does not offer is deleted once the list is read.
+  h.opts.editorialDown = true;
+  h.kvMap.delete("dz:chart:0:playlists:10");
+  assert.deepEqual(h.make("none").changes(bucket).deletes, []);
+  h.opts.editorialDown = false;
+  assert.deepEqual(h.make("none").changes(bucket).deletes, ["pl-1111143121"]);
+});
+
+test("a lost charts_offered record: removals are not sent, nothing else is deleted, nothing breaks", () => {
+  const h = chartHost();
+  const bucket = h.bucket();
+  h.make("Germany, France").changes(bucket);
+  h.kvMap.delete("kv:charts_offered:v1");
+  const res = h.make("France").changes(bucket);
+  assert.deepEqual(res.deletes, []);
+  h.advance(6 * 3600_000);
+  const next = h.make("France").changes(h.bucket());
+  assert.deepEqual(next.deletes, []);
+  assert.ok(playlistsOf(next.upserts).some((p) => p.id === "pl-1109890291"));
+  // The record is rebuilt as charts are handed over again, so later removals work.
+  assert.deepEqual(h.make("none").changes(h.bucket()).deletes, ["pl-1109890291"]);
+});
+
+test("one stored copy per playlist: getPlaylist and the chart refresh share dz:playlist:<id>", () => {
+  const h = chartHost();
+  h.make("Germany").changes(h.bucket());
+  const keys = [...h.kvMap.keys()].filter((k) => k.includes("1111143121") && k.startsWith("dz:"));
+  assert.deepEqual(keys.sort(), ["dz:chartmem:1111143121", "dz:playlist:1111143121"]);
+  const cache = new KVCache(h.env);
+  const before = h.fetched.length;
+  new DeezerClient(h.env, cache).getPlaylist(1111143121);
+  assert.equal(h.fetched.length, before);
 });

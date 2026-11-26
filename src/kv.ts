@@ -580,6 +580,22 @@ export class KVCache {
     return true;
   }
 
+  /** How many requests the sliding-window gate would still let through right now (0 while cooling
+   * down). Does not take a slot. */
+  freeRateSlots(bucketKey: string, maxInWindow: number, windowMs: number): number {
+    const now = this.env.now();
+    if (this.getNumber(bucketKey + ":cooldown") > now) return 0;
+    let used = 0;
+    try {
+      const raw = this.env.kv.get(bucketKey + ":win");
+      const parsed = raw ? JSON.parse(raw) : [];
+      if (Array.isArray(parsed)) used = parsed.filter((t) => typeof t === "number" && now - t < windowMs).length;
+    } catch (err) {
+      rethrowHostFault(err);
+    }
+    return Math.max(0, maxInWindow - used);
+  }
+
   /**
    * Strict interval gate (e.g. MusicBrainz <= 1 req/sec). Returns true if the slot was claimed.
    */
