@@ -266,7 +266,6 @@ test("KV footprint of chart playlists: small, in an evictable class", async () =
   assert.equal(kvKeyClass("playlists_cursor"), 1);
   assert.equal(kvKeyClass("kv:charts_offered:v1"), -1);
   const bytes = keys.reduce((n, k) => n + h.kvMap.get(k)!.length + 256, 0);
-  console.log(`chart cache: ${keys.length} entries, ${bytes} bytes (${Math.round(bytes / keys.length)} per entry)`);
   assert.ok(bytes / keys.length < 40_000);
 });
 

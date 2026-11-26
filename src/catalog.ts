@@ -1552,7 +1552,8 @@ export class MusicCatalog {
     const albumsPerArtist = isMigration ? 1 : 2;
     const refreshedArtists = seed.artists.slice(0, maxArtists);
     for (const ar of refreshedArtists) {
-      if (this.env.now() - startMs > 22000) break;
+      // Stops early enough to leave the chart refresh below its guaranteed slice.
+      if (this.env.now() - startMs > 15000) break;
       pushItem(this.buildArtistItem(ar));
       const concerts = getCuratedConcertsForArtist(ar.deezerId);
       for (let ci = 0; ci < concerts.length; ci++) {
@@ -1583,7 +1584,9 @@ export class MusicCatalog {
     }
 
     const removed = this.removedCharts();
-    this.refreshPlaylists(bucket, 20_000 - (this.env.now() - startMs), pushItem);
+    // Charts always get a slice of the call: without the floor a slow curated refresh (cold
+    // caches expire together) would leave them no time, bucket after bucket.
+    this.refreshPlaylists(bucket, Math.max(20_000 - (this.env.now() - startMs), 6_000), pushItem);
     this.recordArtlessArtists(upserts);
     // Drain any queued stub artists/albums from prior search()/expand() calls within remaining budget.
     const remainingBudget = 26_000 - (this.env.now() - startMs);
@@ -2895,7 +2898,7 @@ export class MusicCatalog {
         at = Math.max(0, Math.floor(saved.next) || 0);
         fail = saved.fail && Number.isFinite(saved.fail.n) ? saved.fail : undefined;
       }
-      if (!read.editorialRead && at > countries.length) {
+      if (!read.editorialRead && at >= countries.length && countries.length > 0 && at > 0) {
         // The saved pass was into the worldwide part: keep it for when that list can be read.
         notes.push(`waiting at ${at}`);
         return;
