@@ -146,6 +146,13 @@ export interface DeezerAlbumDetail extends DeezerAlbumSummary {
   tracks?: { data?: DeezerTrack[] };
 }
 
+/**
+ * The host allows 6 concurrent fetches per origin (shared across all of Ether) and time spent
+ * waiting for a slot counts against each request's own timeout. So one prefetch batch never
+ * holds more than this many requests; callers pass specs in priority order and the rest is dropped.
+ */
+export const PREFETCH_MAX_BATCH = 6;
+
 /** At most this many pages of one album's track listing are read (100 tracks each). */
 const MAX_TRACK_PAGES = 6;
 
@@ -285,7 +292,8 @@ export class DeezerClient {
   /**
    * Warm the cache for several GETs at once with one http.fetchMany call, so the getters find
    * their answers cached. Entries already cached are skipped; each request takes one slot of the
-   * rate gate (entries that get no slot are dropped). A failed, slow or odd answer is simply not
+   * rate gate (entries that get no slot are dropped). At most PREFETCH_MAX_BATCH requests are
+   * sent: later specs (lower priority) are dropped. A failed, slow or odd answer is simply not
    * cached; there is no retry. Returns how many answers were cached, or -1 when the host has no
    * fetchMany (the caller then keeps its sequential path).
    */
@@ -298,6 +306,7 @@ export class DeezerClient {
       if (seen.has(sp.cacheKey)) continue;
       seen.add(sp.cacheKey);
       if (this.cache.get(sp.cacheKey, { memOnly: sp.options?.persist === false }) !== null) continue;
+      if (todo.length >= PREFETCH_MAX_BATCH) break;
       if (!this.cache.tryAcquireRateSlot(RATE_BUCKET, 38, 5000)) break;
       todo.push(sp);
     }
@@ -312,7 +321,7 @@ export class DeezerClient {
           headers: DEEZER_HEADERS,
           timeoutMs: sp.timeoutMs,
         })),
-        { concurrency: Math.min(8, todo.length) }
+        { concurrency: Math.min(PREFETCH_MAX_BATCH, todo.length) }
       );
     } catch (err) {
       rethrowHostFault(err);
