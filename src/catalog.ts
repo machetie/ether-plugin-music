@@ -204,6 +204,7 @@ const SEARCH_FALLBACK_TIMEOUT_MS = 600;
 const SEARCH_DEADLINE_MS = 1800;
 const SEARCH_BATCH_MARGIN_MS = 50;
 const SEARCH_MIN_BATCH_MS = 250;
+const SEARCH_ROUND2_MIN_USEFUL_MS = 550;
 const SEARCH_CONCERT_LOOKUP_BEFORE_MS = 1150;
 const SEARCH_BUDGET_MS = 1700;
 /** Albums with more tracks than one /tracks page holds (second page = a sequential fetch). */
@@ -1804,7 +1805,9 @@ export class MusicCatalog {
       if (needTopPage) {
         const left = startMs + SEARCH_DEADLINE_MS - this.env.now();
         const reserved = Math.min(SEARCH_ROUND2_TIMEOUT_MS, left - SEARCH_BATCH_MARGIN_MS - (SEARCH_MIN_BATCH_MS + SEARCH_BATCH_MARGIN_MS));
-        if (reserved >= SEARCH_MIN_BATCH_MS) t2 = reserved;
+        // Only when round 2 keeps a timeout Deezer usually meets (~450 ms a call): a shorter one
+        // would time out every album and leave nothing hydrated.
+        if (reserved >= SEARCH_ROUND2_MIN_USEFUL_MS) t2 = reserved;
       }
       if (t2 > 0) {
         const albumSpecs = albumsToHydrate.map((id) => ({ ...this.dz.albumSpec(id), timeoutMs: t2 }));
@@ -2021,7 +2024,7 @@ export class MusicCatalog {
           // item is skipped when its id is already in the response, and tracks of an album that
           // is in the response hydrated took the canonical branch above; so a stub never
           // overwrites a fuller record. Only the top 3 hits get a stub next to hydrated albums.
-          ensureArtist({ id: tr.artist.id, name: tr.artist.name }, true);
+          ensureArtist({ id: tr.artist.id, name: tr.artist.name });
           if (!emittedIds.has(extAlbId)) {
             const rt = classifyReleaseType(undefined, tr.album.title);
             const fallbackIndex = computeAlbumOrderIndex({ releaseType: rt, title: tr.album.title, fans: 0 });
@@ -2053,7 +2056,8 @@ export class MusicCatalog {
             id: extTrId,
             level: "track",
             parentId: extAlbId,
-            index: tr.track_position || 1,
+            // The track search carries no album position: no index rather than a false 1.
+            ...(tr.track_position ? { index: tr.track_position } : {}),
             title: tr.title,
             summary: `${tr.artist.name} · ${tr.album.title} · ${formatDuration(tr.duration)}`,
             rating: tr.rank ? Math.round(Math.min(9.9, Math.max(5.5, 5.5 + (Math.min(tr.rank, 1_000_000) / 1_000_000) * 4.2)) * 10) / 10 : 5.5,
@@ -2079,7 +2083,7 @@ export class MusicCatalog {
               albumTitle: tr.album.title,
               durationSec: tr.duration,
               disc: tr.disk_number || 1,
-              trackNumber: tr.track_position || 1,
+              ...(tr.track_position ? { trackNumber: tr.track_position } : {}),
             },
           });
         }
