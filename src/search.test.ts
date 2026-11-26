@@ -446,3 +446,156 @@ test("defaultHostEnv wires fetchMany only when the host global has it", () => {
     if (saved === undefined) delete g.ether; else g.ether = saved;
   }
 });
+
+// ---- round-2 priority: the #1 track hit's album first (famous song with cover singles) -----------
+
+const NIRVANA = { id: 50, name: "Nirvana" };
+const COVER_IDS = [8001, 8002, 8003, 8004, 8005];
+
+function teenSpiritRoute(opts: { bigAlbum?: boolean; genre?: string } = {}): Route {
+  const nev = Array.from({ length: opts.bigAlbum ? 30 : 12 }, (_, i) => ({ id: 6100 + i, title: i === 2 ? "Smells Like Teen Spirit" : `Nevermind Song ${i}`, rank: 800_000 - i }));
+  return (url) => {
+    if (url.includes("/search/artist")) return { data: [{ id: 77, name: "Smells Like Teen Spirit Tribute", nb_fan: 12, nb_album: 2 }] };
+    if (url.includes("/search/album")) {
+      return { data: COVER_IDS.map((id, i) => ({ id, title: "Smells Like Teen Spirit", record_type: "single", artist: { id: 9000 + i, name: `Cover Act ${i}` } })) };
+    }
+    if (url.includes("/search/track")) {
+      return { data: [
+        { id: 6102, title: "Smells Like Teen Spirit", duration: 301, rank: 900_000, track_position: 2, isrc: "USGF19942501", artist: NIRVANA, album: { id: 7001, title: "Nevermind (Remastered)", record_type: "album" } },
+        ...COVER_IDS.map((id, i) => ({ id: id * 10, title: "Smells Like Teen Spirit", duration: 200, rank: 1000 - i, artist: { id: 9000 + i, name: `Cover Act ${i}` }, album: { id, title: "Smells Like Teen Spirit", record_type: "single" } })),
+      ] };
+    }
+    if (url.includes("/album/7001/tracks")) return { data: nev.map((t, i) => ({ id: t.id, title: t.title, duration: 200, rank: t.rank, track_position: i + 1, artist: NIRVANA })), total: nev.length };
+    if (url.endsWith("/album/7001")) {
+      return albumDetail(7001, "Nevermind (Remastered)", NIRVANA, nev.slice(0, 25), { fans: 3_000_000, nb_tracks: nev.length, genres: { data: [{ id: 152, name: opts.genre || "Rock" }] } });
+    }
+    const m = url.match(/\/album\/(\d+)$/);
+    if (m && COVER_IDS.includes(Number(m[1]))) {
+      const i = COVER_IDS.indexOf(Number(m[1]));
+      return albumDetail(Number(m[1]), "Smells Like Teen Spirit", { id: 9000 + i, name: `Cover Act ${i}` }, [{ id: Number(m[1]) * 10, title: "Smells Like Teen Spirit" }], { record_type: "single", fans: 20 });
+    }
+    if (url.endsWith("/artist/50")) return { id: 50, name: "Nirvana", nb_fan: 12_000_000, nb_album: 40, picture_xl: "https://cdn.test/n.jpg" };
+    return null;
+  };
+}
+
+function checkCaps(h: ReturnType<typeof makeHost>) {
+  assert.equal(h.singles.length, 0);
+  for (const b of h.batches) assert.ok(b.length <= 6, `batch of ${b.length}`);
+  for (const info of h.batchInfo) assert.ok((info.concurrency ?? 0) <= 6);
+}
+
+test("round 2: the famous song's own album beats cover singles titled like the query", () => {
+  const h = makeHost(teenSpiritRoute());
+  const items = search(h.env, "smells like teen spirit");
+  checkCaps(h);
+  assert.ok(h.batches[1].length <= 6);
+  assert.ok(h.batches[1][0].endsWith("/album/7001"), "the #1 hit's album is first");
+  assert.ok(h.batches[1].some((u) => u.endsWith("/artist/50")), "its artist record is in the batch");
+  assert.equal(h.batches[1].filter((u) => /\/artist\//.test(u)).length, 1, "at most one artist record");
+  assert.ok(h.batches[1].slice(0, 2).every((u) => /\/album\//.test(u)), "the artist record is after the first two albums");
+  const tracks = items.filter((i) => i.level === "track");
+  assert.equal(tracks[0].id, "tr-6102");
+  assert.equal(tracks[0].parentId, "al-7001");
+  assert.ok(items.some((i) => i.id === "al-7001" && i.level === "album"));
+  assert.ok(items.some((i) => i.id === "ar-50" && i.level === "artist"));
+  assert.equal(items.find((i) => i.id === "ar-50")!.fields?.popularity, 12_000_000);
+});
+
+test("round 2: the album that needs a tracks page gets it, first in its batch", () => {
+  const h = makeHost(teenSpiritRoute({ bigAlbum: true }));
+  const items = search(h.env, "smells like teen spirit");
+  checkCaps(h);
+  const pageBatch = h.batches.findIndex((b) => b.some((u) => u.includes("/tracks")));
+  assert.ok(pageBatch >= 2, "a tracks-page batch ran after round 2");
+  assert.ok(h.batches[pageBatch][0].includes("/album/7001/tracks"));
+  const tracks = items.filter((i) => i.level === "track");
+  assert.equal(tracks[0].id, "tr-6102");
+  assert.ok(items.some((i) => i.id === "tr-6129"), "the track page's last song is listed");
+  for (const info of h.batchInfo) assert.ok(info.timeouts.every((t) => t >= 200));
+});
+
+test("a slow tracks page leaves room: the time guard reserves a batch for the #1 album's page", () => {
+  const h = makeHost(teenSpiritRoute({ bigAlbum: true }), { latency: (u) => (u.includes("/search/") ? 790 : 450) });
+  const t0 = h.env.now();
+  const items = search(h.env, "smells like teen spirit");
+  assert.ok(h.env.now() - t0 <= 1800, `took ${h.env.now() - t0} ms`);
+  checkCaps(h);
+  assert.ok(h.batches.some((b) => b[0].includes("/album/7001/tracks")), "the page batch was not skipped");
+  assert.equal(items.filter((i) => i.level === "track")[0].id, "tr-6102");
+});
+
+test("when the #1 hit's album detail times out the track is a stub with album and artist; a stored copy wins", () => {
+  const h = makeHost(teenSpiritRoute(), { fail: (u) => u.endsWith("/album/7001") });
+  const items = search(h.env, "smells like teen spirit");
+  checkCaps(h);
+  const tracks = items.filter((i) => i.level === "track");
+  assert.equal(tracks[0].id, "tr-6102", "Deezer's best hit is kept, first");
+  assert.equal(tracks[0].playable, true);
+  assert.equal(tracks[0].parentId, "al-7001");
+  assert.equal(tracks[0].hints?.deezerTrackId, 6102);
+  assert.equal(tracks[0].hints?.trackArtistName, "Nirvana");
+  assert.equal(tracks[0].hints?.deezerAlbumId, 7001);
+  const alb = items.find((i) => i.id === "al-7001")!;
+  assert.equal(alb.level, "album");
+  assert.equal(alb.title, "Nevermind (Remastered)");
+  assert.equal(alb.parentId, "ar-50");
+  assert.ok(items.some((i) => i.id === "ar-50" && i.level === "artist"));
+
+  // A stored copy exists: it is used (genre Rock, not the stub's Pop) and no stub is built.
+  let failing = false;
+  const h2 = makeHost(teenSpiritRoute(), { fail: (u) => failing && /\/(album|artist)\/\d+/.test(u) });
+  search(h2.env, "smells like teen spirit");
+  h2.advance(365 * 24 * 3600 * 1000);
+  failing = true;
+  const items2 = search(h2.env, "smells like teen spirit");
+  const alb2 = items2.filter((i) => i.id === "al-7001");
+  assert.equal(alb2.length, 1);
+  assert.deepEqual(alb2[0].fields?.genres, ["Rock"], "the stored album, not a stub");
+  assert.equal(items2.find((i) => i.id === "tr-6102")!.index, 3);
+  assert.ok(items2.some((i) => i.id === "tr-6100"), "the stored album's other tracks are there");
+});
+
+test("an album-title query still returns the album-search top pick", () => {
+  const route: Route = (url) => {
+    if (url.includes("/search/artist")) return { data: [] };
+    if (url.includes("/search/album")) {
+      return { data: [{ id: 7001, title: "Nevermind", record_type: "album", artist: NIRVANA }, ...COVER_IDS.map((id, i) => ({ id, title: "Nevermind", record_type: "single", artist: { id: 9000 + i, name: `Cover Act ${i}` } }))] };
+    }
+    if (url.includes("/search/track")) {
+      return { data: COVER_IDS.map((id, i) => ({ id: id * 10, title: "Nevermind", duration: 200, rank: 5000 - i, artist: { id: 9000 + i, name: `Cover Act ${i}` }, album: { id, title: "Nevermind", record_type: "single" } })) };
+    }
+    const m = url.match(/\/album\/(\d+)$/);
+    if (m && Number(m[1]) === 7001) return albumDetail(7001, "Nevermind", NIRVANA, [{ id: 6102, title: "Smells Like Teen Spirit" }], { fans: 3_000_000 });
+    if (m) { const i = COVER_IDS.indexOf(Number(m[1])); return albumDetail(Number(m[1]), "Nevermind", { id: 9000 + i, name: `Cover Act ${i}` }, [{ id: Number(m[1]) * 10, title: "Nevermind" }], { record_type: "single", fans: 10 }); }
+    if (url.endsWith("/artist/50")) return { id: 50, name: "Nirvana", nb_fan: 12_000_000, nb_album: 40 };
+    return null;
+  };
+  const h = makeHost(route);
+  const items = search(h.env, "nevermind");
+  checkCaps(h);
+  assert.ok(items.some((i) => i.id === "al-7001" && i.level === "album"));
+  assert.ok(items.some((i) => i.id === "tr-6102"));
+  assert.ok(h.batches[1].slice(0, 2).some((u) => u.endsWith("/album/7001")));
+});
+
+test("an artist query with track hits still returns at least four albums, never over 6 requests per batch", () => {
+  const KH = { id: 60, name: "Khruangbin" };
+  const ids = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => 7100 + n);
+  const route: Route = (url) => {
+    if (url.includes("/search/artist")) return { data: [{ ...KH, nb_fan: 900_000, nb_album: 12 }] };
+    if (url.includes("/search/album")) return { data: ids.map((id) => ({ id, title: `Khr Album ${id}`, record_type: "album", artist: KH })) };
+    if (url.includes("/search/track")) {
+      return { data: [...ids].reverse().map((id, i) => ({ id: id * 10, title: `Khr Song ${i}`, duration: 200, rank: 700_000 - i, artist: KH, album: { id, title: `Khr Album ${id}`, record_type: "album" } })) };
+    }
+    const m = url.match(/\/album\/(\d+)$/);
+    if (m) return albumDetail(Number(m[1]), `Khr Album ${m[1]}`, KH, [{ id: Number(m[1]) * 10, title: `Khr Track ${m[1]}` }]);
+    return null;
+  };
+  const h = makeHost(route);
+  const items = search(h.env, "khruangbin");
+  checkCaps(h);
+  assert.equal(h.batches[1].length, 6);
+  assert.ok(items.filter((i) => i.level === "album").length >= 4);
+  assert.equal(artistsOf(items)[0], "ar-60");
+});

@@ -1738,24 +1738,20 @@ export class MusicCatalog {
         (order.get(a)! - order.get(b)!)));
     }
 
-    // Albums of the top track hits (up to 4 distinct) join the chosen albums, so a matched song
-    // becomes a real library track with its full album. Exact album-title matches stay first.
+    // Albums of the top track hits (distinct) join the album-search picks, so a matched song
+    // becomes a real library track with its full album. The round-2 order is fixed below by
+    // interleaving; the album of the #1 track hit always comes first (a famous song with cover
+    // singles named after it must not lose its own album to them).
+    const trackAlbumIds: number[] = [];
     if (batch) {
-      const titleOf = new Map<number, string>();
-      for (const al of candidateAlbums) titleOf.set(al.id, al.title);
-      const trackAlbumIds: number[] = [];
       for (const tr of trackHits) {
-        if (trackAlbumIds.length < 4 && !trackAlbumIds.includes(tr.album!.id)) trackAlbumIds.push(tr.album!.id);
+        if (trackAlbumIds.length < 6 && !trackAlbumIds.includes(tr.album!.id)) trackAlbumIds.push(tr.album!.id);
       }
-      const exact = albumsToHydrate.filter((id) => normalizeText(titleOf.get(id) || "") === normQuery);
-      const merged: number[] = [];
-      for (const id of [...exact, ...trackAlbumIds, ...albumsToHydrate]) if (!merged.includes(id)) merged.push(id);
-      albumsToHydrate.length = 0;
-      albumsToHydrate.push(...merged);
     }
+    const distinctWanted = (): number => new Set([...albumsToHydrate, ...trackAlbumIds]).size;
 
     // 2. If album search had fewer than 2 hits, pull top studio albums for the #1 matched artist
-    if (artists[0] && albumsToHydrate.length < 2 && (batch ? batchTimeout(SEARCH_FALLBACK_TIMEOUT_MS) > 0 : this.env.now() - startMs < 750)) {
+    if (artists[0] && distinctWanted() < 2 && (batch ? batchTimeout(SEARCH_FALLBACK_TIMEOUT_MS) > 0 : this.env.now() - startMs < 750)) {
       let topArtistAlbums: DeezerAlbumSummary[];
       if (batch) {
         // One more parallel batch (a single request); the answer is read from the cache only.
@@ -1771,34 +1767,54 @@ export class MusicCatalog {
           !isDerivativeAlbumEdition(al.title) &&
           !isRemixOrBSideEdition(al.title) &&
           !albumsToHydrate.includes(al.id) &&
-          albumsToHydrate.length < 2
+          !trackAlbumIds.includes(al.id) &&
+          distinctWanted() < 2
         ) {
           albumsToHydrate.push(al.id);
         }
       }
     }
 
-    // Round 2 (parallel, at most PREFETCH_MAX_BATCH requests, in priority order): the artist
-    // records of the top track hits' artists first (fan counts for ranking; up to 2, so the top
-    // hit's artist is never squeezed out), then the album details. A failed item is just not cached.
+    // Round 2 (parallel, at most PREFETCH_MAX_BATCH = 6 requests, in priority order). Albums:
+    // the #1 track hit's album always first, then album-search pick 1, track-hit album 2,
+    // album-search pick 2, track-hit album 3 ... (distinct). Artist records: only the #1 track
+    // hit's artist (fan count for ranking), and only when the artist search did not return it
+    // with fans; it sits after the first two albums so it can never displace them. A failed item
+    // is just not cached.
     if (batch) {
-      albumsToHydrate.length = Math.min(albumsToHydrate.length, 8);
-      const known = new Set(artists.filter((a) => (a.nb_fan || 0) > 0).map((a) => a.id));
-      const wantArtists: number[] = [];
-      for (const tr of trackHits.slice(0, 6)) {
-        const id = tr.artist!.id;
-        if (wantArtists.length < 2 && !known.has(id) && !wantArtists.includes(id) && !this.dz.getCachedArtist(id)) wantArtists.push(id);
+      const ordered: number[] = [];
+      const addAlbum = (id: number | undefined) => { if (id && !ordered.includes(id)) ordered.push(id); };
+      addAlbum(trackAlbumIds[0]);
+      for (let i = 0; i < Math.max(albumsToHydrate.length, trackAlbumIds.length); i++) {
+        addAlbum(albumsToHydrate[i]);
+        addAlbum(trackAlbumIds[i + 1]);
       }
-      const t2 = batchTimeout(SEARCH_ROUND2_TIMEOUT_MS);
+      albumsToHydrate.length = 0;
+      albumsToHydrate.push(...ordered.slice(0, 8));
+      const known = new Set(artists.filter((a) => (a.nb_fan || 0) > 0).map((a) => a.id));
+      const topArtist = trackHits[0]?.artist?.id;
+      const wantArtists: number[] = [];
+      if (topArtist && !known.has(topArtist) && !this.dz.getCachedArtist(topArtist)) wantArtists.push(topArtist);
+      // The #1 hit's album must be able to get its track page in the next batch: unless it is
+      // warm already, round 2 leaves SEARCH_MIN_BATCH_MS + margin of the deadline for that batch
+      // (only when round 2 still gets a usable timeout that way).
+      const topAlbumId = albumsToHydrate[0];
+      const needTopPage = trackHits.length > 0 && topAlbumId !== undefined && !this.albumIsWarm(topAlbumId);
+      let t2 = batchTimeout(SEARCH_ROUND2_TIMEOUT_MS);
+      if (needTopPage) {
+        const left = startMs + SEARCH_DEADLINE_MS - this.env.now();
+        const reserved = Math.min(SEARCH_ROUND2_TIMEOUT_MS, left - SEARCH_BATCH_MARGIN_MS - (SEARCH_MIN_BATCH_MS + SEARCH_BATCH_MARGIN_MS));
+        if (reserved >= SEARCH_MIN_BATCH_MS) t2 = reserved;
+      }
       if (t2 > 0) {
-        this.dz.prefetch([
-          ...wantArtists.map((id) => ({ ...this.dz.artistSpec(id), timeoutMs: t2 })),
-          ...albumsToHydrate.map((id) => ({ ...this.dz.albumSpec(id), timeoutMs: t2 })),
-        ]);
+        const albumSpecs = albumsToHydrate.map((id) => ({ ...this.dz.albumSpec(id), timeoutMs: t2 }));
+        const artistSpecs = wantArtists.map((id) => ({ ...this.dz.artistSpec(id), timeoutMs: t2 }));
+        this.dz.prefetch([...albumSpecs.slice(0, 2), ...artistSpecs, ...albumSpecs.slice(2)]);
       }
       // Longer albums list their tracks on a second endpoint; warm its first page too (one more
       // parallel batch) when the time allows, so loadCanonicalAlbum never fetches on its own.
-      // An album with more than one page of tracks is left out (it would need a sequential fetch).
+      // The #1 hit's album comes first in the batch. An album with more than one page of tracks
+      // is left out (it would need a sequential fetch).
       const t3 = batchTimeout(SEARCH_ROUND2_TIMEOUT_MS);
       if (t3 > 0) {
         const more: DeezerSpec[] = [];
@@ -1961,7 +1977,8 @@ export class MusicCatalog {
     // 4. Direct track search results (when searching by song title and budget remains)
     if (batch || this.env.now() - startMs < 1200) {
       const tracks = batch ? trackHits : this.dz.searchTracks(q, 6, 550);
-      for (const tr of tracks) {
+      for (let trIdx = 0; trIdx < tracks.length; trIdx++) {
+        const tr = tracks[trIdx];
         if (!tr.id || !tr.album?.id || !tr.artist?.id) continue;
         if (!wantsNovelty && isTributeOrNoveltyRelease(tr.artist.name || "", tr.album.title || tr.title)) continue;
         if (!wantsNovelty && (isDerivativeAlbumEdition(tr.album.title || "") || isRemixOrBSideEdition(tr.album.title || ""))) continue;
@@ -1993,11 +2010,18 @@ export class MusicCatalog {
           if (builtTracks.some((t) => t.title.toLowerCase() === String(tr.title || "").toLowerCase())) {
             continue;
           }
-        } else if (hydratedAlbums.length > 0) {
+        } else if (hydratedAlbums.length > 0 && (!batch || trIdx >= 3)) {
           // Already returned hydrated canonical albums for this query; don't inject bare cover stubs.
           continue;
         } else {
-          ensureArtist({ id: tr.artist.id, name: tr.artist.name });
+          // Stub from the track search data, so Deezer's best hits are not lost when their album
+          // did not arrive in time (same shape and hints as playlistTrackItems: the track plays,
+          // the album fills in when opened). Safe: this branch runs only when no canonical album
+          // exists here (not stored fresh, not stored stale, not hydrated this search), the album
+          // item is skipped when its id is already in the response, and tracks of an album that
+          // is in the response hydrated took the canonical branch above; so a stub never
+          // overwrites a fuller record. Only the top 3 hits get a stub next to hydrated albums.
+          ensureArtist({ id: tr.artist.id, name: tr.artist.name }, true);
           if (!emittedIds.has(extAlbId)) {
             const rt = classifyReleaseType(undefined, tr.album.title);
             const fallbackIndex = computeAlbumOrderIndex({ releaseType: rt, title: tr.album.title, fans: 0 });
@@ -2035,6 +2059,7 @@ export class MusicCatalog {
             rating: tr.rank ? Math.round(Math.min(9.9, Math.max(5.5, 5.5 + (Math.min(tr.rank, 1_000_000) / 1_000_000) * 4.2)) * 10) / 10 : 5.5,
             playable: true,
             art: makeArt(tr.album.cover_xl, tr.album.cover_big),
+            recording: recordingOf(tr.isrc),
             fields: {
               genres: ["Pop"],
               artistName: tr.artist.name,
@@ -2044,6 +2069,8 @@ export class MusicCatalog {
               disc: tr.disk_number || 1,
             },
             hints: {
+              trackArtistName: tr.artist.name,
+              isrc: tr.isrc,
               albumId: extAlbId,
               deezerAlbumId: tr.album.id,
               deezerTrackId: tr.id,
