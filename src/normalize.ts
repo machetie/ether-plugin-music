@@ -842,7 +842,27 @@ export function isVariousArtistsName(name: string): boolean {
 // "with Y", "From Z") that holds one of them is no credit: "(feat. Drake Remix)", "(With
 // Orchestra)", "(From Live at Wembley)".
 const VERSION_WORD_RE =
-  /\b(?:live|remix(?:es|ed)?|rmx|mix(?:es|ed)?|edits?|demos?|acoustic|instrumental|karaoke|version|versions|ver|sessions?|orchestra|orchestral|mono|stereo|unplugged|cover|rework(?:ed)?|bootleg|extended|radio|club|dub|cappella|acapella|piano|strings|stripped|alternate|alternative|alt|take|rehearsal|concert|tour|mashup|flip|sped|slowed|nightcore)\b/;
+  /\b(?:live|remix(?:es|ed)?|rmx|mix(?:es|ed)?|edits?|demos?|acoustic|instrumental|karaoke|version|versions|ver|sessions?|orchestra|orchestral|mono|stereo|unplugged|cover|rework(?:ed)?|bootleg|extended|radio|club|dub|cappella|acapella|piano|strings|stripped|alternate|alternative|alt|take|rehearsal|concert|tour|mashup|flip|sped|slowed|nightcore|tribute|originally performed by|performed by|in the style of|8d|reverb)\b/;
+
+const VERSION_WORD_FAMILIES: Record<string, string> = {
+  remixes: "remix",
+  remixed: "remix",
+  rmx: "remix",
+  mixes: "mix",
+  mixed: "mix",
+  edits: "edit",
+  demos: "demo",
+  versions: "version",
+  ver: "version",
+  sessions: "session",
+  reworked: "rework",
+  "originally performed by": "performed by",
+};
+
+/** The stem of a version word: "remixed", "remixes" and "rmx" are all "remix". Compare version words by this. */
+export function versionWordFamily(word: string): string {
+  return VERSION_WORD_FAMILIES[word] ?? word;
+}
 
 /** The words of a text that name another version of a song ("live", "remix", "demo"...), normalized. */
 export function versionWordsOf(text: string): string[] {
@@ -891,8 +911,13 @@ export function isBenignTitleNote(note: string): boolean {
   return words.every((w) => BENIGN_NOTE_WORDS.has(w) || isYear(w));
 }
 
+/** A version note with each word at its family stem, so "(Remixed)" and "(Remix)" make one signature. */
+function canonVersionNote(note: string): string {
+  return note.split(" ").map(versionWordFamily).join(" ");
+}
+
 const TITLE_MARKER_RE =
-  /\b(?:live|remix(?:es|ed)?|rmx|mix|demo|acoustic|instrumental|karaoke|edit|mono|sessions?|early|alternate|alternative|alt|take|unplugged|cover|cappella|acapella|reprise|dub|rehearsal|outtake|unreleased|radio|single|extended|version|ver|sped|slowed|reverb|stripped|piano|orchestral|orchestra|strings|club|concert|tour|reimagined|rework|bootleg)\b/;
+  /\b(?:live|remix(?:es|ed)?|rmx|mix|demo|acoustic|instrumental|karaoke|edit|mono|sessions?|early|alternate|alternative|alt|take|unplugged|cover|cappella|acapella|reprise|dub|rehearsal|outtake|unreleased|radio|single|extended|version|ver|sped|slowed|reverb|stripped|piano|orchestral|orchestra|strings|club|concert|tour|reimagined|rework|bootleg|tribute|8d)\b/;
 
 export interface TitleSignature {
   /** The whole title, normalized: two titles equal here are the same text. */
@@ -952,7 +977,7 @@ export function titleSignature(title: string, ignoreQual?: (qualifier: string) =
   const base = normalizeTitleKey(s);
   if (!base) return { full, sig: `${full}|`, base: full, quals: [] };
   const kept = ignoreQual ? quals.filter((q) => !ignoreQual(q)) : quals;
-  return { full, sig: `${base}|${kept.sort().join(";")}`, base, quals };
+  return { full, sig: `${base}|${kept.map(canonVersionNote).sort().join(";")}`, base, quals };
 }
 
 const GENERIC_TRACK_TITLES = new Set(["intro", "outro", "interlude", "skit", "untitled", "prelude", "reprise", "bonus", "hidden track"]);
@@ -1111,8 +1136,21 @@ const GENERIC_VERSION_WORDS = new Set(["version", "versions", "ver"]);
  */
 export function noteVersionWords(fileTitle: string, ignore?: (note: string) => boolean): string[] {
   const sig = titleSignature(fileTitle);
-  if (!sig || sig.quals.length === 0) return [];
+  if (!sig) return [];
   const out: string[] = [];
+  // Version words after the title with no brackets or dash ("Ordinary Live", "Ordinary Remix"):
+  // the trailing run of them, with at least one word of title left in front.
+  const baseWords = sig.base.split(" ");
+  let cut = baseWords.length;
+  while (cut > 1 && hasVersionWord(baseWords[cut - 1])) cut--;
+  if (cut < baseWords.length) {
+    const trailing = baseWords.slice(cut).join(" ");
+    if (!(ignore && ignore(trailing))) {
+      const words = versionWordsOf(trailing);
+      const core = words.filter((w) => !GENERIC_VERSION_WORDS.has(w));
+      for (const w of core.length > 0 ? core : words) if (!out.includes(w)) out.push(w);
+    }
+  }
   for (const q of sig.quals) {
     if (ignore && ignore(q)) continue;
     const words = versionWordsOf(q);
@@ -1124,14 +1162,34 @@ export function noteVersionWords(fileTitle: string, ignore?: (note: string) => b
 
 // Only the mashup-style joiners: "A & B" (and "and", "+", ",") is how real collaborations and duos are
 // written, and the catalogue often credits only one name for them.
-const COLLAB_JOINER_RE = /\s+(?:x|\u00d7|vs\.?|versus)\s+/i;
+const COLLAB_JOINER_TOKEN_RE = /^(?:x|\u00d7|vs\.?|versus)$/i;
 const NUMBER_SEGMENT_RE = /^(?:\d{1,3}|(?:cd|disc|disk|d|track|tr|trk|no|side)\s*\d{1,3})$/i;
+
+/**
+ * A segment split at its "x" / "vs" joiners. An "x" that another joiner follows is the end of
+ * the name before it ("Lil Nas X x Jack Harlow"), and one with no name on a side is no joiner.
+ */
+function splitAtJoiners(seg: string): string[] {
+  const tokens = seg.trim().split(/\s+/).filter(Boolean);
+  const isJoiner = (i: number): boolean =>
+    i > 0 && i < tokens.length - 1 && COLLAB_JOINER_TOKEN_RE.test(tokens[i]) && !(i + 1 < tokens.length - 1 && COLLAB_JOINER_TOKEN_RE.test(tokens[i + 1]));
+  const parts: string[] = [];
+  let cur: string[] = [];
+  tokens.forEach((t, i) => {
+    if (isJoiner(i) && cur.length > 0) {
+      parts.push(cur.join(" "));
+      cur = [];
+    } else cur.push(t);
+  });
+  if (cur.length > 0) parts.push(cur.join(" "));
+  return parts;
+}
 
 /** The names a lead (the segments in front of a title) joins by "x" or "vs"; null when it joins none. */
 export function leadCollaboration(lead: string[]): string[] | null {
   for (const seg of lead) {
     if (NUMBER_SEGMENT_RE.test(seg.trim())) continue;
-    const parts = seg.split(COLLAB_JOINER_RE).map((x) => x.trim()).filter(Boolean);
+    const parts = splitAtJoiners(seg);
     return parts.length >= 2 ? parts : null;
   }
   return null;

@@ -66,6 +66,7 @@ import {
   tokenSetOfNormalized,
   trackQueryVariants,
   versionWordsOf,
+  versionWordFamily,
   videoFormatOfPath,
 } from "./normalize.ts";
 
@@ -1321,6 +1322,22 @@ export function matchAlbumReleaseFiles(
       // Another version of the song, or another artist's: what the name says besides the title.
       noteWords: noteVersionWords(parsed.titleGuess, (q) => CATALOGUE_LABEL_RE.test(q)),
       leadCollab: ((c) => (c ? prepareCollaboration(c) : null))(fileLeadCollaboration(parsed.rest, parsed.baseName)),
+      // The ways the name can be read as "segments in front of a title"; empty when none has a lead.
+      leadRuns: ((cands) => (cands.some((c) => c.lead.length > 0) ? cands : []))(fileTitleCandidates(parsed.rest, parsed.baseName))
+        .map((c) => {
+          const clean = normalizeText(stripFeaturing(stripEditionSuffix(c.run)));
+          const norm = normalizeText(c.run);
+          return {
+            lead: c.lead,
+            norm,
+            words: tokenSetOfNormalized(norm),
+            cleanNorm: clean,
+            cleanWords: tokenSetOfNormalized(clean),
+            notes: noteVersionWords(c.run, (q) => CATALOGUE_LABEL_RE.test(q)),
+            fullWords: normalizeTitleKey(c.run).split(" ").filter(Boolean).length,
+            full: normalizeTitleKey(c.run),
+          };
+        }),
       guessNorm,
       guessWords: tokenSetOfNormalized(guessNorm),
       cleanGuess,
@@ -1332,6 +1349,8 @@ export function matchAlbumReleaseFiles(
     };
   });
 
+  const albumTitles = [album.title, coreReleaseTitle(album.title)];
+  const releaseSegments = releaseAlbumParts(releaseTitle);
   const preparedTracks = album.tracks.map((tr) => {
     const cleanTitle = stripFeaturing(stripEditionSuffix(tr.title));
     const titleNorm = normalizeText(tr.title);
@@ -1342,6 +1361,8 @@ export function matchAlbumReleaseFiles(
       // The version words this track may carry in a file's notes: its own and its album's (live-type words count as one family).
       haveVersionWords: haveVersionWordsOf(tr.title, album.title),
       leadArtists,
+      expected: expectedLeadOf(album, tr, albumTitles, releaseSegments),
+      fullKey: normalizeTitleKey(tr.title),
       titleNorm,
       titleWords: tokenSetOfNormalized(titleNorm),
       cleanTitle,
@@ -1355,7 +1376,7 @@ export function matchAlbumReleaseFiles(
   const pairs: Pair[] = [];
 
   for (let ti = 0; ti < preparedTracks.length; ti++) {
-    const { tr, titleNorm, titleWords, cleanTitleNorm, cleanTitleWords, haveVersionWords, leadArtists } = preparedTracks[ti];
+    const { tr, titleNorm, titleWords, cleanTitleNorm, cleanTitleWords, haveVersionWords, leadArtists, expected, fullKey } = preparedTracks[ti];
 
     for (let fi = 0; fi < parsedFiles.length; fi++) {
       const pf = parsedFiles[fi];
@@ -1365,8 +1386,11 @@ export function matchAlbumReleaseFiles(
       // Version)", "(JENNIE Remix)") is another version of the song, whatever its number and size
       // say; so is a file led by a collaboration of which the track's artist is only one name, when
       // the catalogue credits no such collaboration. The title matcher applies the same two rules.
-      if (pf.noteWords.length > 0 && pf.noteWords.some((w) => !haveVersionWords.has(w))) continue;
+      if (pf.noteWords.length > 0 && pf.noteWords.some((w) => !haveVersionWords.has(versionWordFamily(w)))) continue;
       if (pf.leadCollab && collaborationNamesOthers(pf.leadCollab, leadArtists)) continue;
+      // Another artist's recording: the title matcher's own lead rule (classifyLead, same expected
+      // lead), on the reading of the name whose title is the one nearest this track's.
+      if (pf.leadRuns.length > 0 && readingIsAnother(pf.leadRuns, titleNorm, titleWords, cleanTitleNorm, cleanTitleWords, fullKey, expected, haveVersionWords)) continue;
 
       // 1. Title similarity (primary signal, 0..0.55) with O(1) exact-match fast path.
       let titleSim: number;
@@ -1513,20 +1537,23 @@ function isAlbumPartOf(partKey: string, coreKey: string): boolean {
   if (!partKey.startsWith(`${coreKey} `)) return false;
   return partKey.slice(coreKey.length + 1).split(" ").every((w) => ALBUM_SUFFIX_WORD_RE.test(w));
 }
-/** Notes of a catalogue title that name where the song comes from, not which recording it is. */
 /**
- * The artists a track is credited to: its own, the featured ones (in the catalogue and in the title
- * text, "Titanium (feat. Sia)") and the album's. Empty when the track's artist is unknown or
- * "Various Artists": no lead is judged then.
+ * The version words a track may carry in a file's notes: its own title's and its album's, each at
+ * its family stem; live-type words count as one family.
  */
 function haveVersionWordsOf(trackTitle: string, albumTitle: string): Set<string> {
-  const have = new Set([...versionWordsOf(trackTitle), ...versionWordsOf(albumTitle)]);
+  const have = new Set([...versionWordsOf(trackTitle), ...versionWordsOf(albumTitle)].map(versionWordFamily));
   // "Live", "Unplugged", "Concert" and "Tour" name one kind of recording: "MTV Unplugged in New York"
   // carries files tagged "(Live)", and a studio title carries none of them.
   if (Array.from(LIVE_TYPE_VERSION_WORDS).some((w) => have.has(w))) for (const w of LIVE_TYPE_VERSION_WORDS) have.add(w);
   return have;
 }
 
+/**
+ * The artists a track is credited to: its own, the featured ones (in the catalogue and in the title
+ * text, "Titanium (feat. Sia)") and the album's. Empty when the track's artist is unknown or
+ * "Various Artists": no lead is judged then.
+ */
 function creditedArtistsOf(album: CanonicalAlbum, tr: CanonicalAlbum["tracks"][number]): string[] {
   const trackArtist = String(tr.artistName || "").trim();
   if (trackArtist === "" || isVariousArtistsName(trackArtist)) return [];
@@ -1535,6 +1562,62 @@ function creditedArtistsOf(album: CanonicalAlbum, tr: CanonicalAlbum["tracks"][n
   );
 }
 
+/**
+ * The lead a file may carry for a track: the artists classifyLead compares the segments in front
+ * of a title with (the track's own, its catalogue guests and the album's; none when unknown), the
+ * album's titles and the release's own segments. One rule for both matchers.
+ */
+function expectedLeadOf(
+  album: CanonicalAlbum,
+  tr: CanonicalAlbum["tracks"][number],
+  albumTitles: string[],
+  releaseSegments: string[]
+): ExpectedLead {
+  const trackArtist = String(tr.artistName || "").trim();
+  const known = trackArtist !== "" && !isVariousArtistsName(trackArtist);
+  const artists = known
+    ? [trackArtist, ...(tr.featuredArtists || []), String(album.artistName || "").trim()].filter((a) => a && !isVariousArtistsName(a))
+    : [];
+  return { artists, albums: albumTitles, releaseSegments, variousArtists: isVariousArtistsName(album.artistName) };
+}
+
+/**
+ * Whether a file's name is another artist's or another version of the song, for one track. The
+ * name is read as each "lead - title" split; the split whose title is nearest the track's counts
+ * (all the nearest must be refused, as the title matcher accepts a file on any reading). A reading
+ * is refused for a foreign lead (forgiven only for a long exact title, as in the title matcher) or
+ * for version notes the track does not carry ("Ordinary - Cover").
+ */
+function readingIsAnother(
+  runs: Array<{ lead: string[]; notes: string[]; norm: string; words: Set<string>; cleanNorm: string; cleanWords: Set<string>; full: string; fullWords: number }>,
+  titleNorm: string,
+  titleWords: Set<string>,
+  cleanTitleNorm: string,
+  cleanTitleWords: Set<string>,
+  fullKey: string,
+  expected: ExpectedLead,
+  have: Set<string>
+): boolean {
+  let best = -1;
+  let nearest: typeof runs = [];
+  for (const r of runs) {
+    const sim = Math.max(
+      similarityOfNormalized(titleNorm, titleWords, r.norm, r.words),
+      similarityOfNormalized(cleanTitleNorm, cleanTitleWords, r.cleanNorm, r.cleanWords)
+    );
+    if (sim > best + 1e-9) {
+      best = sim;
+      nearest = [r];
+    } else if (Math.abs(sim - best) <= 1e-9) nearest.push(r);
+  }
+  return nearest.every(
+    (r) =>
+      (classifyLead(r.lead, expected) === "foreign" && !(r.full === fullKey && r.fullWords >= LONG_TITLE_WORDS)) ||
+      r.notes.some((w) => !have.has(versionWordFamily(w)))
+  );
+}
+
+/** Notes of a catalogue title that name where the song comes from, not which recording it is. */
 const CATALOGUE_LABEL_RE = /^(?:concert|album|single|studio|original|standard|lp) version$/;
 const SIZE_RATIO_LOSSLESS = { min: 0.25, max: 4.5 };
 /** A title of this many words or more is taken as specific enough to tolerate an unknown lead. */
@@ -1722,13 +1805,7 @@ export function matchTracksInRelease(
   const expectedFor = (ti: number): ExpectedLead => {
     let e = leadExpect.get(ti);
     if (!e) {
-      const tr = album.tracks[ti];
-      const trackArtist = String(tr.artistName || "").trim();
-      const known = trackArtist !== "" && !isVariousArtistsName(trackArtist);
-      const artists = known
-        ? [trackArtist, ...(tr.featuredArtists || []), String(album.artistName || "").trim()].filter((a) => a && !isVariousArtistsName(a))
-        : [];
-      e = { artists, albums: albumTitles, releaseSegments, variousArtists: isVariousArtistsName(album.artistName) };
+      e = expectedLeadOf(album, album.tracks[ti], albumTitles, releaseSegments);
       leadExpect.set(ti, e);
     }
     return e;
