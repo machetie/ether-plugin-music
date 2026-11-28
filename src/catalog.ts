@@ -974,7 +974,7 @@ export class MusicCatalog {
    * then at most SWEEP_MAX_READS reads (and a write of each corrected copy) from a persisted position (a pass over a full store takes a
    * few calls), at most SWEEP_MAX_UPSERTS items and `budgetMs` of wall time.
    */
-  private sweepNewReleaseDrift(budgetMs: number): KindItem[] {
+  private sweepNewReleaseDrift(budgetMs: number, seedArtists: ArtistSeedEntry[]): KindItem[] {
     const out: KindItem[] = [];
     if (budgetMs < 500) return out;
     const startMs = this.env.now();
@@ -1001,11 +1001,25 @@ export class MusicCatalog {
       const { unixSec } = parseReleaseDate(album.releaseDate);
       const emitted = this.emittedCuration(album, unixSec);
       if (emitted.includes("New Release") === album.curation.includes("New Release")) continue;
-      const item = this.buildAlbumItem(album);
       // Store the corrected tags, so the copy is in step and not found (and re-emitted) again.
       this.cache.set(key, { ...album, curation: emitted }, 7 * DAY_MS);
+      // Emit under the parent the host most likely holds the album under: the override recorded by
+      // browse/expand, else the seed artist that lists it as a chart/new-release album (where the
+      // refresh above places it). Any other parent is a guess that could move the album, so then
+      // only the stored copy is corrected and the next normal emit path sends it.
+      let parentId = "";
       const preferred = parentMap[String(album.deezerAlbumId)];
-      if (preferred && preferred > 0) item.parentId = artistExternalId(preferred);
+      if (preferred && preferred > 0) {
+        parentId = artistExternalId(preferred);
+      } else {
+        const owner = seedArtists.find(
+          (a) => a.chartAlbumIds.includes(album.deezerAlbumId) || a.newReleaseAlbumIds.includes(album.deezerAlbumId)
+        );
+        if (owner) parentId = artistExternalId(owner.deezerId);
+      }
+      if (!parentId) continue;
+      const item = this.buildAlbumItem({ ...album, curation: emitted });
+      item.parentId = parentId;
       out.push(item);
     }
     this.cache.set(NEW_RELEASE_SWEEP_KEY, last === ordered[ordered.length - 1] ? "" : last, 7 * DAY_MS);
@@ -1673,7 +1687,7 @@ export class MusicCatalog {
     }
     // Last, and only with time to spare: re-emit stored albums whose "New Release" tag is out of date.
     const sweepLeft = Math.min(NEW_RELEASE_SWEEP_BUDGET_MS, 24_000 - (this.env.now() - startMs));
-    for (const it of this.sweepNewReleaseDrift(sweepLeft)) pushItem(it);
+    for (const it of this.sweepNewReleaseDrift(sweepLeft, seed.artists)) pushItem(it);
 
     return { upserts, deletes: removed, nextCursor, complete: true };
   }
