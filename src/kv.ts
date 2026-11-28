@@ -178,7 +178,7 @@ const WRITE_FAIL_LOG_INTERVAL_MS = 60_000;
  * Eviction class of a key, derived from its prefix. Lower classes are given up first.
  *   -1 never evicted: rate gates and small control keys (rl:, ss:, kv:)
  *    0 dead legacy prefixes
- *    1 search memos and probe/retry counters (sq_v1:, search_retry:, exp:artist:keys:, imdb_concert_v1:,
+ *    1 search memos and probe/retry counters (sq_v1:, search_retry_v2:, play_v1:, exp:artist:keys:, imdb_concert_v1:,
  *      dz:search:, playlists_bucket, playlists_cursor)
  *    2 rebuildable provider data (dz:*, mb:, caa:, lrc:, artist_art_v1:, curated:, rec_plan_v1:)
  *    3 catalogue data (album_v2:, concert_meta_v1:, backfill:, exp:alb_parent:) and unknown prefixes
@@ -188,7 +188,7 @@ export function kvKeyClass(key: string): number {
   if (key.startsWith("rl:") || key.startsWith("ss:") || key.startsWith("kv:")) return -1;
   for (const p of LEGACY_BLOAT_PREFIXES) if (key.startsWith(p)) return 0;
   if (
-    key.startsWith("sq_v1:") || key.startsWith("search_retry:") || key.startsWith("exp:artist:keys:") ||
+    key.startsWith("sq_v1:") || key.startsWith("search_retry:") || key.startsWith("search_retry_v2:") || key.startsWith("play_v1:") || key.startsWith("exp:artist:keys:") ||
     key.startsWith("imdb_concert_v1:") || key.startsWith("dz:search:") || key === "playlists_bucket" || key === "playlists_cursor"
   ) return 1;
   if (

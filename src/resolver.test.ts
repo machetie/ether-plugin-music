@@ -1875,7 +1875,8 @@ test("0.2.6: stops at the first query that yields a well-matched release and ski
   const { env } = makeFakeHost({
     onResolve: (q) => {
       if (q.kind === "indexer_search") {
-        searchQueries.push(q.query || "");
+        // The track's own song query is started beside the album search (cold start); not an album query.
+        if (!/one more time/i.test(q.query || "")) searchQueries.push(q.query || "");
         return { candidates: [singleFlac, backupFlac] };
       }
       if (q.kind === "release_files") {
@@ -1923,7 +1924,8 @@ test("0.2.6: stops at the first query that yields a well-matched release and ski
   const { env: envEmpty } = makeFakeHost({
     onResolve: (q) => {
       if (q.kind === "indexer_search") {
-        emptyQueries.push(q.query || "");
+        // The track's own song query is started beside the album search (cold start); not an album query.
+        if (!/one more time/i.test(q.query || "")) emptyQueries.push(q.query || "");
         return { candidates: [] };
       }
       return { candidates: [] };
@@ -1945,7 +1947,8 @@ test("0.2.6: stops at the first query that yields a well-matched release and ski
   const { env: envNoisy } = makeFakeHost({
     onResolve: (q) => {
       if (q.kind === "indexer_search") {
-        noisyQueries.push(q.query || "");
+        // The track's own song query is started beside the album search (cold start); not an album query.
+        if (!/one more time/i.test(q.query || "")) noisyQueries.push(q.query || "");
         if (q.query === "Daft Punk Discovery") {
           return {
             candidates: [
@@ -2118,7 +2121,8 @@ test("0.2.6: never repeats the same (album, query) within the short dedup window
     sources: {
       resolve: (q) => {
         if (q.kind === "indexer_search") {
-          searchCount++;
+          // Only the album's own query counts: the track's song query is started beside it (cold start).
+          if (/discovery/i.test(q.query || "")) searchCount++;
           return { candidates: [nzb1, nzb2] };
         }
         if (q.kind === "release_files") {
@@ -2234,6 +2238,8 @@ test("W348: indexers still searching never turn an album negative; the resolver 
   const { env } = makeFakeHost({
     onResolve: (q) => {
       if (q.kind === "indexer_search") {
+        // The track's own song query (started beside the album search) finds nothing, still running.
+        if (/one more time/i.test(q.query || "")) return { candidates: [], pending: [{ indexerId: "slow", indexer: "SlowIndexer" }], indexers: [{ indexerId: "slow", status: "pending" }] };
         searches++;
         // First answers: nothing yet, one indexer still running; then it answers.
         return searches < 3
@@ -2435,7 +2441,8 @@ test("an artist name with punctuation is searched as words, then as one word", (
   const album: CanonicalAlbum = { ...sampleDiscoveryAlbum(), id: "al-9410086", artistName: "AC/DC", title: "Highway to Hell", year: 1979 };
   const queries: string[] = [];
   const resolver = resolverFor(album, (q) => {
-    if (q.kind === "indexer_search") queries.push(q.query || "");
+    // The track's own song query is started beside the album search (cold start); these tests are about the album's queries.
+    if (q.kind === "indexer_search" && !/one more time/i.test(q.query || "")) queries.push(q.query || "");
     return { candidates: [] };
   });
   resolver.resolve({ item: trackItemFor(album, 0) });
@@ -2453,7 +2460,8 @@ test("a single is searched and matched by its title alone", () => {
   };
   const queries: string[] = [];
   const resolver = resolverFor(album, (q) => {
-    if (q.kind === "indexer_search") queries.push(q.query || "");
+    // The track's own song query is started beside the album search (cold start); these tests are about the album's queries.
+    if (q.kind === "indexer_search" && !/one more time/i.test(q.query || "")) queries.push(q.query || "");
     return { candidates: [] };
   });
   resolver.resolve({ item: trackItemFor(album, 0) });
@@ -2949,7 +2957,8 @@ test("a track artist that differs from the album credit is searched after the pr
   };
   const queries: string[] = [];
   const resolver = resolverFor(album, (q) => {
-    if (q.kind === "indexer_search") queries.push(q.query || "");
+    // The track's own song query is started beside the album search (cold start); these tests are about the album's queries.
+    if (q.kind === "indexer_search" && !/one more time/i.test(q.query || "")) queries.push(q.query || "");
     return { candidates: [] };
   });
   resolver.resolve({ item: trackItemFor(album, 0) });
@@ -2995,7 +3004,8 @@ test("an album whose tracks share the album artist sends the same queries as bef
   };
   const queries: string[] = [];
   const resolver = resolverFor(album, (q) => {
-    if (q.kind === "indexer_search") queries.push(q.query || "");
+    // The track's own song query is started beside the album search (cold start); these tests are about the album's queries.
+    if (q.kind === "indexer_search" && !/one more time/i.test(q.query || "")) queries.push(q.query || "");
     return { candidates: [] };
   });
   resolver.resolve({ item: trackItemFor(album, 0) });
@@ -3084,14 +3094,15 @@ test("name gate: notes about extras, bare live tags and radio edits are not a di
   }
 });
 
-test("an incomplete answer is asked again about 3 seconds later, and only once per window", () => {
+test("an incomplete answer is asked again about a second later, and only once per window", () => {
   const album = sampleDiscoveryAlbum();
   const cand: SourceCandidate = { title: "Daft Punk - Discovery (2001) [FLAC]", nzbUrl: "https://althub.test/api?t=get&id=1", indexer: "altHUB", size: 300_000_000 };
   let elapsed = 0;
   const searchedAt: number[] = [];
   const { resolver, advance } = clockedResolverFor(album, (req: any) => {
     if (req.kind === "indexer_search") {
-      searchedAt.push(elapsed);
+      // The album's own query (the song query started beside it is another one).
+      if (/discovery/i.test(req.query || "")) searchedAt.push(elapsed);
       return { candidates: [cand], indexers: [{ status: "answered" }, { status: "pending" }] } as any;
     }
     if (req.kind === "release_files") return { files: [{ path: "unrelated.flac", size: 1 }] } as any;
@@ -3106,9 +3117,9 @@ test("an incomplete answer is asked again about 3 seconds later, and only once p
   }
   assert.equal(searchedAt[0], 0);
   assert.ok(searchedAt.length >= 2, `no second search: ${JSON.stringify(searchedAt)}`);
-  assert.ok(searchedAt[1] <= 3000, `second search too late: ${JSON.stringify(searchedAt)}`);
+  assert.ok(searchedAt[1] <= 1500, `second search too late: ${JSON.stringify(searchedAt)}`);
   for (let i = 1; i < searchedAt.length; i++) {
-    assert.ok(searchedAt[i] - searchedAt[i - 1] >= 2500, `searches too close: ${JSON.stringify(searchedAt)}`);
+    assert.ok(searchedAt[i] - searchedAt[i - 1] >= 800, `searches too close: ${JSON.stringify(searchedAt)}`);
   }
 });
 
@@ -3565,7 +3576,7 @@ test("defect 7: a MusicBrainz failure is not remembered as 'no such recording'",
     // The album itself is known not to hold the song: straight to the recording path.
     cache.set(albumCacheKey("al-302127"), { albumId: "al-302127", resolvedAt: 0, expiresAt: Date.now() + 3_600_000, releases: [], negative: true }, 3_600_000);
     // The song's own query was tried already (it would find the single by itself): this is about MusicBrainz.
-    cache.set("trk_q_v1:al-302127:tr-1", { tried: ["Daft Punk One More Time"], attempts: {} }, 600_000);
+    cache.set("trk_q_v2:al-302127:tr-1", { tried: ["Daft Punk One More Time"], attempts: {} }, 600_000);
 
     const first = resolver.resolve({ item });
     assert.equal(first.sources.length, 0);
@@ -4404,11 +4415,12 @@ test("fix 3: the song is searched for after the album gave nothing for it: label
   const album0 = sent.findIndex((q) => /Live Tribute Night/.test(q));
   const long = sent.indexOf("SaD Symphony and Metallica Fade To Black");
   const short = sent.indexOf("SaD Fade To Black");
-  assert.ok(album0 === 0 && long > 0 && short > long, `order: ${sent.join(" | ")}`);
+  // Cold start: the song's first query is started in the first call, beside the album's own query.
+  assert.ok(album0 >= 0 && album0 <= 1 && long >= 0 && long <= 1 && short > Math.max(album0, long), `order: ${sent.join(" | ")}`);
   assert.ok(perCall.every((n) => n <= 1), `at most one search per call: ${perCall.join(",")}`);
   assert.equal(sent.filter((q) => q === "SaD Fade To Black").length, 1, "each query once");
   // Remembered for a few minutes: the state lists what was tried.
-  const state = h.cache.get<{ tried: string[] }>(`trk_q_v1:${album.id}:${album.tracks[0].id}`);
+  const state = h.cache.get<{ tried: string[] }>(`trk_q_v2:${album.id}:${album.tracks[0].id}`);
   assert.ok(state?.tried.includes("SaD Symphony and Metallica Fade To Black"), JSON.stringify(state));
 });
 
@@ -4671,7 +4683,8 @@ test("build 19 / 3: candidates the call had no time to score are carried to the 
   const good: SourceCandidate = { title: "Band, The - The Last Waltz [FLAC]", indexer: "NZBgeek", nzbUrl: "https://nzb.test/good", size: 150_000_000 };
   let slow = true;
   const h = harness(album, (q) => {
-    if (q.kind === "indexer_search") { if (slow) { slow = false; advance(h, 3000); } return { candidates: [...noise, good] }; }
+    // The slow search is the album's own (the song query started beside it is answered at once).
+    if (q.kind === "indexer_search") { if (slow && /last waltz/i.test(q.query || "")) { slow = false; advance(h, 3000); } return { candidates: [...noise, good] }; }
     if (q.kind === "release_files") return { candidates: [{ ...(q.candidate as SourceCandidate), files: filesOf(album.tracks.map((t, i) => `${pad2(i + 1)} ${t.title}.flac`)) }] };
     if (q.kind === "usenet_check") return usenetOk(q.candidate as SourceCandidate);
     return { candidates: [] };
@@ -4817,7 +4830,8 @@ test("review b20 / 5: carried unscored candidates live 2 minutes and never enter
   const noise = Array.from({ length: 12 }, (_, i): SourceCandidate => ({ title: `Protest Hero ${i} - Pacific Myth ${i} [FLAC]`, indexer: "NZBgeek", nzbUrl: `https://nzb.test/n${i}`, size: 150_000_000 }));
   let slow = true;
   const h = harness(album, (q) => {
-    if (q.kind === "indexer_search") { if (slow) { slow = false; advance(h, 3000); } return { candidates: noise }; }
+    // The slow search is the album's own (the song query started beside it is answered at once).
+    if (q.kind === "indexer_search") { if (slow && /last waltz/i.test(q.query || "")) { slow = false; advance(h, 3000); } return { candidates: noise }; }
     return { candidates: [] };
   });
   h.resolver.resolve({ item: trackItemFor(album, 0) });
