@@ -5062,6 +5062,8 @@ function coldStartHost(opts: {
   usenetServes?: boolean;
   /** How long a usenet_check takes. */
   checkMs?: number;
+  /** How long a Soulseek folder listing takes. */
+  slskListMs?: number;
   /** Extra time a search of this query blocks (a slow indexer). */
   searchMs?: (query: string) => number;
 }) {
@@ -5080,12 +5082,14 @@ function coldStartHost(opts: {
   let ops = 0;
   let longOps = 0;
   let playPuts = 0;
+  let seq: string[] = [];
   const putOnHost = env.kv.put;
   env.kv.put = (k, v) => { if (k.startsWith("play_v1:")) playPuts++; putOnHost(k, v); };
   env.sources.resolve = (q: SourceQuery) => {
     // Blocking host operations of the call: a search with a wait, a listing, a check.
     if ((q.kind === "indexer_search" && (q.timeoutMs ?? 0) > 1) || q.kind === "release_files" || q.kind === "usenet_check" || q.kind === "debrid_check") ops++;
     if (q.kind === "release_files" || q.kind === "usenet_check" || q.kind === "debrid_check") longOps++;
+    if ((q.kind === "indexer_search" && (q.timeoutMs ?? 0) > 1) || q.kind === "release_files" || q.kind === "usenet_check" || q.kind === "debrid_check") seq.push(q.kind);
     if (q.kind === "indexer_search") {
       const key = normalizeText(q.query || "");
       if (!firstSent.has(key)) firstSent.set(key, clock);
@@ -5101,7 +5105,8 @@ function coldStartHost(opts: {
     }
     if (q.kind === "release_files") {
       const c = q.candidate as SourceCandidate;
-      clock += c.pluginRelease ? 50 : opts.listMs ?? 50;
+      clock += c.pluginRelease ? opts.slskListMs ?? 50 : opts.listMs ?? 50;
+      if (c.pluginRelease?.id.startsWith("bad")) return { candidates: [{ ...c, files: [{ index: 0, path: "Somebody Else - Another Song.flac", size: 30_000_000 }] }] };
       if (c.pluginRelease) return { candidates: [{ ...c, files: [{ index: 0, path: "ADÉLA - Nicole Kidman.flac", size: 30_000_000 }] }] };
       if (opts.usenetServes) return { candidates: [{ ...c, files: filesOf(album.tracks.map((t, i) => `ADELA - PRIMA/${pad2(i + 1)} - ${t.title}.flac`)) }] };
       return { candidates: [{ ...c, files: filesOf(["Other Artist - Unrelated/01 - Something Else.flac"], 30_000_000) }] };
@@ -5114,14 +5119,16 @@ function coldStartHost(opts: {
     if (!req.url.includes("musicbrainz.org/ws/2/recording")) return { status: 404, body: "" };
     ops++;
     longOps++;
+    seq.push("mb");
     clock += opts.mbMs ?? 0;
     return opts.mb ? { status: 200, body: opts.mb } : { status: 404, body: "" };
   };
   const cache = new KVCache(env);
   cache.set(`album_v2:${album.id}`, album, 600_000);
   const settings = review3Settings();
-  const make = () => {
+  const make = (bulk = true) => {
     const c = new KVCache(env);
+    (c as unknown as { setBulkEviction?: (b: boolean) => void }).setBulkEviction?.(bulk);
     return new AlbumResolver(env, c, new MusicCatalog(env, c, new DeezerClient(env, c), new MusicBrainzClient(env, c), settings), settings);
   };
   const resolver = new AlbumResolver(env, cache, new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings), settings);
@@ -5130,21 +5137,22 @@ function coldStartHost(opts: {
   /** The host's polling loop: ask, wait clamp(retryInMs, 250..2000), ask again, until an answer that is not pending or 18 s. */
   const play = (r = resolver) => {
     t0 = clock;
-    const calls: Array<{ at: number; tookMs: number; ops: number; longOps: number; playPuts: number; res: ReturnType<AlbumResolver["resolve"]> }> = [];
+    const calls: Array<{ at: number; tookMs: number; ops: number; longOps: number; seq: string[]; playPuts: number; res: ReturnType<AlbumResolver["resolve"]> }> = [];
     while (clock - t0 <= 18_000) {
       const before = clock;
       ops = 0;
       longOps = 0;
+      seq = [];
       playPuts = 0;
       const res = r.resolve({ item });
-      calls.push({ at: before - t0, tookMs: clock - before, ops, longOps, playPuts, res });
+      calls.push({ at: before - t0, tookMs: clock - before, ops, longOps, seq: [...seq], playPuts, res });
       if (!res.pending) break;
       clock += Math.min(2000, Math.max(250, res.retryInMs ?? 250));
     }
     const last = calls[calls.length - 1];
     return { calls, last, servedAtMs: last.res.sources.length > 0 ? last.at + last.tookMs : -1 };
   };
-  return { album, item, usenet, slsk, env, kvMap, cache, resolver, make, play, sends, logs, hooks, now: () => clock - t0, advance: (ms: number) => { clock += ms; } };
+  return { album, item, usenet, slsk, env, kvMap, cache, resolver, make, noteOp: (name: string) => { seq.push(name); ops++; longOps++; }, play, sends, logs, hooks, now: () => clock - t0, advance: (ms: number) => { clock += ms; } };
 }
 
 const albumQueryOf = "adela prima";
@@ -5456,9 +5464,9 @@ function fillStoreAtQuota(store: Map<string, string>, now: number, total = 10_00
 }
 
 // Host KV operations of the T1 cold play with the store at its 10,000-key limit (list + get + put + delete),
-// measured on commit ea5aeda (the version before the KV change) by running this same test there: 1,928 operations
-// (11 listings of the whole store = 110,000 keys, 1,802 single-key reads, 11 quota failures, 24 deletions); on this version: about 220.
-const KV_OPS_ON_EA5ACEDA = 1_928;
+// measured on commit ea5aeda (the version before the KV change) by running this same test there: 1,965 operations
+// (11 listings of the whole store = 110,000 keys, 1,839 single-key reads, 11 quota failures, 24 deletions); on this version: about 270.
+const KV_OPS_ON_EA5ACEDA = 1_965;
 
 coldTest("cold start: a cold play with the store at its key limit costs at least 5 times fewer host KV operations than before the KV change", () => {
   const h = coldStartHost({
@@ -5485,8 +5493,10 @@ coldTest("cold start: a cold play with the store at its key limit costs at least
     if (!kvMap.has(k) && kvMap.size >= 10_000) { ops.quotaFails++; throw new Error('__ETHER_FAULT__{"code":"quota_exceeded","message":"plugins: storage quota exceeded"}'); }
     oput(k, v);
   };
-  // /resolve never runs the full pass: it frees a small batch (the player waits).
-  const r = h.play();
+  // /resolve never runs the full pass: it frees a small batch (the player waits). A new resolver (and cache
+  // instance) for every call, as the host runs it.
+  const probe = { resolve: (req: KindResolveRequest) => h.make(false).resolve(req) } as unknown as AlbumResolver;
+  const r = h.play(probe);
   assert.ok(r.servedAtMs >= 0, "still served at the key limit");
   const total = ops.list + ops.get + ops.put + ops.delete;
   console.log(`KVOPS cold play at quota: total=${total} list=${ops.list} (${ops.listedKeys} keys) get=${ops.get} put=${ops.put} delete=${ops.delete} quotaFailures=${ops.quotaFails} calls=${r.calls.length}`);
@@ -5534,7 +5544,7 @@ coldTest("cold start: a Soulseek single found by the song query never answers ah
   }
 });
 
-coldTest("cold start: when the answer comes from song-query results every verified candidate that serves the track is offered", () => {
+coldTest("cold start: an answer from song-query results goes out with what is verified at that moment (several candidates, none held up for more)", () => {
   const mk = (id: string): SourceCandidate => ({ title: "ADÉLA - Nicole Kidman [FLAC]", indexer: "SlskSource", size: 30_000_000, pluginRelease: { plugin: "community.slsksource", id } });
   const h = coldStartHost({
     answer: (query, age) => {
@@ -5546,6 +5556,150 @@ coldTest("cold start: when the answer comes from song-query results every verifi
   const r = h.play();
   const ids = r.last.res.sources.map((x) => x.release?.candidate?.pluginRelease?.id);
   assert.ok(r.servedAtMs >= 0, "served");
-  console.log(`MULTI sources offered from the song query: ${ids.join(",")}`);
-  assert.ok(ids.length >= 2, `${ids.join(",")}`);
+  assert.ok(ids.length >= 1 && ids.length <= 5, `${ids.join(",")}`);
+  assert.equal(ids[0], "u1");
+  // The album has its verdict (empty, complete): the first verified source is not held for fallbacks.
+  assert.ok(r.servedAtMs <= 4000, `served at ${r.servedAtMs}`);
+});
+
+coldTest("cold start: a lone Soulseek single among four candidates is not held past 10 s however slow the listings (album search never completes)", () => {
+  const figures: string[] = [];
+  for (const listMs of [1200, 2400, 3000]) {
+    const mk = (id: string): SourceCandidate => ({ title: "ADÉLA - Nicole Kidman [FLAC]", indexer: "SlskSource", size: 30_000_000, pluginRelease: { plugin: "community.slsksource", id } });
+    const h = coldStartHost({
+      slskListMs: listMs,
+      answer: (query) => {
+        if (query === albumQueryOf) return { candidates: [], incomplete: true };
+        if (query === songQueryOf) return { candidates: [mk("good"), mk("bad1"), mk("bad2"), mk("bad3")], incomplete: true };
+        return { candidates: [] };
+      },
+    });
+    const r = h.play();
+    const answers = r.calls.filter((c) => !c.res.pending);
+    assert.ok(answers.length > 0 && answers[0].res.sources.length > 0, `listings ${listMs}: not served: ${JSON.stringify(r.calls.map((c) => [c.at, c.tookMs, c.ops, c.res.pending]))}`);
+    const firstAt = answers[0].at + answers[0].tookMs;
+    figures.push(`${listMs} ms listings: first answer at ${firstAt} ms`);
+    assert.ok(firstAt <= 10_000, figures[figures.length - 1]);
+    assert.equal(answers[0].res.sources[0].release?.candidate?.pluginRelease?.id, "good");
+    for (const c of r.calls) assert.ok(c.ops <= 2 && c.longOps <= 1 && c.tookMs <= 4300, `a call at ${c.at}: ${c.ops} ops, ${c.longOps} long, ${c.tookMs} ms`);
+  }
+  console.log(`FIGURES ${figures.join("; ")}`);
+});
+
+
+function fillStoreNoDead(store: Map<string, string>, now: number): void {
+  const put = (k: string) => store.set(k, JSON.stringify({ v: { k }, exp: now + 24 * 3_600_000 }));
+  for (let i = 0; i < 28; i++) put(`alb_rel_v17:al-${i}`);
+  for (let i = 0; i < 20; i++) put(`sq_v1:al-${i}`);
+  for (const k of ["rl:deezer:win", "kv:bloat_swept:v1"]) put(k);
+  for (let i = 0; store.size < 10_000; i++) put(`album_v2:al-${100_000 + ((i * 7919) % 900_000)}`);
+}
+
+coldTest("cold start at the key limit with nothing to free (no pool, no dead keys): still served, at most 2 listings of the store per call, the play's clock survives", () => {
+  const h = coldStartHost({
+    answer: (query, age) => {
+      if (query === albumQueryOf) return { candidates: [], incomplete: true };
+      if (query === songQueryOf) return age >= 3000 ? { candidates: [h.slsk] } : { candidates: [], incomplete: true };
+      return { candidates: [] };
+    },
+  });
+  fillStoreNoDead(h.kvMap, 1_760_000_000_000);
+  assert.equal(h.kvMap.size, 10_000);
+  let lists = 0;
+  const kv = h.env.kv;
+  const [oput, olist] = [kv.put, kv.list];
+  kv.list = (p) => { lists++; return olist(p); };
+  kv.put = (k, v) => {
+    if (!h.kvMap.has(k) && h.kvMap.size >= 10_000) throw new Error('__ETHER_FAULT__{"code":"quota_exceeded","message":"plugins: storage quota exceeded"}');
+    oput(k, v);
+  };
+  let worst = 0;
+  // A new resolver (a new cache instance) for every call, as the host runs it.
+  const probe = { resolve: (req: KindResolveRequest) => { lists = 0; const res = h.make(false).resolve(req); worst = Math.max(worst, lists); return res; } } as unknown as AlbumResolver;
+  const r = h.play(probe);
+  assert.ok(r.servedAtMs >= 0, `not served: ${JSON.stringify(r.calls.map((c) => [c.at, c.res.pending]))}`);
+  assert.ok(worst <= 2, `${worst} listings of the store in one call`);
+  console.log(`NOTHING-TO-FREE served at ${r.servedAtMs} ms, worst listings per call ${worst}, calls ${r.calls.length}`);
+  assert.ok(h.kvMap.has(`play_v1:${h.item.id}`) || r.last.res.sources.length > 0);
+});
+
+coldTest("cold start at the key limit with a fully stale pool: the first failed write recovers, later writes do not repeat the stale deletes", () => {
+  const h = coldStartHost({ answer: () => ({ candidates: [] }) });
+  fillStoreNoDead(h.kvMap, 1_760_000_000_000);
+  // A pool naming 600 keys that are not there, tagged as if a full pass had left it.
+  h.kvMap.delete("album_v2:al-100000");
+  h.kvMap.set("kv:evict_pool:v1", JSON.stringify({ tag: "x", keys: Array.from({ length: 600 }, (_, i) => `album_v2:al-gone-${i}`) }));
+  assert.equal(h.kvMap.size, 10_000);
+  const ops = { delete: 0, list: 0, put: 0, putFailed: 0 };
+  const kv = h.env.kv;
+  const [oput, odel, olist] = [kv.put, kv.delete, kv.list];
+  kv.delete = (k) => { ops.delete++; odel(k); };
+  kv.list = (p) => { ops.list++; return olist(p); };
+  kv.put = (k, v) => {
+    ops.put++;
+    if (!h.kvMap.has(k) && h.kvMap.size >= 10_000) { ops.putFailed++; throw new Error('__ETHER_FAULT__{"code":"quota_exceeded","message":"plugins: storage quota exceeded"}'); }
+    oput(k, v);
+  };
+  const cache = new KVCache(h.env);
+  cache.setBulkEviction(false);
+  cache.set("play_v1:tr-a", { n: 1 }, 60_000);
+  assert.ok(h.kvMap.has("play_v1:tr-a"), "the first failed write recovered");
+  const deletesAfterFirst = ops.delete;
+  const failsAfterFirst = ops.putFailed;
+  assert.ok(deletesAfterFirst <= 40 + 1 + 40, `${deletesAfterFirst} deletes for the first write`);
+  assert.ok(ops.list <= 1, `${ops.list} listings`);
+  assert.equal(h.kvMap.has("kv:evict_pool:v1"), false, "the stale pool was dropped");
+  for (let i = 0; i < 7; i++) cache.set(`play_v1:tr-b${i}`, { n: i }, 60_000);
+  for (let i = 0; i < 7; i++) assert.ok(h.kvMap.has(`play_v1:tr-b${i}`), `write ${i} stored`);
+  assert.equal(ops.delete, deletesAfterFirst, "no stale delete repeated");
+  assert.equal(ops.putFailed, failsAfterFirst, "no further failed puts");
+});
+
+coldTest("cold start: a 4 s metadata fetch, a 3.5 s MusicBrainz fetch and a debrid_check: no call starts two of them, nothing blocking after a fetch, and the play completes", () => {
+  const mb = JSON.stringify({ recordings: [{ "artist-credit": [{ name: "ADÉLA" }], releases: [
+    { title: "Ain't in LA / Nicole Kidman", status: "Official", "track-count": 2, "artist-credit": [{ name: "ADÉLA" }], "release-group": { "primary-type": "Single" } },
+  ] }] });
+  const recQuery = normalizeText("ADELA Aint in LA Nicole Kidman");
+  const torrent: SourceCandidate = { title: "ADELA - PRIMA (2024) FLAC", infoHash: "a".repeat(40), seeders: 5, size: 300_000_000 };
+  const h = coldStartHost({
+    mb,
+    mbMs: 3500,
+    answer: (query, age) => {
+      if (query === albumQueryOf) return { candidates: [torrent], incomplete: age < 30_000 };
+      if (query === recQuery) return age >= 2000 ? { candidates: [h.slsk] } : { candidates: [], incomplete: true };
+      return { candidates: [] };
+    },
+  });
+  // The album is not known yet: its metadata comes from the provider (2 s the album + 2 s its track list).
+  h.kvMap.delete(`album_v2:${h.album.id}`);
+  h.cache.delete(`album_v2:${h.album.id}`);
+  const trackJson = h.album.tracks.slice(0, 3).map((t, i) => ({ id: 700101 + i, title: t.title, duration: 200, isrc: i === 0 ? "USABC2400001" : undefined, track_position: i + 1, disk_number: 1, artist: { name: "ADÉLA" } }));
+  const detail = { id: 7001, title: "PRIMA", release_date: "2024-01-01", nb_tracks: 3, record_type: "album", artist: { id: 77, name: "ADÉLA" }, tracks: { data: trackJson }, genres: { data: [] } };
+  const base = h.env.http.fetch;
+  h.env.http.fetch = (req) => {
+    if (/\/album\/7001\/tracks/.test(req.url)) { h.noteOp("deezer"); h.advance(2000); return { status: 200, body: JSON.stringify({ data: trackJson, total: 3 }) }; }
+    if (/\/album\/7001(\?|$)/.test(req.url)) { h.noteOp("deezer"); h.advance(2000); return { status: 200, body: JSON.stringify(detail) }; }
+    return base(req);
+  };
+  let debrid = 0;
+  const baseResolve = h.env.sources.resolve;
+  h.env.sources.resolve = (q) => {
+    if (q.kind === "debrid_check") { debrid++; h.advance(1000); }
+    return baseResolve(q);
+  };
+  const r = h.play();
+  const heavy = (k: string) => k === "deezer" || k === "mb" || k === "debrid_check";
+  for (const c of r.calls) {
+    const heavies = c.seq.filter(heavy);
+    // The two Deezer requests are one metadata fetch.
+    const distinct = heavies.filter((k, i) => !(k === "deezer" && heavies[i - 1] === "deezer"));
+    assert.ok(distinct.length <= 1, `a call at ${c.at} started ${distinct.join(",")}`);
+    const lastHeavy = Math.max(...c.seq.map((k, i) => (k === "deezer" || k === "mb" ? i : -1)));
+    assert.ok(lastHeavy < 0 || c.seq.slice(lastHeavy + 1).length === 0 || c.seq.slice(lastHeavy + 1).every((k) => k === "deezer"), `a call at ${c.at} started ${c.seq.slice(lastHeavy + 1).join(",")} after a fetch: ${c.seq.join(",")}`);
+    assert.ok(c.tookMs <= 4600, `a call at ${c.at} blocked ${c.tookMs} ms`);
+  }
+  assert.ok(debrid >= 1, "the debrid_check was made, not skipped");
+  assert.ok(r.calls.some((c) => c.seq.includes("deezer")) && r.calls.some((c) => c.seq.includes("mb")), "the metadata fetch and the MusicBrainz fetch happened");
+  assert.ok(r.servedAtMs >= 0, `the play completes: ${JSON.stringify(r.calls.map((c) => [c.at, c.tookMs, c.seq.join("+"), c.res.pending]))}`);
+  console.log(`FETCHES served at ${r.servedAtMs} ms in ${r.calls.length} calls`);
 });

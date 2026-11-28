@@ -290,3 +290,26 @@ test("kv: writing the value this instance already holds on the host writes nothi
   assert.equal(puts, 3, "a value changed in place is written");
   assert.deepEqual(JSON.parse(h.store.get("trk_q_v2:al-1:tr-1")!).v.tried, ["a", "b", "c"]);
 });
+
+test("kv: a MusicBrainz copy goes after the catalogue copies; an unchanged record is written again once a quarter of its life has passed", () => {
+  const h = liveStoreHost();
+  for (let i = 0; i < 20; i++) h.store.delete(`album_v2:al-${i}`);
+  for (let i = 0; i < 20; i++) h.store.set(`mb:isrc:X${i}`, JSON.stringify({ v: { i }, exp: 1_760_000_000_000 + 24 * HOUR }));
+  assert.ok(h.store.size <= 10_000);
+  while (h.store.size < 10_000) h.store.set(`album_v2:pad-${h.store.size}`, "{}");
+  new KVCache(h.env).set("play_v1:tr-new", { first: 1 }, HOUR); // the full pass: 1,500 or so
+  assert.equal(keysWith(h.store, "mb:isrc:").length, 20, "MusicBrainz copies kept while catalogue copies could pay");
+
+  const c = makeCappedHost(100);
+  let puts = 0;
+  const orig = c.env.kv.put;
+  c.env.kv.put = (k, v) => { puts++; orig(k, v); };
+  const cache = new KVCache(c.env);
+  cache.set("trk_q_v2:al-1:tr-1", { a: 1 }, HOUR);
+  c.advance(10 * 60_000);
+  cache.set("trk_q_v2:al-1:tr-1", { a: 1 }, HOUR);
+  assert.equal(puts, 1, "83% of the life left: nothing written");
+  c.advance(20 * 60_000);
+  cache.set("trk_q_v2:al-1:tr-1", { a: 1 }, HOUR);
+  assert.equal(puts, 2, "under 75% left: written again, the record is renewed");
+});

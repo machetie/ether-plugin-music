@@ -246,6 +246,8 @@ export class KVCache {
   private bulkAllowed = true;
   private bulkRan = false;
   private minimalExhausted = false;
+  private deadScanned = false;
+  private lastResortRan = false;
   private deferredPool: string | null = null;
 
   constructor(env: HostEnv) {
@@ -293,24 +295,28 @@ export class KVCache {
     }
   }
 
-  set<T>(key: string, value: T, ttlMs: number, options?: { persist?: boolean }): void {
+  /** Returns false when the value could not be stored on the host (it stays in memory for this call). */
+  set<T>(key: string, value: T, ttlMs: number, options?: { persist?: boolean }): boolean {
     const now = this.env.now();
     const exp = now + ttlMs;
     const envObj: CacheEnvelope<T> = { v: value, exp };
     if (options?.persist === false) {
       this.mem.set(key, envObj);
-      return;
+      return true;
     }
     const payload = JSON.stringify(envObj);
     // The same value that this instance read from or wrote to the host, with most of its life left:
     // nothing to write (a new key costs the store a slot, a rewrite costs a host call).
     const prev = this.mem.get(key);
-    if (prev?.raw && prev.exp > now && prev.exp - now >= ttlMs / 2 && sameValueJson(prev.raw, payload)) {
+    // (A copy with less than three quarters of its life left is written again, so a record rewritten
+    // unchanged never ends much sooner than its TTL says.)
+    if (prev?.raw && prev.exp > now && prev.exp - now >= ttlMs * 0.75 && sameValueJson(prev.raw, payload)) {
       prev.v = value;
-      return;
+      return true;
     }
     const stored = this.putPersisted(key, payload);
     this.mem.set(key, stored ? { v: value, exp, raw: payload } : envObj);
+    return stored;
   }
 
   /**
@@ -334,6 +340,18 @@ export class KVCache {
           this.env.kv.put(key, payload);
           this.env.log("info", `kv: evicted ${evicted} entries to store ${keyPrefixForLog(key)} (${payload.length} bytes)`);
           this.flushPool();
+          return true;
+        } catch (retryErr) {
+          rethrowHostFault(retryErr);
+          lastErr = retryErr;
+        }
+      }
+      // Nothing was freed, or what was "freed" was not there (a stale pool): once per call, the last resort.
+      const freed = this.evictLastResort(key);
+      if (freed > 0) {
+        try {
+          this.env.kv.put(key, payload);
+          this.env.log("info", `kv: evicted ${freed} catalogue copies to store ${keyPrefixForLog(key)} (${payload.length} bytes)`);
           return true;
         } catch (retryErr) {
           rethrowHostFault(retryErr);
@@ -462,13 +480,15 @@ export class KVCache {
       rethrowHostFault(err);
       return 0;
     }
-    const groups: Record<string, string[]> = { dead: [], c1: [], c2: [], album: [], c3: [], c4: [] };
+    const groups: Record<string, string[]> = { dead: [], c1: [], c2: [], album: [], mb: [], c3: [], c4: [] };
     for (const k of keys) {
       if (!k || k === keepKey) continue;
       const c = kvKeyClass(k);
       if (c < 0) continue;
       if (c === 0) groups.dead.push(k);
       else if (c === 3 && k.startsWith("album_v2:")) groups.album.push(k);
+      // A MusicBrainz copy costs a 3.5 s fetch in a later play: it goes after the catalogue copies.
+      else if (c === 2 && k.startsWith("mb:")) groups.mb.push(k);
       else groups["c" + c].push(k);
     }
     const total = knownKeys ?? keys.length;
@@ -477,7 +497,7 @@ export class KVCache {
     need = Math.max(need, Math.ceil(needBytes / KEY_CHARGE_BYTES));
     const victims: string[] = [...groups.dead];
     let remaining = Math.max(0, need - victims.length);
-    for (const g of ["c1", "c2", "album", "c3", "c4"]) {
+    for (const g of ["c1", "c2", "album", "mb", "c3", "c4"]) {
       if (remaining <= 0) break;
       const take = this.strideTake(groups[g], remaining);
       victims.push(...take);
@@ -503,11 +523,11 @@ export class KVCache {
   }
 
   /**
-   * The cheap minimum for a write that hit the quota inside a /resolve call: no listing of the
-   * store, no per-key reads. Dead-version keys first (found by listing the few narrow prefixes of
-   * the resolver's families, only when a version was bumped since the last pass), then a fixed
-   * batch from the pool the last full pass left. Nothing found: 0 (the write is dropped, as before,
-   * and the full pass runs on the next background route).
+   * The cheap minimum for a write that hit the quota inside a /resolve call: no listing of the whole
+   * store and no per-key reads. With the pool the last full pass left (no listing at all) a fixed batch
+   * of catalogue copies goes; without one, dead-version keys are looked for by listing ONE narrow
+   * prefix (the album records, where the dead versions are), once per call. Nothing found: 0 (the
+   * caller then tries evictLastResort).
    */
   private evictMinimal(keepKey: string): number {
     if (this.minimalExhausted) return 0;
@@ -519,23 +539,7 @@ export class KVCache {
     } catch (err) {
       rethrowHostFault(err);
     }
-    // Dead versions can exist only if no full pass ran since the last version bump.
-    if (!pool || pool.tag !== DEAD_SWEEP_TAG) {
-      for (const stem of [...VERSIONED_STEMS, "album_meta:", "dz:plfresh:"]) {
-        let found: string[] = [];
-        try {
-          found = this.env.kv.list(stem);
-        } catch (err) {
-          rethrowHostFault(err);
-        }
-        for (const k of found) {
-          if (deleted >= EVICT_MINIMAL_BATCH) break;
-          if (k !== keepKey && isDeadVersionKey(k) && this.deleteQuietly(k)) deleted++;
-        }
-        if (deleted >= EVICT_MINIMAL_BATCH) break;
-      }
-    }
-    if (deleted === 0 && pool?.keys && pool.keys.length > 0) {
+    if (pool?.keys && pool.keys.length > 0) {
       const rest: string[] = [];
       for (const k of pool.keys) {
         if (deleted < EVICT_MINIMAL_BATCH && k !== keepKey && kvKeyClass(k) >= 0) {
@@ -549,8 +553,54 @@ export class KVCache {
       } catch (err) {
         rethrowHostFault(err);
       }
+    } else if (!this.deadScanned) {
+      // No pool (no full pass has run yet): dead versions of the album records, one narrow listing, once per call.
+      this.deadScanned = true;
+      let found: string[] = [];
+      try {
+        found = this.env.kv.list("alb_rel");
+      } catch (err) {
+        rethrowHostFault(err);
+      }
+      for (const k of found) {
+        if (deleted >= EVICT_MINIMAL_BATCH) break;
+        if (k !== keepKey && isDeadVersionKey(k) && this.deleteQuietly(k)) deleted++;
+      }
     }
     if (deleted === 0) this.minimalExhausted = true;
+    return deleted;
+  }
+
+  /**
+   * When the cheap minimum freed nothing, or the write still fails after it (a pool that names keys
+   * which are gone: deleting a missing key succeeds without freeing anything): once per call, the
+   * pool is dropped and up to EVICT_MINIMAL_BATCH `album_v2:` copies (re-fetchable) are deleted, found by
+   * listing ONE narrow prefix (the host's list takes a prefix only, no limit): `album_v2:al-` and two
+   * digits from the clock, about 1% of the copies; a shorter prefix only if that one is empty.
+   */
+  private evictLastResort(keepKey: string): number {
+    if (this.lastResortRan) return 0;
+    this.lastResortRan = true;
+    this.minimalExhausted = true;
+    this.deleteQuietly(EVICT_POOL_KEY);
+    const t = Math.floor(this.env.now() / 1000);
+    const d1 = 1 + (t % 9);
+    const d2 = Math.floor(t / 9) % 10;
+    let deleted = 0;
+    for (const prefix of [`album_v2:al-${d1}${d2}`, `album_v2:al-${d1}`, "album_v2:"]) {
+      let found: string[] = [];
+      try {
+        found = this.env.kv.list(prefix);
+      } catch (err) {
+        rethrowHostFault(err);
+        return deleted;
+      }
+      for (const k of found) {
+        if (deleted >= EVICT_MINIMAL_BATCH) break;
+        if (k !== keepKey && this.deleteQuietly(k)) deleted++;
+      }
+      if (deleted > 0) break;
+    }
     return deleted;
   }
 
