@@ -1142,7 +1142,10 @@ export function noteVersionWords(fileTitle: string, ignore?: (note: string) => b
   // the trailing run of them, with at least one word of title left in front.
   const baseWords = sig.base.split(" ");
   let cut = baseWords.length;
-  while (cut > 1 && hasVersionWord(baseWords[cut - 1])) cut--;
+  // Mono and stereo are mastering notes; "radio" is a version only inside "radio edit" / "radio mix".
+  const trailingVersionWord = (w: string): boolean =>
+    hasVersionWord(w) && w !== "mono" && w !== "stereo" && !(w === "radio" && cut === baseWords.length);
+  while (cut > 1 && trailingVersionWord(baseWords[cut - 1])) cut--;
   if (cut < baseWords.length) {
     const trailing = baseWords.slice(cut).join(" ");
     if (!(ignore && ignore(trailing))) {
@@ -1171,12 +1174,17 @@ const NUMBER_SEGMENT_RE = /^(?:\d{1,3}|(?:cd|disc|disk|d|track|tr|trk|no|side)\s
  */
 function splitAtJoiners(seg: string): string[] {
   const tokens = seg.trim().split(/\s+/).filter(Boolean);
-  const isJoiner = (i: number): boolean =>
-    i > 0 && i < tokens.length - 1 && COLLAB_JOINER_TOKEN_RE.test(tokens[i]) && !(i + 1 < tokens.length - 1 && COLLAB_JOINER_TOKEN_RE.test(tokens[i + 1]));
+  const isJoinerToken = (i: number): boolean => COLLAB_JOINER_TOKEN_RE.test(tokens[i]);
   const parts: string[] = [];
   let cur: string[] = [];
+  let prevJoiner = false;
   tokens.forEach((t, i) => {
-    if (isJoiner(i) && cur.length > 0) {
+    let joiner = i > 0 && i < tokens.length - 1 && !prevJoiner && isJoinerToken(i);
+    // A joiner followed by another one: the first is the end of a name ("Lil Nas X x Jack Harlow"),
+    // unless it is a lowercase "x" before a capital "X" ("Mike Posner x X Ambassadors").
+    if (joiner && i + 1 < tokens.length - 1 && isJoinerToken(i + 1) && !(t === "x" && tokens[i + 1] === "X")) joiner = false;
+    prevJoiner = joiner;
+    if (joiner && cur.length > 0) {
       parts.push(cur.join(" "));
       cur = [];
     } else cur.push(t);

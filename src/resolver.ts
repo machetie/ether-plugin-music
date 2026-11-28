@@ -1323,8 +1323,11 @@ export function matchAlbumReleaseFiles(
       noteWords: noteVersionWords(parsed.titleGuess, (q) => CATALOGUE_LABEL_RE.test(q)),
       leadCollab: ((c) => (c ? prepareCollaboration(c) : null))(fileLeadCollaboration(parsed.rest, parsed.baseName)),
       // The ways the name can be read as "segments in front of a title"; empty when none has a lead.
+      guessKey: normalizeTitleKey(parsed.titleGuess),
       leadRuns: ((cands) => (cands.some((c) => c.lead.length > 0) ? cands : []))(fileTitleCandidates(parsed.rest, parsed.baseName))
-        .map((c) => {
+        .map((c0) => {
+          // Numbering and format tags in front of a title name nobody: "D1T01", "A1", "WEB".
+          const c = { ...c0, lead: c0.lead.filter((seg) => !isNonLeadSegment(seg)) };
           const clean = normalizeText(stripFeaturing(stripEditionSuffix(c.run)));
           const norm = normalizeText(c.run);
           return {
@@ -1362,6 +1365,8 @@ export function matchAlbumReleaseFiles(
       haveVersionWords: haveVersionWordsOf(tr.title, album.title),
       leadArtists,
       expected: expectedLeadOf(album, tr, albumTitles, releaseSegments),
+      titleKey: normalizeTitleKey(tr.title),
+      cleanTitleKey: normalizeTitleKey(cleanTitle),
       fullKey: normalizeTitleKey(tr.title),
       titleNorm,
       titleWords: tokenSetOfNormalized(titleNorm),
@@ -1376,7 +1381,7 @@ export function matchAlbumReleaseFiles(
   const pairs: Pair[] = [];
 
   for (let ti = 0; ti < preparedTracks.length; ti++) {
-    const { tr, titleNorm, titleWords, cleanTitleNorm, cleanTitleWords, haveVersionWords, leadArtists, expected, fullKey } = preparedTracks[ti];
+    const { tr, titleNorm, titleWords, cleanTitleNorm, cleanTitleWords, haveVersionWords, leadArtists, expected, fullKey, titleKey, cleanTitleKey } = preparedTracks[ti];
 
     for (let fi = 0; fi < parsedFiles.length; fi++) {
       const pf = parsedFiles[fi];
@@ -1388,6 +1393,8 @@ export function matchAlbumReleaseFiles(
       // the catalogue credits no such collaboration. The title matcher applies the same two rules.
       if (pf.noteWords.length > 0 && pf.noteWords.some((w) => !haveVersionWords.has(versionWordFamily(w)))) continue;
       if (pf.leadCollab && collaborationNamesOthers(pf.leadCollab, leadArtists)) continue;
+      // "Song Live at Wembley 1986" for "Song": a live note with no brackets after the whole title.
+      if (!haveVersionWords.has("live") && (liveNoteAfterTitle(pf.guessKey, titleKey) || liveNoteAfterTitle(pf.guessKey, cleanTitleKey))) continue;
       // Another artist's recording: the title matcher's own lead rule (classifyLead, same expected
       // lead), on the reading of the name whose title is the one nearest this track's.
       if (pf.leadRuns.length > 0 && readingIsAnother(pf.leadRuns, titleNorm, titleWords, cleanTitleNorm, cleanTitleWords, fullKey, expected, haveVersionWords)) continue;
@@ -1543,9 +1550,13 @@ function isAlbumPartOf(partKey: string, coreKey: string): boolean {
  */
 function haveVersionWordsOf(trackTitle: string, albumTitle: string): Set<string> {
   const have = new Set([...versionWordsOf(trackTitle), ...versionWordsOf(albumTitle)].map(versionWordFamily));
+  const unplugged = have.has("unplugged");
   // "Live", "Unplugged", "Concert" and "Tour" name one kind of recording: "MTV Unplugged in New York"
   // carries files tagged "(Live)", and a studio title carries none of them.
   if (Array.from(LIVE_TYPE_VERSION_WORDS).some((w) => have.has(w))) for (const w of LIVE_TYPE_VERSION_WORDS) have.add(w);
+  // An album of remixes licenses a "mix"; an unplugged one licenses "acoustic".
+  if (have.has("remix")) have.add("mix");
+  if (unplugged) have.add("acoustic");
   return have;
 }
 
@@ -1579,6 +1590,24 @@ function expectedLeadOf(
     ? [trackArtist, ...(tr.featuredArtists || []), String(album.artistName || "").trim()].filter((a) => a && !isVariousArtistsName(a))
     : [];
   return { artists, albums: albumTitles, releaseSegments, variousArtists: isVariousArtistsName(album.artistName) };
+}
+
+const TAG_WORD_RE = /^(?:web|flac|mp3|cd|vinyl|lp|ep|320|256|192|v0|24bit|24|16|44|48|96|192khz|16bit|khz|kbps|bit|lossless|hires|hi|res|rip|remaster(?:ed)?|(?:19|20)\d\d)$/;
+/** A segment in front of a title that is numbering or a source/format tag, not an artist or album. */
+function isNonLeadSegment(seg: string): boolean {
+  const t = String(seg || "").trim().toLowerCase();
+  if (!t) return true;
+  if (/^(?:d\d{1,2}t\d{1,3}|(?:cd|disc|disk|d)\s*\d{1,2}|\d{1,2}[-.]\d{1,3}|\d{3,4}|[a-h]{1,2}\d{1,2})$/.test(t)) return true;
+  const words = t.split(/[\s,._\-\/]+/).filter(Boolean);
+  return words.length > 0 && words.every((w) => TAG_WORD_RE.test(w));
+}
+
+/** Whether a file's title is the wanted title followed by a live note: "Song Live at Wembley 1986". */
+function liveNoteAfterTitle(fileTitle: string, trackTitleKey: string): boolean {
+  const f = normalizeTitleKey(fileTitle).split(" ").filter(Boolean);
+  const t = trackTitleKey.split(" ").filter(Boolean);
+  if (t.length === 0 || f.length < t.length + 2) return false;
+  return t.every((w, i) => f[i] === w) && LIVE_TYPE_VERSION_WORDS.has(f[t.length]);
 }
 
 /**
