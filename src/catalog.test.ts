@@ -1478,7 +1478,7 @@ test("defect 6: pages are followed and a listing within one track of the stated 
 });
 
 // ---- "New Release" never goes to an album that is not out yet ----
-function releaseCatalog(releaseDate: string, recordType = "album") {
+function releaseCatalog(releaseDate: string, recordType = "album", offline = false) {
   const kv = new Map<string, string>();
   let now = Date.UTC(2026, 10, 29, 12, 0, 0);
   const env: HostEnv = {
@@ -1493,7 +1493,7 @@ function releaseCatalog(releaseDate: string, recordType = "album") {
     settings: { get: () => ({}) },
     sources: { resolve: () => ({}) },
     http: {
-      fetch: () => ({
+      fetch: () => offline ? ({ status: 404, body: "" }) : ({
         status: 200,
         body: JSON.stringify({
           id: 77, title: "Announced", nb_tracks: 1, duration: 200, fans: 10, release_date: releaseDate, record_type: recordType,
@@ -1506,7 +1506,7 @@ function releaseCatalog(releaseDate: string, recordType = "album") {
   const cache = new KVCache(env);
   const settings: any = { enrichMusicBrainz: false, qualityPreference: "flac_preferred" };
   const catalog = new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings);
-  return { catalog, kv, setNow: (ms: number) => { now = ms; } };
+  return { catalog, kv, cache, setNow: (ms: number) => { now = ms; } };
 }
 const hasNewRelease = (c: { curation: string[] } | null) => Boolean(c && c.curation.includes("New Release"));
 
@@ -1547,9 +1547,89 @@ test("new release: a stored copy that carries the tag loses it on emit while the
   const stored = { ...album, curation: ["Charting", "New Release"] };
   const before = h.catalog.buildAlbumItem(stored);
   assert.deepEqual((before.fields as any).curation, ["Charting"]);
-  assert.match(before.etag!, /-1-/);
+  assert.match(before.etag!, /^al4-77-1-1-/);
   h.setNow(Date.UTC(2026, 11, 5, 12, 0, 0));
   const after = h.catalog.buildAlbumItem(stored);
   assert.deepEqual((after.fields as any).curation, ["Charting", "New Release"]);
+  assert.match(after.etag!, /^al4-77-1-2-/);
   assert.notEqual(before.etag, after.etag);
+});
+
+const storedAlbum = (id: number, releaseDate: string, curation: string[], releaseType = "album") => ({
+  id: `al-${id}`, deezerAlbumId: id, artistId: "ar-1", deezerArtistId: 1, artistName: "A", title: `T${id}`,
+  releaseDate, year: Number(releaseDate.slice(0, 4)) || 0, releaseType, genres: ["Pop"], label: "", fans: 1,
+  durationSec: 200, trackCount: 1, discCount: 1, coverXL: "", coverBig: "", curation,
+  tracks: [{ id: `tr-${id}1`, deezerTrackId: id * 10 + 1, title: "t", disc: 1, trackNumber: 1, durationSec: 200, explicit: false, artistName: "A" }],
+});
+const emittedCuration = (it: KindItem) => (it.fields as any).curation as string[];
+
+test("new release: an album dated exactly now is out, and one second later is not", () => {
+  const h = releaseCatalog("2026-11-29");
+  const nowSec = Math.floor(Date.UTC(2026, 10, 29, 12, 0, 0) / 1000);
+  const at = h.catalog.buildAlbumItem({ ...storedAlbum(1, "2026-11-29", []), releaseDate: "2026-11-29" });
+  assert.equal(at.released! <= nowSec, true);
+  // Midnight 2026-11-29 UTC is before noon: out. Set the clock to exactly that instant, then one second before.
+  const midnight = Date.UTC(2026, 10, 29, 0, 0, 0);
+  h.setNow(midnight);
+  assert.ok(emittedCuration(h.catalog.buildAlbumItem(storedAlbum(1, "2026-11-29", []) as any)).includes("New Release"));
+  h.setNow(midnight - 1000);
+  assert.ok(!emittedCuration(h.catalog.buildAlbumItem(storedAlbum(1, "2026-11-29", ["New Release"]) as any)).includes("New Release"));
+});
+
+test("new release: the summary item of an album dated in the future carries no tag, a recent one does", () => {
+  const h = releaseCatalog("2026-12-04");
+  const art = { deezerId: 1, name: "A", genres: ["Pop"] };
+  const future = h.catalog.buildAlbumSummaryItem({ id: 5, title: "F", release_date: "2026-12-04", record_type: "album" } as any, art);
+  assert.deepEqual(emittedCuration(future), []);
+  const recent = h.catalog.buildAlbumSummaryItem({ id: 6, title: "R", release_date: "2026-10-04", record_type: "album" } as any, art);
+  assert.deepEqual(emittedCuration(recent), ["New Release"]);
+});
+
+test("new release: an unknown date never gets the tag, and a stored one loses it only when future or compilation", () => {
+  const h = releaseCatalog("2026-11-01");
+  assert.ok(!emittedCuration(h.catalog.buildAlbumItem(storedAlbum(2, "", []) as any)).includes("New Release"));
+  assert.ok(!emittedCuration(h.catalog.buildAlbumItem(storedAlbum(3, "0000-00-00", []) as any)).includes("New Release"));
+  assert.ok(!emittedCuration(h.catalog.buildAlbumItem(storedAlbum(4, "2026-10-01", [], "compilation") as any)).includes("New Release"));
+  assert.ok(emittedCuration(h.catalog.buildAlbumItem(storedAlbum(5, "2026-10-01", [], "ep") as any)).includes("New Release"));
+  assert.ok(!emittedCuration(h.catalog.buildAlbumItem(storedAlbum(6, "2026-10-01", [], "single") as any)).includes("New Release"));
+});
+
+test("new release: a copy cached before its release gets the tag on emit once the date has passed", () => {
+  const h = releaseCatalog("2026-12-04");
+  const stored = storedAlbum(8, "2026-12-04", ["Charting"]) as any;
+  const before = h.catalog.buildAlbumItem(stored);
+  assert.deepEqual(emittedCuration(before), ["Charting"]);
+  h.setNow(Date.UTC(2026, 11, 4, 12, 0, 0));
+  const after = h.catalog.buildAlbumItem(stored);
+  assert.deepEqual(emittedCuration(after), ["Charting", "New Release"]);
+  assert.match(after.etag!, /^al4-8-1-2-/);
+  assert.match(before.etag!, /^al4-8-1-1-/);
+  // The stored copy is not changed by emitting.
+  assert.deepEqual(stored.curation, ["Charting"]);
+});
+
+test("new release: the 6-hour refresh re-emits stored albums whose tag is out of date, bounded and without network", () => {
+  const h = releaseCatalog("2026-11-01", "album", true);
+  const put = (a: any) => h.cache.set(`album_v2:${a.id}`, a, 7 * 86400_000);
+  put(storedAlbum(101, "2026-12-04", ["Charting", "New Release"]));   // unreleased, tagged: drops it
+  put(storedAlbum(102, "2026-11-20", ["Charting"]));                  // out since, untagged: gains it
+  put(storedAlbum(103, "2026-11-20", ["New Release"]));               // in step
+  put(storedAlbum(104, "2026-12-04", ["Charting"]));                  // in step
+  put(storedAlbum(105, "2020-01-01", ["Charting"]));                  // old, in step
+  put(storedAlbum(106, "2026-10-01", ["New Release"], "compilation")); // compilation tagged: drops it
+  const ids = (page: { upserts: KindItem[] }) => page.upserts.filter((u) => /^al-10\d$/.test(u.id)).map((u) => u.id).sort();
+  const page = h.catalog.changes("v6-1.0");
+  assert.deepEqual(ids(page), ["al-101", "al-102", "al-106"]);
+  const by = (id: string) => page.upserts.find((u) => u.id === id)!;
+  assert.ok(!emittedCuration(by("al-101")).includes("New Release"));
+  assert.ok(emittedCuration(by("al-102")).includes("New Release"));
+  assert.ok(!emittedCuration(by("al-106")).includes("New Release"));
+});
+
+test("new release: the sweep stops at 50 upserts and carries on from there on the next call", () => {
+  const h = releaseCatalog("2026-11-01", "album", true);
+  for (let i = 0; i < 60; i++) h.cache.set(`album_v2:al-${200 + i}`, storedAlbum(200 + i, "2026-12-04", ["New Release"]), 7 * 86400_000);
+  const count = (page: { upserts: KindItem[] }) => page.upserts.filter((u) => /^al-2\d\d$/.test(u.id)).length;
+  assert.equal(count(h.catalog.changes("v6-1.0")), 50);
+  assert.equal(count(h.catalog.changes("v6-1.1")), 10);
 });

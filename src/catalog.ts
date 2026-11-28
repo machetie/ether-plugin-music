@@ -389,6 +389,12 @@ export function deduplicateDiscographyAlbums(
   return order.map((k) => byKey.get(k)!.album);
 }
 
+/** The 6-hour refresh re-emits stored albums whose "New Release" tag is out of date (see sweepNewReleaseDrift). */
+const NEW_RELEASE_SWEEP_KEY = "newrel:sweep:v1";
+const SWEEP_MAX_READS = 400;
+const SWEEP_MAX_UPSERTS = 50;
+const NEW_RELEASE_SWEEP_BUDGET_MS = 2_500;
+
 export class MusicCatalog {
   private env: HostEnv;
   private cache: KVCache;
@@ -939,18 +945,79 @@ export class MusicCatalog {
     return { album: canonical, status: "ok" };
   }
 
+  /**
+   * The curation tags an album is emitted with. A stored copy can disagree with the release date:
+   * it may carry "New Release" before the album is out (stored before the date was checked; only
+   * ever added to by loadCanonicalAlbumResult), or lack it although the album has since come out.
+   * "New Release" is therefore decided here from the date and the release type, on every emit:
+   * never before the release date, never for a compilation, never for an unknown date.
+   */
+  private emittedCuration(album: CanonicalAlbum, unixSec: number): string[] {
+    const nowSec = Math.floor(this.env.now() / 1000);
+    if (unixSec > nowSec || album.releaseType === "compilation") {
+      return album.curation.filter((tag) => tag !== "New Release");
+    }
+    if (
+      !album.curation.includes("New Release") &&
+      this.isRecentRelease(unixSec) &&
+      (album.releaseType === "album" || album.releaseType === "ep")
+    ) {
+      return [...album.curation, "New Release"];
+    }
+    return album.curation;
+  }
+
+  /**
+   * Sweep the stored `album_v2:` copies for ones whose emitted "New Release" tag differs from the
+   * stored one (an unreleased album that still carries it, an album that came out since it was
+   * stored), and return their re-emitted items. Bounded, no network: ONE key listing (names only),
+   * then at most SWEEP_MAX_READS reads (and a write of each corrected copy) from a persisted position (a pass over a full store takes a
+   * few calls), at most SWEEP_MAX_UPSERTS items and `budgetMs` of wall time.
+   */
+  private sweepNewReleaseDrift(budgetMs: number): KindItem[] {
+    const out: KindItem[] = [];
+    if (budgetMs < 500) return out;
+    const startMs = this.env.now();
+    let keys: string[];
+    try {
+      keys = this.env.kv.list("album_v2:al-").filter((k) => /^album_v2:al-\d+$/.test(k)).sort();
+    } catch (err) {
+      rethrowHostFault(err);
+      return out;
+    }
+    if (keys.length === 0) return out;
+    const after = this.cache.get<string>(NEW_RELEASE_SWEEP_KEY) || "";
+    const first = keys.findIndex((k) => k > after);
+    const ordered = first <= 0 ? keys : [...keys.slice(first), ...keys.slice(0, first)];
+    const parentMap = this.cache.get<Record<string, number>>("exp:alb_parent:v1") || {};
+    let reads = 0;
+    let last = after;
+    for (const key of ordered) {
+      if (reads >= SWEEP_MAX_READS || out.length >= SWEEP_MAX_UPSERTS || this.env.now() - startMs > budgetMs) break;
+      reads++;
+      last = key;
+      const album = this.cache.get<CanonicalAlbum>(key);
+      if (!album || album.incomplete || !Array.isArray(album.curation) || !album.releaseDate || !album.tracks?.length) continue;
+      const { unixSec } = parseReleaseDate(album.releaseDate);
+      const emitted = this.emittedCuration(album, unixSec);
+      if (emitted.includes("New Release") === album.curation.includes("New Release")) continue;
+      const item = this.buildAlbumItem(album);
+      // Store the corrected tags, so the copy is in step and not found (and re-emitted) again.
+      this.cache.set(key, { ...album, curation: emitted }, 7 * DAY_MS);
+      const preferred = parentMap[String(album.deezerAlbumId)];
+      if (preferred && preferred > 0) item.parentId = artistExternalId(preferred);
+      out.push(item);
+    }
+    this.cache.set(NEW_RELEASE_SWEEP_KEY, last === ordered[ordered.length - 1] ? "" : last, 7 * DAY_MS);
+    return out;
+  }
+
   buildAlbumItem(album: CanonicalAlbum, chartBonus = 0): KindItem {
     const safeIndex = computeAlbumOrderIndex(album);
     const { year, unixSec } = parseReleaseDate(album.releaseDate);
     const effectiveYear = album.year || year;
     const decade = decadeOfYear(effectiveYear);
-    // A copy stored before an album's release date was checked can still carry "New Release"
-    // (loadCanonicalAlbumResult only ever adds tags to a cached copy). Filter at emit time so the
-    // next time the item is emitted it loses the tag, and the etag (which counts tags) changes.
-    const curation =
-      unixSec > Math.floor(this.env.now() / 1000) || album.releaseType === "compilation"
-        ? album.curation.filter((tag) => tag !== "New Release")
-        : album.curation;
+    const curation = this.emittedCuration(album, unixSec);
     const rating = popularityToRating(album.fans, chartBonus + (curation.includes("Charting") ? 0.5 : 0));
 
     const summaryParts: string[] = [];
@@ -1604,6 +1671,9 @@ export class MusicCatalog {
     for (const bf of this.drainStubBackfill(remainingBudget)) {
       pushItem(bf);
     }
+    // Last, and only with time to spare: re-emit stored albums whose "New Release" tag is out of date.
+    const sweepLeft = Math.min(NEW_RELEASE_SWEEP_BUDGET_MS, 24_000 - (this.env.now() - startMs));
+    for (const it of this.sweepNewReleaseDrift(sweepLeft)) pushItem(it);
 
     return { upserts, deletes: removed, nextCursor, complete: true };
   }
