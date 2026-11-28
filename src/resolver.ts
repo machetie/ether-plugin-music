@@ -98,6 +98,21 @@ const NZB_LISTING_WORST_MS = 3000;
 const USENET_CHECK_WORST_MS = 3000;
 const SLOW_LISTING_WORST_MS = 1500;
 const METADATA_FETCH_WORST_MS = 4000;
+/**
+ * A play's /resolve call starts at most this many blocking host operations (a search with a wait, a
+ * file listing, a usenet_check, an HTTP fetch, a provider metadata fetch); the next call continues.
+ * The clock a guest reads does not see all the time a call spends (host calls and the guest's own
+ * work), so the time checks above are not enough alone: calls with one blocking step were measured
+ * at 1.6 to 3 s of wall time, so two is the ceiling that stays inside the host's 5 s.
+ */
+const MAX_BLOCKING_OPS_PER_CALL = 2;
+let maxBlockingOpsPerCall = MAX_BLOCKING_OPS_PER_CALL;
+/** For tests whose fake host has no latency: they check what is accepted, not how a play is split into calls. */
+export function setMaxBlockingOpsPerCall(n: number): number {
+  const before = maxBlockingOpsPerCall;
+  maxBlockingOpsPerCall = n;
+  return before;
+}
 const SEARCH_MEMO_MAX_CANDIDATES = 25;
 const RESOLVE_STEP_BUDGET_MS = 1400;
 /**
@@ -163,7 +178,7 @@ const READ_TIMEOUT_MS = 500;
 /** The other releases of the recording are looked at from this long after the first call, song queries still open or not. */
 const RECORDING_START_AFTER_MS = 1500;
 /** One other release is waited for this long when its search stays unfinished, then the next is tried. */
-const RECORDING_RELEASE_WAIT_MS = 6500;
+const RECORDING_RELEASE_WAIT_MS = 8000;
 /** While the album's own search has no verdict it is refreshed at most this often. */
 const ALBUM_REFRESH_MS = 1000;
 /** The host allows 24 distinct indexer searches per play (kindresolver_indexer_lookup.go). */
@@ -2202,6 +2217,9 @@ export class AlbumResolver {
   private searchCapped = false;
   /** The play record has been written (a call that never needed it, such as a cache hit, writes nothing). */
   private playStored = false;
+  private playDirty = false;
+  /** Blocking host operations this call has started (see MAX_BLOCKING_OPS_PER_CALL). */
+  private blockingOps = 0;
   /** "short": the first send of a song or other-release query waits briefly, and its variants are not all started at once. */
   private sendMode: "block" | "short" = "block";
 
@@ -2222,27 +2240,64 @@ export class AlbumResolver {
     const rec = this.cache.get<PlayRecord>(playKey(itemId), { fresh: true });
     this.playItemId = itemId;
     this.playStored = false;
+    this.playDirty = false;
     this.play =
       rec && !rec.served && now - rec.last <= PLAY_GAP_MS && now - rec.first <= PLAY_MAX_MS
         ? { ...rec, last: now }
         : { first: now, last: now, queries: {} };
   }
 
-  /** Changes the play record (read again first: a call that overlaps this one may have written to it). */
+  /**
+   * Changes the play record in memory; it is written once, at the end of the call (flushPlay), not
+   * once per change: every write of a new key costs the store a slot and the call a host round trip.
+   */
   private mutatePlay(fn: (p: PlayRecord) => void): void {
     if (!this.play || !this.playItemId) return;
-    const stored = this.cache.get<PlayRecord>(playKey(this.playItemId), { fresh: true });
-    const rec: PlayRecord = stored && stored.first === this.play.first ? stored : this.play;
-    fn(rec);
-    rec.last = this.callAt;
-    this.play = rec;
+    fn(this.play);
+    this.play.last = this.callAt;
     this.playStored = true;
+    this.playDirty = true;
+  }
+
+  /**
+   * Writes the play record: once per call, merged with what an overlapping call wrote meanwhile
+   * (searches seen by either, the finished ones finished, flags set by either).
+   */
+  private flushPlay(): void {
+    if (!this.play || !this.playItemId || !this.playDirty) return;
+    this.playDirty = false;
+    const stored = this.cache.get<PlayRecord>(playKey(this.playItemId), { fresh: true });
+    const rec = this.play;
+    if (stored && stored.first === rec.first) {
+      for (const [k, q] of Object.entries(stored.queries || {})) {
+        const mine = rec.queries[k];
+        if (!mine) rec.queries[k] = q;
+        else {
+          mine.done = mine.done || q.done;
+          mine.at = Math.min(mine.at, q.at);
+        }
+      }
+      rec.kicked = rec.kicked || stored.kicked;
+      rec.served = rec.served || stored.served;
+      rec.via = rec.via ?? stored.via;
+      rec.recEmptyTtlSec = rec.recEmptyTtlSec ?? stored.recEmptyTtlSec;
+    }
     this.cache.set(playKey(this.playItemId), rec, PLAY_MAX_MS);
   }
 
   /** Whether a blocking step of at most `worstMs` would not end before the call's hard budget (play calls only). */
   private tooLateFor(worstMs: number): boolean {
     return this.fast && this.env.now() - this.callAt + worstMs > CALL_HARD_BUDGET_MS;
+  }
+
+  /** A play call that has started its quota of blocking operations starts no more (second guard beside the clock). */
+  private opsExhausted(): boolean {
+    return this.fast && this.blockingOps >= maxBlockingOpsPerCall;
+  }
+
+  /** A blocking step of at most `worstMs` may not start in this call (no time left, or its quota of operations is used). */
+  private mustWait(worstMs: number): boolean {
+    return this.tooLateFor(worstMs) || this.opsExhausted();
   }
 
   /** Counts one more distinct search for this play; false when the host's cap would be passed. */
@@ -2273,9 +2328,8 @@ export class AlbumResolver {
   /** Searches of this play the host has not finished and that are younger than SEARCH_WATCH_MS. */
   private openPlaySearches(): number {
     if (!this.play || !this.playItemId) return 0;
-    const rec = this.cache.get<PlayRecord>(playKey(this.playItemId), { fresh: true }) || this.play;
     const now = this.env.now();
-    return Object.values(rec.queries).filter((q) => !q.done && now - q.at < SEARCH_WATCH_MS).length;
+    return Object.values(this.play.queries).filter((q) => !q.done && now - q.at < SEARCH_WATCH_MS).length;
   }
 
   /**
@@ -2295,6 +2349,8 @@ export class AlbumResolver {
     this.sendMode = "block";
     this.fast = false;
     this.searchCapped = false;
+    this.blockingOps = 0;
+    this.playDirty = false;
     this.callAt = this.env.now();
     if (!item || !item.id) return { sources: [] };
 
@@ -2306,7 +2362,11 @@ export class AlbumResolver {
 
     this.fast = true;
     this.beginPlay(item.id);
-    return this.finishCall(item.id, this.resolveAlbumItem(req));
+    try {
+      return this.finishCall(item.id, this.resolveAlbumItem(req));
+    } finally {
+      this.flushPlay();
+    }
   }
 
   /**
@@ -2492,12 +2552,14 @@ export class AlbumResolver {
     if (!query) return;
     if (this.cache.get<SearchQueryMemo>(searchMemoKey(albumId, query), { fresh: true })) return;
     const res = this.runMemoizedIndexerSearch(albumId, query, this.settings.newznabCategories, KICKOFF_TIMEOUT_MS, true, undefined, "kick");
-    if (res.capped) return;
+    // Said only when it was really sent (not when an answer already in the memo was reused).
+    if (res.capped || res.fromCache) return;
     const key = trackQueryKey(albumId, item.id);
     const state = this.cache.get<TrackQueryState>(key) || { tried: [], attempts: {} };
     state.sentAt = { ...(state.sentAt || {}), [query]: this.env.now() - res.ageMs };
     this.cache.set(key, state, TRACK_QUERY_TTL_MS);
     this.env.log("debug", `resolve: ${item.id} kick-off song query "${query}" sent beside the album search (not waited for)`);
+    this.flushPlay();
   }
 
   /**
@@ -2823,10 +2885,12 @@ export class AlbumResolver {
     let plan = this.cache.get<RecordingPlan>(recordingPlanKey(isrc));
     if (!plan) {
       // The MusicBrainz fetch may take 3.5 s: it starts only in a call that has time for it.
-      if (this.cache.get(`mb:isrc:${isrc.toUpperCase()}`) === null && this.tooLateFor(MB_LOOKUP_WORST_MS)) {
+      const mbCached = this.cache.get(`mb:isrc:${isrc.toUpperCase()}`) !== null;
+      if (!mbCached && this.mustWait(MB_LOOKUP_WORST_MS)) {
         this.logOnce(`rec_late:${isrc}`, `resolve-recording: ${recording} MusicBrainz lookup left for the next call (this one has used ${this.env.now() - this.callAt}ms)`);
         return { pending: true, retryInMs: 250, sources: [] };
       }
+      if (!mbCached) this.blockingOps++;
       const looked = this.catalog.recordingReleases(isrc);
       if (looked.status === "busy") {
         this.logOnce(`rec_busy:${isrc}`, `resolve-recording: ${recording} waits: MusicBrainz is busy`);
@@ -2981,6 +3045,7 @@ export class AlbumResolver {
     this.sendMode = "block";
     this.fast = false;
     this.searchCapped = false;
+    this.blockingOps = 0;
     this.callAt = this.env.now();
     if (!item) return { done: true, verifiedCount: 0 };
 
@@ -3077,8 +3142,8 @@ export class AlbumResolver {
       else if (reAsk) askTimeout = Math.min(timeoutMs, READ_TIMEOUT_MS);
       else if (mode === "short") askTimeout = Math.min(timeoutMs, FIRST_SEND_TIMEOUT_MS);
       // A wait that would not end before the call's hard budget is not started: the next call does it.
-      if (askTimeout > KICKOFF_TIMEOUT_MS && nowMs - this.callAt + askTimeout > CALL_HARD_BUDGET_MS) {
-        if (staleIncomplete) return answerOf(staleIncomplete);
+      if (askTimeout > KICKOFF_TIMEOUT_MS && (nowMs - this.callAt + askTimeout > CALL_HARD_BUDGET_MS || this.opsExhausted())) {
+        if (staleIncomplete && staleIncomplete.rawCount > 0) return answerOf(staleIncomplete);
         return { ...(memo ? answerOf(memo) : { candidates: [], rawCount: 0, fromCache: true, errored: false, elapsedMs: 0, ageMs: 0 }), candidates: [], rawCount: 0, deferredInFlight: true, incomplete: true };
       }
     }
@@ -3091,6 +3156,7 @@ export class AlbumResolver {
     }
     const settleMs = fast && (mode === "short" || reAsk) ? 100 : interactive ? 300 : 500;
 
+    if (askTimeout > KICKOFF_TIMEOUT_MS) this.blockingOps++;
     const reqAt = this.env.now();
     const busyUntil = fast ? reqAt + askTimeout + 400 : undefined;
     if (staleIncomplete) {
@@ -3241,11 +3307,14 @@ export class AlbumResolver {
 
     if (!stage) {
       // Self-heal legacy KV bloat from <=0.2.4 installs before persisting stage/release entries.
-      this.cache.sweepLegacyBloat(64);
+      // Listing the legacy prefixes is for the background routes (the catalogue sync runs it too), not for a call a player waits for.
+      if (!this.fast) this.cache.sweepLegacyBloat(64);
       // The provider fetch for an album not known yet may take 4 s: a call that has used time already leaves it to the next.
-      if (this.tooLateFor(METADATA_FETCH_WORST_MS) && !this.cache.get<CanonicalAlbum>(`album_v2:${albumId}`)) {
+      const metaCached = Boolean(this.cache.get<CanonicalAlbum>(`album_v2:${albumId}`));
+      if (!metaCached && this.mustWait(METADATA_FETCH_WORST_MS)) {
         return { done: false, verifiedCount: 0, retryInMs: 250, deferred: true };
       }
+      if (!metaCached) this.blockingOps++;
       const album = this.loadAlbumForResolve(albumId, item);
       if (this.albumLoadFailed) {
         // The provider did not answer: that says nothing about the album. Try again shortly
@@ -3350,6 +3419,12 @@ export class AlbumResolver {
         return { done: false, verifiedCount: 0 };
       }
 
+      // A listing is a blocking host operation: this call's quota of them used up, the next call continues.
+      if (this.opsExhausted()) {
+        if (this.enoughServing(stage, serving)) break;
+        this.cache.set(albumStageKey(albumId), stage, STAGE_CACHE_TTL_MS);
+        return { done: false, verifiedCount: 0 };
+      }
       const { cand, score: preScore, volume } = stage.preRanked[stage.nextIdx];
       // Usenet release_files fetches an NZB over HTTP (1-3s), and unconfirmed Debrid probes
       // (Real-Debrid / AllDebrid / Debrid-Link) may invoke acquireOn (~0.5-1.5s); yield
@@ -3365,6 +3440,7 @@ export class AlbumResolver {
         return { done: false, verifiedCount: 0 };
       }
       stage.nextIdx++;
+      this.blockingOps++;
       if (this.probeSingleCandidate(stage, cand, preScore, allowUsenetCheck, startMs, Boolean(volume))) {
         // Its usenet_check did not fit this slice: it runs first in the next one.
         if (this.enoughServing(stage, serving)) break;
@@ -3853,6 +3929,7 @@ export class AlbumResolver {
       if (hashesToCheck.length >= 25) break;
     }
     if (hashesToCheck.length > 0) {
+      this.blockingOps++;
       const checkRes = this.env.sources.resolve({
         kind: "debrid_check",
         infoHashes: hashesToCheck,
@@ -4010,7 +4087,8 @@ export class AlbumResolver {
     const used = stage.usenetChecksUsed || 0;
     if (used >= MAX_USENET_CHECKS_PER_ALBUM) return "unknown";
     // Too late in this slice to fit inside Ether's 5 s deadline: check first thing next slice.
-    if (this.env.now() - startMs >= USENET_CHECK_START_CUTOFF_MS || this.tooLateFor(USENET_CHECK_WORST_MS)) return "defer";
+    if (this.env.now() - startMs >= USENET_CHECK_START_CUTOFF_MS || this.mustWait(USENET_CHECK_WORST_MS)) return "defer";
+    this.blockingOps++;
 
     stage.usenetChecksUsed = used + 1;
     try {

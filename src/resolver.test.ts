@@ -43,7 +43,19 @@ import {
   preScoreConcertCandidate,
   searchIncomplete,
   searchMemoKey,
+  setMaxBlockingOpsPerCall,
 } from "./resolver.ts";
+
+// The fake host here has no latency, so most tests here check WHAT is accepted, not how a play is split into
+// calls: they run without the per-call ceiling of blocking operations. The cold-start tests below use the real one.
+setMaxBlockingOpsPerCall(1000);
+/** A test that runs with the real ceiling of blocking host operations per call. */
+function coldTest(name: string, fn: () => void): void {
+  test(name, () => {
+    const before = setMaxBlockingOpsPerCall(2);
+    try { fn(); } finally { setMaxBlockingOpsPerCall(before); }
+  });
+}
 import { buildConcertItem, getCuratedConcertById } from "./concerts.ts";
 import { isRejectedReleaseForRequest, isWrongVersionRelease, parseTrackFilename } from "./normalize.ts";
 
@@ -5054,7 +5066,7 @@ function coldStartHost(opts: {
   const album = albumOf("al-7001", "ADÉLA", "PRIMA", 2024, ["Nicole Kidman", ...trackTitles("Prima Song", 10, 2)], {}, 200);
   const usenet: SourceCandidate = { title: "ADELA - PRIMA (2024) [FLAC]", indexer: "NZBgeek", nzbUrl: "https://nzb.test/prima", size: 300_000_000 };
   const slsk: SourceCandidate = { title: "ADÉLA - Nicole Kidman [FLAC]", indexer: "SlskSource", size: 30_000_000, pluginRelease: { plugin: "community.slsksource", id: "nk" } };
-  const { env } = makeFakeHost();
+  const { env, kvMap } = makeFakeHost();
   let clock = 1_760_000_000_000;
   env.now = () => clock;
   const firstSent = new Map<string, number>();
@@ -5063,7 +5075,13 @@ function coldStartHost(opts: {
   env.log = (...args: unknown[]) => { logs.push(`${args[0]} ${String(args[1])}`); };
   let t0 = clock;
   const hooks: { onSearch?: (q: SourceQuery) => void } = {};
+  let ops = 0;
+  let playPuts = 0;
+  const putOnHost = env.kv.put;
+  env.kv.put = (k, v) => { if (k.startsWith("play_v1:")) playPuts++; putOnHost(k, v); };
   env.sources.resolve = (q: SourceQuery) => {
+    // Blocking host operations of the call: a search with a wait, a listing, a check.
+    if ((q.kind === "indexer_search" && (q.timeoutMs ?? 0) > 1) || q.kind === "release_files" || q.kind === "usenet_check" || q.kind === "debrid_check") ops++;
     if (q.kind === "indexer_search") {
       const key = normalizeText(q.query || "");
       if (!firstSent.has(key)) firstSent.set(key, clock);
@@ -5089,6 +5107,7 @@ function coldStartHost(opts: {
   };
   env.http.fetch = (req) => {
     if (!req.url.includes("musicbrainz.org/ws/2/recording")) return { status: 404, body: "" };
+    ops++;
     clock += opts.mbMs ?? 0;
     return opts.mb ? { status: 200, body: opts.mb } : { status: 404, body: "" };
   };
@@ -5105,24 +5124,26 @@ function coldStartHost(opts: {
   /** The host's polling loop: ask, wait clamp(retryInMs, 250..2000), ask again, until an answer that is not pending or 18 s. */
   const play = (r = resolver) => {
     t0 = clock;
-    const calls: Array<{ at: number; tookMs: number; res: ReturnType<AlbumResolver["resolve"]> }> = [];
+    const calls: Array<{ at: number; tookMs: number; ops: number; playPuts: number; res: ReturnType<AlbumResolver["resolve"]> }> = [];
     while (clock - t0 <= 18_000) {
       const before = clock;
+      ops = 0;
+      playPuts = 0;
       const res = r.resolve({ item });
-      calls.push({ at: before - t0, tookMs: clock - before, res });
+      calls.push({ at: before - t0, tookMs: clock - before, ops, playPuts, res });
       if (!res.pending) break;
       clock += Math.min(2000, Math.max(250, res.retryInMs ?? 250));
     }
     const last = calls[calls.length - 1];
     return { calls, last, servedAtMs: last.res.sources.length > 0 ? last.at + last.tookMs : -1 };
   };
-  return { album, item, usenet, slsk, env, cache, resolver, make, play, sends, logs, hooks, now: () => clock - t0, advance: (ms: number) => { clock += ms; } };
+  return { album, item, usenet, slsk, env, kvMap, cache, resolver, make, play, sends, logs, hooks, now: () => clock - t0, advance: (ms: number) => { clock += ms; } };
 }
 
 const albumQueryOf = "adela prima";
 const songQueryOf = normalizeText(trackQueryVariants("ADÉLA", "Nicole Kidman")[0]);
 
-test("cold start T1: a track found only by its song query on a source that answers 6 s after it is asked is served by 9 s, never refused before", () => {
+coldTest("cold start T1: a track found only by its song query on a source that answers 6 s after it is asked is served by 9 s, never refused before", () => {
   const h = coldStartHost({
     answer: (query, age) => {
       if (query === albumQueryOf) return { candidates: [h.usenet], incomplete: age < 7000 };
@@ -5138,6 +5159,10 @@ test("cold start T1: a track found only by its song query on a source that answe
     assert.ok((c.res.retryInMs ?? 0) >= 250 && (c.res.retryInMs ?? 0) <= 500, `retry ${c.res.retryInMs} at ${c.at}`);
   }
   for (const c of r.calls) assert.ok(c.tookMs < 3500, `a call blocked ${c.tookMs} ms`);
+  for (const c of r.calls) assert.ok(c.ops <= 2, `a call at ${c.at} started ${c.ops} blocking operations`);
+  // Once per call; the first call writes it twice (right after the kick-off too, so a call killed later keeps it).
+  for (const c of r.calls) assert.ok(c.playPuts <= (c.at === 0 ? 2 : 1), `the play record was written ${c.playPuts} times in the call at ${c.at}`);
+  assert.equal(h.logs.filter((l) => /kick-off song query/.test(l)).length, 1, "the kick-off is logged once, when it is sent");
   // The song query is started in the first call, before the album's own query, without waiting for it.
   assert.equal(h.sends[0].query, "ADELA Nicole Kidman");
   assert.equal(h.sends[0].timeoutMs, 1);
@@ -5153,7 +5178,7 @@ test("cold start T1: a track found only by its song query on a source that answe
   assert.equal(r.last.res.sources[0].release?.candidate?.pluginRelease?.id, "nk");
 });
 
-test("cold start T2: a track only on another release of its recording is served by 12 s", () => {
+coldTest("cold start T2: a track only on another release of its recording is served by 12 s", () => {
   const mb = JSON.stringify({ recordings: [{ "artist-credit": [{ name: "ADÉLA" }], releases: [
     { title: "Ain't in LA / Nicole Kidman", status: "Official", "track-count": 2, "artist-credit": [{ name: "ADÉLA" }], "release-group": { "primary-type": "Single" } },
   ] }] });
@@ -5173,10 +5198,11 @@ test("cold start T2: a track only on another release of its recording is served 
   for (const c of r.calls.slice(0, -1)) assert.equal(c.res.pending, true, `a call at ${c.at} ms was not pending: ${JSON.stringify(c.res)}`);
   const recSend = h.sends.find((s) => normalizeText(s.query) === recQuery);
   assert.ok(recSend && recSend.at <= 3000, `the other release's first query was sent at ${recSend?.at} ms`);
+  for (const c of r.calls) assert.ok(c.ops <= 2, `a call at ${c.at} started ${c.ops} blocking operations`);
   assert.ok(h.logs.some((l) => new RegExp(`^info resolve: ${h.item.id} served after \\d+ms via other-release$`).test(l)), h.logs.join("\n"));
 });
 
-test("cold start T3: nothing anywhere: every query completes empty, the plugin answers empty within 18 s and sends at most 24 distinct searches", () => {
+coldTest("cold start T3: nothing anywhere: every query completes empty, the plugin answers empty within 18 s and sends at most 24 distinct searches", () => {
   const releases = ["Ain't in LA / Nicole Kidman", "Nicole Kidman EP", "Prima Deluxe", "Greatest Hits", "Fifth One"].map((title, i) => ({
     title, status: "Official", "track-count": 2 + i, "artist-credit": [{ name: "ADÉLA" }], "release-group": { "primary-type": i === 0 ? "Single" : i === 1 ? "EP" : "Album" },
   }));
@@ -5193,7 +5219,7 @@ test("cold start T3: nothing anywhere: every query completes empty, the plugin a
   assert.ok(distinct.size >= 3, "it did look");
 });
 
-test("cold start T3b: a play that already made most of the host's 24 searches sends only what is left and still ends cleanly", () => {
+coldTest("cold start T3b: a play that already made most of the host's 24 searches sends only what is left and still ends cleanly", () => {
   const releases = ["Ain't in LA / Nicole Kidman", "Nicole Kidman EP", "Prima Deluxe", "Greatest Hits"].map((title, i) => ({
     title, status: "Official", "track-count": 2 + i, "artist-credit": [{ name: "ADÉLA" }], "release-group": { "primary-type": i === 0 ? "Single" : i === 1 ? "EP" : "Album" },
   }));
@@ -5215,7 +5241,7 @@ test("cold start T3b: a play that already made most of the host's 24 searches se
   assert.ok(h.logs.some((l) => /not sent: 24 distinct searches already made/.test(l)), "the stop is logged");
 });
 
-test("cold start T4: a warm album (a record that serves the track) sends no kick-off search and answers in one call", () => {
+coldTest("cold start T4: a warm album (a record that serves the track) sends no kick-off search and answers in one call", () => {
   const h = coldStartHost({ answer: () => ({ candidates: [] }) });
   const own: SourceCandidate = { title: "ADELA - PRIMA (2024) [FLAC]", indexer: "NZBgeek", nzbUrl: "https://nzb.test/prima", size: 300_000_000 };
   const rel = { ...verifiedFor(h.album, "warm", { all: true, kind: "usenet" }), candidate: own };
@@ -5227,7 +5253,7 @@ test("cold start T4: a warm album (a record that serves the track) sends no kick
   assert.ok(!h.logs.some((l) => /served after/.test(l)), `a warm hit logs nothing new: ${h.logs.join(" | ")}`);
 });
 
-test("cold start T5: two overlapping resolve calls for the same track do not send the same query twice", () => {
+coldTest("cold start T5: two overlapping resolve calls for the same track do not send the same query twice", () => {
   const h = coldStartHost({ answer: () => ({ candidates: [] }) });
   const other = h.make();
   let nested: ReturnType<AlbumResolver["resolve"]> | null = null;
@@ -5250,7 +5276,7 @@ test("cold start T5: two overlapping resolve calls for the same track do not sen
   for (const [query, n] of counts) assert.equal(n, 1, `"${query}" was sent ${n} times: ${h.sends.map((s) => `${s.at} ${s.query}`).join(" | ")}`);
 });
 
-test("cold start T5b: a second call that arrives while a long blocking search is still running does not send it again", () => {
+coldTest("cold start T5b: a second call that arrives while a long blocking search is still running does not send it again", () => {
   // The album's query waits its whole 2.5 s (nothing answered yet); the second call comes 1.5 s into it.
   const h = coldStartHost({ answer: (query) => (query === albumQueryOf ? { candidates: [], incomplete: true } : { candidates: [] }) });
   const other = h.make();
@@ -5270,7 +5296,7 @@ test("cold start T5b: a second call that arrives while a long blocking search is
   assert.equal(h.sends.filter((s) => normalizeText(s.query) === albumQueryOf).length, 1, h.sends.map((s) => `${s.at} ${s.query}`).join(" | "));
 });
 
-test("cold start: no blocking step starts in a call that cannot finish it before 4.3 s (slow MusicBrainz, slow NZB listing)", () => {
+coldTest("cold start: no blocking step starts in a call that cannot finish it before 4.3 s (slow MusicBrainz, slow NZB listing)", () => {
   // A slow MusicBrainz (3.5 s) after an album wait of 2.5 s: the lookup waits for the next call.
   const mb = JSON.stringify({ recordings: [{ "artist-credit": [{ name: "ADÉLA" }], releases: [
     { title: "Ain't in LA / Nicole Kidman", status: "Official", "track-count": 2, "artist-credit": [{ name: "ADÉLA" }], "release-group": { "primary-type": "Single" } },
@@ -5290,6 +5316,7 @@ test("cold start: no blocking step starts in a call that cannot finish it before
   });
   const r = h.play();
   for (const c of r.calls) assert.ok(c.tookMs < 4500, `a call at ${c.at} blocked ${c.tookMs} ms`);
+  for (const c of r.calls) assert.ok(c.ops <= 2, `a call at ${c.at} started ${c.ops} blocking operations`);
   assert.ok(r.servedAtMs >= 0 && r.servedAtMs <= 14_000, `served at ${r.servedAtMs}: ${JSON.stringify(r.calls.map((c) => [c.at, c.tookMs, c.res.pending]))}\n${h.logs.join("\n")}`);
   for (const c of r.calls.slice(0, -1)) assert.equal(c.res.pending, true);
 
@@ -5350,7 +5377,7 @@ test("the album job (not a play) keeps the earlier cadence: same searches at the
   assert.ok(!sent.some((l) => /first song/i.test(l)), "no song query is kicked off outside a play");
 });
 
-test("cold start: a search the play's cap refused is never remembered as a miss (no negative album, no recording miss, no tried mark)", () => {
+coldTest("cold start: a search the play's cap refused is never remembered as a miss (no negative album, no recording miss, no tried mark)", () => {
   const releases = ["Ain't in LA / Nicole Kidman", "Nicole Kidman EP"].map((title, i) => ({
     title, status: "Official", "track-count": 2 + i, "artist-credit": [{ name: "ADÉLA" }], "release-group": { "primary-type": i === 0 ? "Single" : "EP" },
   }));
@@ -5384,4 +5411,76 @@ test("cold start: a search the play's cap refused is never remembered as a miss 
     assert.ok(!(state?.tried || []).includes("ADELA Nicole Kidman") || used === 22, `a query that was never sent is not marked tried: ${JSON.stringify(state)}`);
     assert.ok(!h.logs.some((l) => /remembered/.test(l)) || used === 22);
   }
+});
+
+coldTest("cold start: a call never starts more than 2 blocking host operations (search, listing, usenet_check, fetch)", () => {
+  // A cold album found on Usenet needs a search, an NZB listing and a usenet_check: three blocking operations.
+  const h = coldStartHost({
+    usenetServes: true,
+    answer: (query) => (query === albumQueryOf ? { candidates: [h.usenet] } : { candidates: [] }),
+  });
+  const r = h.play();
+  assert.ok(r.servedAtMs >= 0, `not served: ${JSON.stringify(r.calls.map((c) => [c.at, c.ops, c.res.pending]))}`);
+  assert.ok(r.calls.length >= 2, "the three operations were split over at least two calls");
+  for (const c of r.calls) assert.ok(c.ops <= 2, `a call at ${c.at} started ${c.ops} blocking operations`);
+});
+
+// ---------------------------------------------------------------------------------------------
+// The play at the store's key limit (the live server's state): host KV operations it costs.
+// ---------------------------------------------------------------------------------------------
+
+/** The live store's proportions: 10,000 keys, most of them album_v2:, ~340 dead versions, the current resolver keys, control keys. */
+function fillStoreAtQuota(store: Map<string, string>, now: number, total = 10_000): void {
+  const put = (k: string) => store.set(k, JSON.stringify({ v: { k }, exp: now + 24 * 3_600_000 }));
+  const add = (prefix: string, n: number) => { for (let i = 0; i < n; i++) put(`${prefix}${i}`); };
+  for (const [v, n] of [[6, 6], [7, 4], [8, 13], [11, 69], [12, 35], [14, 62], [15, 63], [16, 60]]) add(`alb_rel_v${v}:al-`, n);
+  add("trk_q_v1:al-", 25);
+  add("alb_rel_v17:al-", 28);
+  add("trk_q_v2:al-", 10);
+  add("search_retry:al-", 20);
+  add("sq_v1:al-", 40);
+  add("alb_stage_v10:al-", 3);
+  add("play_v1:tr-", 5);
+  add("served_v1:tr-", 5);
+  add("dz:search:x", 15);
+  for (const k of ["rl:deezer:win", "rl:musicbrainz:nextAt", "kv:bloat_swept:v1", "ss:genres:v1"]) put(k);
+  add("album_v2:fill-", total - store.size);
+}
+
+// Host KV operations of the T1 cold play with the store at its 10,000-key limit (list + get + put + delete),
+// measured on commit ea5aeda (the version before the KV change) by running this same test there: 1,928 operations
+// (11 listings of the whole store = 110,000 keys, 1,802 single-key reads, 11 quota failures, 24 deletions); on this version: about 220.
+const KV_OPS_ON_EA5ACEDA = 1_928;
+
+coldTest("cold start: a cold play with the store at its key limit costs at least 5 times fewer host KV operations than before the KV change", () => {
+  const h = coldStartHost({
+    answer: (query, age) => {
+      if (query === albumQueryOf) return { candidates: [h.usenet], incomplete: age < 7000 };
+      if (query === songQueryOf) return age >= 6000 ? { candidates: [h.slsk] } : { candidates: [], incomplete: true };
+      return { candidates: [] };
+    },
+  });
+  // The store is full, as on the live server; every host KV call is counted.
+  // As routed in production: a /resolve call may not run the full reclaim pass.
+  h.cache.setBulkEviction(false);
+  const kvMap = h.kvMap;
+  fillStoreAtQuota(kvMap, 1_760_000_000_000);
+  assert.equal(kvMap.size, 10_000);
+  const ops = { list: 0, get: 0, put: 0, delete: 0, listedKeys: 0, quotaFails: 0 };
+  const kv = h.env.kv;
+  const [oget, oput, odel, olist] = [kv.get, kv.put, kv.delete, kv.list];
+  kv.get = (k) => { ops.get++; return oget(k); };
+  kv.delete = (k) => { ops.delete++; odel(k); };
+  kv.list = (p) => { ops.list++; const r = olist(p); ops.listedKeys += r.length; return r; };
+  kv.put = (k, v) => {
+    ops.put++;
+    if (!kvMap.has(k) && kvMap.size >= 10_000) { ops.quotaFails++; throw new Error('__ETHER_FAULT__{"code":"quota_exceeded","message":"plugins: storage quota exceeded"}'); }
+    oput(k, v);
+  };
+  // /resolve never runs the full pass: it frees a small batch (the player waits).
+  const r = h.play();
+  assert.ok(r.servedAtMs >= 0, "still served at the key limit");
+  const total = ops.list + ops.get + ops.put + ops.delete;
+  console.log(`KVOPS cold play at quota: total=${total} list=${ops.list} (${ops.listedKeys} keys) get=${ops.get} put=${ops.put} delete=${ops.delete} quotaFailures=${ops.quotaFails} calls=${r.calls.length}`);
+  assert.ok(total * 5 <= KV_OPS_ON_EA5ACEDA, `${total} operations; before the change ${KV_OPS_ON_EA5ACEDA}`);
 });

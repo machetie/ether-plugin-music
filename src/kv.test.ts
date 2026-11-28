@@ -138,3 +138,155 @@ test("kvKeyClass: priority table", () => {
   assert.equal(kvKeyClass("album_v2:al-1"), 3);
   assert.equal(kvKeyClass("alb_rel_v17:al-1"), 4);
 });
+
+// ---------------------------------------------------------------------------------------------
+// The store at the host's 10,000-key limit, in the live server's proportions.
+// ---------------------------------------------------------------------------------------------
+
+function liveStoreHost() {
+  const store = new Map<string, string>();
+  let now = 1_760_000_000_000;
+  const ops = { list: 0, listedKeys: 0, get: 0, getKeys: [] as string[], put: 0, delete: 0 };
+  const put = (k: string) => store.set(k, JSON.stringify({ v: { k }, exp: now + 24 * HOUR }));
+  const add = (prefix: string, n: number) => { for (let i = 0; i < n; i++) put(`${prefix}${i}`); };
+  for (const [v, n] of [[6, 6], [7, 4], [8, 13], [11, 69], [12, 35], [14, 62], [15, 63], [16, 60]]) add(`alb_rel_v${v}:al-`, n);
+  add("trk_q_v1:al-", 25);
+  add("alb_rel_v17:al-", 28);
+  add("trk_q_v2:al-", 10);
+  add("search_retry:al-", 20);
+  add("sq_v1:al-", 40);
+  add("alb_stage_v10:al-", 3);
+  add("play_v1:tr-", 5);
+  add("served_v1:tr-", 5);
+  add("rec_plan_v2:", 3);
+  add("dz:search:x", 15);
+  for (const k of ["rl:deezer:win", "rl:musicbrainz:nextAt", "kv:bloat_swept:v1", "ss:genres:v1"]) put(k);
+  add("album_v2:al-", 10_000 - store.size);
+  assert.equal(store.size, 10_000);
+  const env: HostEnv = {
+    now: () => now,
+    log: () => {},
+    kv: {
+      get: (k) => { ops.get++; ops.getKeys.push(k); return store.get(k) ?? null; },
+      put: (k, v) => {
+        ops.put++;
+        if (!store.has(k) && store.size >= 10_000) throw new Error(QUOTA_ERR);
+        store.set(k, v);
+      },
+      delete: (k) => { ops.delete++; store.delete(k); },
+      list: (prefix = "") => { ops.list++; const r = [...store.keys()].filter((k) => k.startsWith(prefix)); ops.listedKeys += r.length; return r; },
+      usage: () => ({ bytes: 0, keys: store.size, quotaBytes: 50 << 20, quotaKeys: 10_000 }),
+    },
+    http: { fetch: () => ({ status: 404, body: "" }) },
+    settings: { get: () => ({}) },
+    sources: { resolve: () => ({ candidates: [] }) },
+  };
+  return { env, store, ops };
+}
+
+const DEAD_COUNT = 6 + 4 + 13 + 69 + 35 + 62 + 63 + 60 + 25;
+const keysWith = (store: Map<string, string>, prefix: string) => [...store.keys()].filter((k) => k.startsWith(prefix));
+
+test("kv at the limit: one new key costs one listing, and 100 more new keys cost none", () => {
+  const h = liveStoreHost();
+  const cache = new KVCache(h.env);
+  cache.set("play_v1:tr-new-0", { first: 1 }, HOUR);
+  assert.ok(h.store.has("play_v1:tr-new-0"));
+  assert.equal(h.ops.list, 1, "one listing");
+  assert.equal(h.ops.get, 0, "no per-key reads");
+  assert.ok(h.store.size <= 8_500 + 1, `store brought down to the low-water mark, ${h.store.size} keys`);
+  const lists = h.ops.list;
+  const deletes = h.ops.delete;
+  for (let i = 1; i <= 100; i++) cache.set(`play_v1:tr-new-${i}`, { first: i }, HOUR);
+  assert.equal(h.ops.list, lists, "no listing for the next 100 new keys");
+  assert.equal(h.ops.delete, deletes, "no further deletions either");
+  // A later request (a new instance) with room costs no listing either.
+  new KVCache(h.env).set("play_v1:tr-later", { first: 1 }, HOUR);
+  assert.equal(h.ops.list, lists);
+});
+
+test("kv at the limit: dead versions go first; current resolver records and control keys are never evicted while lower classes remain", () => {
+  const h = liveStoreHost();
+  new KVCache(h.env).set("play_v1:tr-new", { first: 1 }, HOUR);
+  for (const prefix of ["alb_rel_v6:", "alb_rel_v7:", "alb_rel_v8:", "alb_rel_v11:", "alb_rel_v12:", "alb_rel_v14:", "alb_rel_v15:", "alb_rel_v16:", "trk_q_v1:"]) {
+    assert.deepEqual(keysWith(h.store, prefix), [], `${prefix} removed`);
+  }
+  assert.equal(keysWith(h.store, "alb_rel_v17:").length, 28);
+  assert.equal(keysWith(h.store, "trk_q_v2:").length, 10);
+  assert.equal(keysWith(h.store, "search_retry:").length, 20);
+  assert.equal(keysWith(h.store, "sq_v1:").length, 40);
+  assert.equal(keysWith(h.store, "alb_stage_v10:").length, 3);
+  assert.equal(keysWith(h.store, "play_v1:").length, 5 + 1);
+  assert.equal(keysWith(h.store, "served_v1:").length, 5);
+  assert.equal(keysWith(h.store, "rec_plan_v2:").length, 3);
+  for (const k of ["rl:deezer:win", "rl:musicbrainz:nextAt", "kv:bloat_swept:v1", "ss:genres:v1"]) assert.ok(h.store.has(k), k);
+  // The ephemeral class went before the catalogue copies; the catalogue copies paid for the rest.
+  assert.deepEqual(keysWith(h.store, "dz:search:"), []);
+  const albums = keysWith(h.store, "album_v2:").length;
+  assert.ok(albums > 7000 && albums < 9_469 - 1000, `${albums} album copies left`);
+  // The victims are spread over the key order, not the first ones.
+  const gone = [...Array(9_469).keys()].map((i) => `album_v2:al-${i}`).filter((k) => !h.store.has(k));
+  assert.ok(gone.length > 1000);
+  assert.ok(gone[gone.length - 1] > "album_v2:al-5", "not just the first keys in order");
+});
+
+test("kv on the /resolve path: a quota failure reads no single key and does not list the store", () => {
+  const h = liveStoreHost();
+  const cache = new KVCache(h.env);
+  cache.setBulkEviction(false);
+  // No pass has run yet (no pool): dead versions are found by listing the few narrow prefixes of the resolver families.
+  cache.set("play_v1:tr-new", { first: 1 }, HOUR);
+  assert.ok(h.store.has("play_v1:tr-new"));
+  const bigLists = h.ops.listedKeys;
+  assert.ok(bigLists < 2_000, `only narrow listings: ${bigLists} keys listed`);
+  assert.ok(h.ops.getKeys.every((k) => k === "kv:evict_pool:v1"), `no per-key reads: ${h.ops.getKeys.join(",")}`);
+  assert.ok(h.ops.delete <= 40, `a small batch: ${h.ops.delete}`);
+  assert.equal(keysWith(h.store, "alb_rel_v17:").length, 28, "the current records stay");
+
+  // After a background pass left its pool: no listing at all, a fixed batch of catalogue copies, still no reads of entries.
+  const bg = liveStoreHost();
+  new KVCache(bg.env).set("play_v1:tr-bg", { first: 1 }, HOUR); // the full pass
+  for (let i = 0; bg.store.size < 10_000; i++) bg.store.set(`album_v2:refill-${i}`, "{}"); // the store fills up again
+  const listsBefore = bg.ops.list;
+  const getsBefore = bg.ops.get;
+  const resolveCache = new KVCache(bg.env);
+  resolveCache.setBulkEviction(false);
+  resolveCache.set("play_v1:tr-resolve", { first: 1 }, HOUR);
+  assert.ok(bg.store.has("play_v1:tr-resolve"));
+  assert.equal(bg.ops.list, listsBefore, "no listing on the /resolve path");
+  assert.deepEqual(bg.ops.getKeys.slice(getsBefore), ["kv:evict_pool:v1"], "only the pool is read");
+  assert.ok(bg.ops.delete <= 8_500 + 1500 + 40, "bounded");
+});
+
+test("kv: a background route reclaims from the host's tally before any write fails; the full pass runs once per call", () => {
+  const h = liveStoreHost();
+  const cache = new KVCache(h.env);
+  const removed = cache.reclaimIfNeeded();
+  assert.ok(removed >= DEAD_COUNT + 1000, `removed ${removed}`);
+  assert.equal(h.ops.list, 1);
+  assert.equal(h.ops.get, 0);
+  assert.equal(cache.reclaimIfNeeded(), 0, "once per call");
+  // A store with room is left alone.
+  const roomy = liveStoreHost();
+  for (const k of keysWith(roomy.store, "album_v2:").slice(0, 2_000)) roomy.store.delete(k);
+  assert.equal(new KVCache(roomy.env).reclaimIfNeeded(), 0);
+  assert.equal(roomy.ops.list, 0);
+});
+
+test("kv: writing the value this instance already holds on the host writes nothing", () => {
+  const h = makeCappedHost(100);
+  let puts = 0;
+  const orig = h.env.kv.put;
+  h.env.kv.put = (k, v) => { puts++; orig(k, v); };
+  const cache = new KVCache(h.env);
+  cache.set("trk_q_v2:al-1:tr-1", { tried: ["a"] }, HOUR);
+  cache.set("trk_q_v2:al-1:tr-1", { tried: ["a"] }, HOUR);
+  assert.equal(puts, 1, "the identical second write is skipped");
+  cache.set("trk_q_v2:al-1:tr-1", { tried: ["a", "b"] }, HOUR);
+  assert.equal(puts, 2, "a changed value is written");
+  const state = cache.get<{ tried: string[] }>("trk_q_v2:al-1:tr-1")!;
+  state.tried.push("c"); // changed in place by the caller, as the resolver does
+  cache.set("trk_q_v2:al-1:tr-1", state, HOUR);
+  assert.equal(puts, 3, "a value changed in place is written");
+  assert.deepEqual(JSON.parse(h.store.get("trk_q_v2:al-1:tr-1")!).v.tried, ["a", "b", "c"]);
+});
