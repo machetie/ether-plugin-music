@@ -357,6 +357,8 @@ export interface VerifiedAlbumRelease {
    * edition, one album of a box set, a single, a soundtrack holding the song.
    */
   partial?: boolean;
+  /** Found by the song's own query, not by the album's search: listed after the album's releases of the same kind. */
+  viaSong?: boolean;
   /** Map from canonical track ID (e.g. "tr-3135553") -> matched file in release. */
   tracks: Record<string, TrackFileMapping>;
 }

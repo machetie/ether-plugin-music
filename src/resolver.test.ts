@@ -5060,6 +5060,8 @@ function coldStartHost(opts: {
   /** How long an NZB file listing takes, and whether the Usenet release holds the whole album. */
   listMs?: number;
   usenetServes?: boolean;
+  /** How long a usenet_check takes. */
+  checkMs?: number;
   /** Extra time a search of this query blocks (a slow indexer). */
   searchMs?: (query: string) => number;
 }) {
@@ -5076,12 +5078,14 @@ function coldStartHost(opts: {
   let t0 = clock;
   const hooks: { onSearch?: (q: SourceQuery) => void } = {};
   let ops = 0;
+  let longOps = 0;
   let playPuts = 0;
   const putOnHost = env.kv.put;
   env.kv.put = (k, v) => { if (k.startsWith("play_v1:")) playPuts++; putOnHost(k, v); };
   env.sources.resolve = (q: SourceQuery) => {
     // Blocking host operations of the call: a search with a wait, a listing, a check.
     if ((q.kind === "indexer_search" && (q.timeoutMs ?? 0) > 1) || q.kind === "release_files" || q.kind === "usenet_check" || q.kind === "debrid_check") ops++;
+    if (q.kind === "release_files" || q.kind === "usenet_check" || q.kind === "debrid_check") longOps++;
     if (q.kind === "indexer_search") {
       const key = normalizeText(q.query || "");
       if (!firstSent.has(key)) firstSent.set(key, clock);
@@ -5102,12 +5106,14 @@ function coldStartHost(opts: {
       if (opts.usenetServes) return { candidates: [{ ...c, files: filesOf(album.tracks.map((t, i) => `ADELA - PRIMA/${pad2(i + 1)} - ${t.title}.flac`)) }] };
       return { candidates: [{ ...c, files: filesOf(["Other Artist - Unrelated/01 - Something Else.flac"], 30_000_000) }] };
     }
+    if (q.kind === "usenet_check") clock += opts.checkMs ?? 0;
     if (q.kind === "usenet_check") return { candidates: [{ ...(q.candidate as SourceCandidate), usenetCheck: { available: true, checked: 8, missing: 0 } }] };
     return { candidates: [] };
   };
   env.http.fetch = (req) => {
     if (!req.url.includes("musicbrainz.org/ws/2/recording")) return { status: 404, body: "" };
     ops++;
+    longOps++;
     clock += opts.mbMs ?? 0;
     return opts.mb ? { status: 200, body: opts.mb } : { status: 404, body: "" };
   };
@@ -5124,13 +5130,14 @@ function coldStartHost(opts: {
   /** The host's polling loop: ask, wait clamp(retryInMs, 250..2000), ask again, until an answer that is not pending or 18 s. */
   const play = (r = resolver) => {
     t0 = clock;
-    const calls: Array<{ at: number; tookMs: number; ops: number; playPuts: number; res: ReturnType<AlbumResolver["resolve"]> }> = [];
+    const calls: Array<{ at: number; tookMs: number; ops: number; longOps: number; playPuts: number; res: ReturnType<AlbumResolver["resolve"]> }> = [];
     while (clock - t0 <= 18_000) {
       const before = clock;
       ops = 0;
+      longOps = 0;
       playPuts = 0;
       const res = r.resolve({ item });
-      calls.push({ at: before - t0, tookMs: clock - before, ops, playPuts, res });
+      calls.push({ at: before - t0, tookMs: clock - before, ops, longOps, playPuts, res });
       if (!res.pending) break;
       clock += Math.min(2000, Math.max(250, res.retryInMs ?? 250));
     }
@@ -5316,7 +5323,7 @@ coldTest("cold start: no blocking step starts in a call that cannot finish it be
   });
   const r = h.play();
   for (const c of r.calls) assert.ok(c.tookMs < 4500, `a call at ${c.at} blocked ${c.tookMs} ms`);
-  for (const c of r.calls) assert.ok(c.ops <= 2, `a call at ${c.at} started ${c.ops} blocking operations`);
+  for (const c of r.calls) assert.ok(c.ops <= 2 && c.longOps <= 1, `a call at ${c.at} started ${c.ops} blocking operations, ${c.longOps} long`);
   assert.ok(r.servedAtMs >= 0 && r.servedAtMs <= 14_000, `served at ${r.servedAtMs}: ${JSON.stringify(r.calls.map((c) => [c.at, c.tookMs, c.res.pending]))}\n${h.logs.join("\n")}`);
   for (const c of r.calls.slice(0, -1)) assert.equal(c.res.pending, true);
 
@@ -5413,7 +5420,7 @@ coldTest("cold start: a search the play's cap refused is never remembered as a m
   }
 });
 
-coldTest("cold start: a call never starts more than 2 blocking host operations (search, listing, usenet_check, fetch)", () => {
+coldTest("cold start: a call starts at most 2 blocking host operations, at most one of them long (listing, usenet_check, fetch)", () => {
   // A cold album found on Usenet needs a search, an NZB listing and a usenet_check: three blocking operations.
   const h = coldStartHost({
     usenetServes: true,
@@ -5423,6 +5430,7 @@ coldTest("cold start: a call never starts more than 2 blocking host operations (
   assert.ok(r.servedAtMs >= 0, `not served: ${JSON.stringify(r.calls.map((c) => [c.at, c.ops, c.res.pending]))}`);
   assert.ok(r.calls.length >= 2, "the three operations were split over at least two calls");
   for (const c of r.calls) assert.ok(c.ops <= 2, `a call at ${c.at} started ${c.ops} blocking operations`);
+  for (const c of r.calls) assert.ok(c.longOps <= 1, `a call at ${c.at} started ${c.longOps} long operations`);
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -5483,4 +5491,61 @@ coldTest("cold start: a cold play with the store at its key limit costs at least
   const total = ops.list + ops.get + ops.put + ops.delete;
   console.log(`KVOPS cold play at quota: total=${total} list=${ops.list} (${ops.listedKeys} keys) get=${ops.get} put=${ops.put} delete=${ops.delete} quotaFailures=${ops.quotaFails} calls=${r.calls.length}`);
   assert.ok(total * 5 <= KV_OPS_ON_EA5ACEDA, `${total} operations; before the change ${KV_OPS_ON_EA5ACEDA}`);
+});
+
+coldTest("cold start: a 3 s usenet_check after a 0.9 s search: no call blocks more than 4 s", () => {
+  // The first call's search waits 0.9 s and lists the NZB (1.2 s); the 3 s check is the one long operation of the next call.
+  const h = coldStartHost({
+    usenetServes: true,
+    listMs: 1200,
+    checkMs: 3000,
+    searchMs: (query) => (query === albumQueryOf ? 600 : 0),
+    answer: (query) => (query === albumQueryOf ? { candidates: [h.usenet] } : { candidates: [] }),
+  });
+  const r = h.play();
+  assert.ok(r.servedAtMs >= 0, `not served: ${JSON.stringify(r.calls.map((c) => [c.at, c.tookMs, c.ops, c.longOps]))}`);
+  for (const c of r.calls) {
+    assert.ok(c.tookMs <= 4000, `a call at ${c.at} blocked ${c.tookMs} ms`);
+    assert.ok(c.ops <= 2 && c.longOps <= 1, `a call at ${c.at} started ${c.ops} operations, ${c.longOps} long`);
+  }
+  assert.ok(Math.max(...r.calls.map((c) => c.tookMs)) >= 3000, "the check really ran, alone in its call");
+});
+
+coldTest("cold start: a Soulseek single found by the song query never answers ahead of a whole album the album stage is about to verify", () => {
+  for (const songAt of [0, 3000]) {
+    const h = coldStartHost({
+      usenetServes: true,
+      listMs: 400,
+      checkMs: 500,
+      // The album search answers at 1 s with a Usenet release that serves the track; it needs a listing and a usenet_check.
+      answer: (query, age) => {
+        if (query === albumQueryOf) return age >= 1000 ? { candidates: [h.usenet] } : { candidates: [], incomplete: true };
+        if (query === songQueryOf) return age >= songAt ? { candidates: [h.slsk] } : { candidates: [], incomplete: true };
+        return { candidates: [] };
+      },
+    });
+    const r = h.play();
+    const answers = r.calls.filter((c) => !c.res.pending);
+    assert.ok(answers.length > 0 && answers[0].res.sources.length > 0, `not served: ${JSON.stringify(r.calls.map((c) => [c.at, c.ops, c.res.pending]))}`);
+    const first = answers[0].res.sources;
+    assert.equal(first[0].release?.candidate?.nzbUrl, h.usenet.nzbUrl, `song query at ${songAt} ms: the Usenet album is source #1 (${first.map((x) => x.id).join(", ")})`);
+    assert.ok(!first.some((x) => x.release?.candidate?.pluginRelease) || first.indexOf(first.find((x) => x.release?.candidate?.pluginRelease)!) > 0);
+    assert.ok(r.calls.filter((c) => c.res.pending).length >= 2, "the album needed several calls (search, listing, check)");
+  }
+});
+
+coldTest("cold start: when the answer comes from song-query results every verified candidate that serves the track is offered", () => {
+  const mk = (id: string): SourceCandidate => ({ title: "ADÉLA - Nicole Kidman [FLAC]", indexer: "SlskSource", size: 30_000_000, pluginRelease: { plugin: "community.slsksource", id } });
+  const h = coldStartHost({
+    answer: (query, age) => {
+      if (query === albumQueryOf) return { candidates: [] };
+      if (query === songQueryOf) return age >= 500 ? { candidates: [mk("u1"), mk("u2"), mk("u3")] } : { candidates: [], incomplete: true };
+      return { candidates: [] };
+    },
+  });
+  const r = h.play();
+  const ids = r.last.res.sources.map((x) => x.release?.candidate?.pluginRelease?.id);
+  assert.ok(r.servedAtMs >= 0, "served");
+  console.log(`MULTI sources offered from the song query: ${ids.join(",")}`);
+  assert.ok(ids.length >= 2, `${ids.join(",")}`);
 });
