@@ -153,6 +153,8 @@ const PLAY_MAX_MS = 60_000;
 const PENDING_RETRY_MS = 400;
 /** No further search step starts in a call that has used this long (the host kills a call at 5 s). */
 const CALL_SOFT_BUDGET_MS = 2500;
+/** The album's own search is not refreshed in passing in a call that has used this long. */
+const CALL_REFRESH_CUTOFF_MS = 2000;
 function playKey(itemId: string): string {
   return `play_v1:${itemId}`;
 }
@@ -2172,6 +2174,8 @@ export class AlbumResolver {
   private playItemId = "";
   /** The clock at the start of this call: play bookkeeping uses it instead of reading the clock again. */
   private callAt = 0;
+  /** The play record has been written (a call that never needed it, such as a cache hit, writes nothing). */
+  private playStored = false;
   /** "short": the first send of a song or other-release query waits briefly, and its variants are not all started at once. */
   private sendMode: "block" | "short" = "block";
 
@@ -2192,6 +2196,7 @@ export class AlbumResolver {
     this.callAt = now;
     const rec = this.cache.get<PlayRecord>(playKey(itemId), { fresh: true });
     this.playItemId = itemId;
+    this.playStored = false;
     this.play =
       rec && !rec.served && now - rec.last <= PLAY_GAP_MS && now - rec.first <= PLAY_MAX_MS
         ? { ...rec, last: now }
@@ -2206,6 +2211,7 @@ export class AlbumResolver {
     fn(rec);
     rec.last = this.callAt;
     this.play = rec;
+    this.playStored = true;
     this.cache.set(playKey(this.playItemId), rec, PLAY_MAX_MS);
   }
 
@@ -2248,6 +2254,9 @@ export class AlbumResolver {
    * Cold path: run KV-checkpointed album resolution in bounded <=2.4s slices within Ether's 5s
    * interactive route budget (emitting { pending: true, retryInMs: 250 } only if additional file
    * probes are still needed). Never blocks on background WaitBackground gates.
+   * The slow searches run side by side from the first call: the album's query, the track's first
+   * song query (a kick-off that is not waited for) and, from about 1.5 s, the song's other releases.
+   * Each later call only reads them (the host answers from what it holds); see missOnAlbum.
    */
   resolve(req: KindResolveRequest): KindResolveResponse {
     const item = req.item;
@@ -2279,9 +2288,7 @@ export class AlbumResolver {
       if (!play.served) {
         const via = play.via || "album";
         this.env.log("info", `resolve: ${itemId} served after ${Math.max(0, this.env.now() - play.first)}ms via ${via}`);
-        this.mutatePlay((p) => {
-          p.served = true;
-        });
+        if (this.playStored) this.mutatePlay((p) => { p.served = true; });
       }
       return res;
     }
@@ -2381,7 +2388,8 @@ export class AlbumResolver {
     if (cold && !known && this.play?.unsettled && !this.cache.get<ResolveStage>(albumStageKey(albumId))) {
       early = this.missOnAlbum(item, excluded, albumId, INCOMPLETE_EMPTY_TTL_SEC, true);
       if (early.sources.length > 0) return early;
-      if (this.env.now() - (this.play.albumAt || 0) < ALBUM_REFRESH_MS) return early;
+      // Not refreshed more often than ALBUM_REFRESH_MS, nor in a call that has used much of its 5 s already.
+      if (this.env.now() - (this.play.albumAt || 0) < ALBUM_REFRESH_MS || this.env.now() - this.callAt >= CALL_REFRESH_CUTOFF_MS) return early;
     }
     if (cold) this.mutatePlay((p) => { p.albumAt = this.env.now(); });
 
@@ -2819,7 +2827,7 @@ export class AlbumResolver {
       // A release whose search is still unfinished is waited for a while (a slow source answers
       // seconds after it is asked), then the next release is tried; this one is not remembered as a miss.
       // Only after a read that has just found it unfinished (a call that merely waited out the dedup guard has not looked).
-      if (step.unsettled && this.env.now() - plan.startedAt >= RECORDING_RELEASE_WAIT_MS) {
+      if (step.unsettled && this.env.now() - (plan.startedAt ?? this.env.now()) >= RECORDING_RELEASE_WAIT_MS) {
         unfinished = true;
         this.env.log("debug", `resolve-recording: ${recording} release ${plan.idx + 1} still unfinished after ${RECORDING_RELEASE_WAIT_MS}ms; trying the next`);
       } else {
@@ -2923,6 +2931,9 @@ export class AlbumResolver {
    */
   runAlbumResolveJob(req: KindResolveRequest): { done: boolean; albumId?: string; verifiedCount: number } {
     const item = req.item;
+    this.play = null;
+    this.playItemId = "";
+    this.sendMode = "block";
     if (!item) return { done: true, verifiedCount: 0 };
 
     const hints = (item.hints || {}) as Record<string, unknown>;
