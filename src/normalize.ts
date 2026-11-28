@@ -1098,12 +1098,16 @@ export function classifyLead(lead: string[], exp: ExpectedLead): LeadVerdict {
   return named ? "named" : "neutral";
 }
 
+const GENERIC_VERSION_WORDS = new Set(["version", "versions", "ver"]);
+
 /**
  * The version words that the trailing notes of a FILE's title carry ("(Wedding Version)" gives
  * "version", "(JENNIE Remix)" gives "remix"). Credits and remaster/edition marks are no notes
  * (titleSignature drops them); `ignore` names notes that are no mark of a recording (catalogue
- * labels such as "Album Version"). Computed once per file: a track "has" the file's version when
- * its own title or its album's title carries every one of these words.
+ * labels such as "Album Version"). "Version" itself is only a word for "a take of the song": where
+ * a note has another version word ("Live Version", "Acoustic Version") that one is what counts, so
+ * a title "Song (Live)" carries "(Live Version)". Computed once per file: a track "has" the file's
+ * version when its own title or its album's title carries every one of these words.
  */
 export function noteVersionWords(fileTitle: string, ignore?: (note: string) => boolean): string[] {
   const sig = titleSignature(fileTitle);
@@ -1111,13 +1115,25 @@ export function noteVersionWords(fileTitle: string, ignore?: (note: string) => b
   const out: string[] = [];
   for (const q of sig.quals) {
     if (ignore && ignore(q)) continue;
-    for (const w of versionWordsOf(q)) if (!out.includes(w)) out.push(w);
+    const words = versionWordsOf(q);
+    const core = words.filter((w) => !GENERIC_VERSION_WORDS.has(w));
+    for (const w of core.length > 0 ? core : words) if (!out.includes(w)) out.push(w);
   }
   return out;
 }
 
 const COLLAB_JOINER_RE = /\s+(?:x|\u00d7|vs\.?|versus|&)\s+/i;
 const NUMBER_SEGMENT_RE = /^(?:\d{1,3}|(?:cd|disc|disk|d|track|tr|trk|no|side)\s*\d{1,3})$/i;
+
+/** The names a lead (the segments in front of a title) joins by "x", "vs" or "&"; null when it joins none. */
+export function leadCollaboration(lead: string[]): string[] | null {
+  for (const seg of lead) {
+    if (NUMBER_SEGMENT_RE.test(seg.trim())) continue;
+    const parts = seg.split(COLLAB_JOINER_RE).map((x) => x.trim()).filter(Boolean);
+    return parts.length >= 2 ? parts : null;
+  }
+  return null;
+}
 
 /**
  * The artists a file name leads with when it names several joined by "x", "vs" or "&" ("Chappell
@@ -1126,14 +1142,39 @@ const NUMBER_SEGMENT_RE = /^(?:\d{1,3}|(?:cd|disc|disk|d|track|tr|trk|no|side)\s
  */
 export function fileLeadCollaboration(rest: string, baseName = ""): string[] | null {
   for (const c of fileTitleCandidates(rest, baseName)) {
-    for (const seg of c.lead) {
-      if (NUMBER_SEGMENT_RE.test(seg.trim())) continue;
-      const parts = seg.split(COLLAB_JOINER_RE).map((x) => x.trim()).filter(Boolean);
-      return parts.length >= 2 ? parts : null;
-    }
+    if (c.lead.length > 0) return leadCollaboration(c.lead);
   }
   return null;
 }
+
+/** Words of a name, prepared once for the comparisons of a collaboration check. */
+export interface NameTokens {
+  words: string[];
+  set: Set<string>;
+}
+export interface PreparedCollaboration {
+  /** The words of the whole lead. */
+  whole: NameTokens;
+  parts: NameTokens[];
+}
+
+function nameTokens(text: string): NameTokens {
+  const words = leadTokens(text);
+  return { words, set: new Set(words) };
+}
+
+/** A collaboration lead, ready to be checked against any number of tracks. */
+export function prepareCollaboration(parts: string[]): PreparedCollaboration {
+  return { whole: nameTokens(parts.join(" ")), parts: parts.map(nameTokens) };
+}
+
+/** The artists a track may carry, ready for `collaborationNamesOthers`. */
+export function prepareLeadArtists(artists: string[]): NameTokens[] {
+  return artists.map(nameTokens).filter((t) => t.words.length > 0);
+}
+
+const namesCompatible = (a: NameTokens, b: NameTokens): boolean =>
+  a.words.length > 0 && b.words.length > 0 && (a.words.every((w) => b.set.has(w)) || b.words.every((w) => a.set.has(w)));
 
 /**
  * Whether a collaboration lead names someone besides the expected artists while naming one of
@@ -1141,18 +1182,23 @@ export function fileLeadCollaboration(rest: string, baseName = ""): string[] | n
  * collaboration. Every part that is an expected artist (its words in the part or the part's words
  * in the artist: "Daryl Hall" for "Hall"), or the whole lead equal to one expected artist
  * ("Simon & Garfunkel", "Hall & Oates"), is no other. With no artist known nothing is judged.
+ * Set lookups only: the arguments are prepared once per file and per track.
  */
-export function leadCollaborationNamesOthers(parts: string[], artists: string[]): boolean {
-  const known = artists.map((a) => leadTokens(a)).filter((t) => t.length > 0);
+export function collaborationNamesOthers(collab: PreparedCollaboration, known: NameTokens[]): boolean {
   if (known.length === 0) return false;
-  const whole = new Set(leadTokens(parts.join(" ")));
-  if (known.some((t) => t.length === whole.size && t.every((w) => whole.has(w)))) return false;
+  const whole = collab.whole;
+  if (known.some((t) => t.words.length === whole.set.size && t.words.every((w) => whole.set.has(w)))) return false;
   let named = false;
   let other = false;
-  for (const part of parts) {
-    const toks = leadTokens(part);
-    if (known.some((t) => tokensCompatible(toks, t))) named = true;
+  for (const part of collab.parts) {
+    if (known.some((t) => namesCompatible(part, t))) named = true;
     else other = true;
+    if (named && other) return true;
   }
-  return named && other;
+  return false;
+}
+
+/** collaborationNamesOthers for one-off checks: prepares its arguments on every call. */
+export function leadCollaborationNamesOthers(parts: string[], artists: string[]): boolean {
+  return collaborationNamesOthers(prepareCollaboration(parts), prepareLeadArtists(artists));
 }

@@ -5824,3 +5824,66 @@ test("Ordinary: with the Wedding Version and a plain release on offer, the plain
   assert.ok(res.sources.length >= 1);
   assert.ok(res.sources.every((s) => s.release?.candidate?.pluginRelease?.id === "plain"), JSON.stringify(res.sources.map((s) => s.release?.file)));
 });
+
+// ---- review follow-up: the title matcher refuses an untagged collaboration too; "version" alone, release-wide tags, credits in the title ----
+const bothMatch = (album: CanonicalAlbum, release: string, files: Array<{ index: number; path: string; size: number }>, id = "tr-1") => ({
+  whole: Boolean(matchAlbumReleaseFiles(album, release, files, FLAC).tracks[id]),
+  title: Boolean(matchTracksInRelease(album, release, files, FLAC).tracks[id]),
+});
+
+test("an untagged collaboration lead is refused by the title matcher as well as the fallback", () => {
+  const album = singleAlbumOf("al-c2", "Olivia Rodrigo", "expectations", 2026, [{ id: "tr-1", title: "expectations", durationSec: 223 }]);
+  for (const name of [
+    "01 - Chappell Roan x Olivia Rodrigo - expectations.flac",
+    "01 - Chappell Roan X Olivia Rodrigo - expectations.flac",
+    "01 - Chappell Roan vs. Olivia Rodrigo - expectations.flac",
+    "01 - Chappell Roan × Olivia Rodrigo - expectations.flac",
+    "Olivia Rodrigo & Chappell Roan - expectations.flac",
+    "01-chappell_roan_x_olivia_rodrigo-expectations.flac",
+  ]) {
+    assert.deepEqual(bothMatch(album, "Olivia Rodrigo [FLAC]", oneFile(name, 28_000_000)), { whole: false, title: false }, name);
+  }
+  // Controls: the artist alone, credited collaborations and single-name duos, unknown artist, Various Artists.
+  assert.deepEqual(bothMatch(album, "Olivia Rodrigo [FLAC]", oneFile("01 - Olivia Rodrigo - expectations.flac", 28_000_000)), { whole: true, title: true });
+  const feat = singleAlbumOf("al-f2", "Olivia Rodrigo", "expectations", 2026, [{ id: "tr-1", title: "expectations", durationSec: 223, feat: ["Chappell Roan"] }]);
+  assert.equal(bothMatch(feat, "Olivia Rodrigo [FLAC]", oneFile("01 - Chappell Roan x Olivia Rodrigo - expectations.flac", 28_000_000)).title, true, "credited collaboration");
+  const duo = singleAlbumOf("al-d2", "Hall & Oates", "Rich Girl", 1977, [{ id: "tr-1", title: "Rich Girl", durationSec: 143 }]);
+  assert.deepEqual(bothMatch(duo, "Hall & Oates [FLAC]", oneFile("01 - Hall & Oates - Rich Girl.flac", 20_000_000)), { whole: true, title: true });
+  const va = singleAlbumOf("al-v2", "Various Artists", "Hits", 2026, [{ id: "tr-1", title: "expectations", durationSec: 223 }]);
+  va.tracks[0].artistName = "Various Artists";
+  assert.deepEqual(bothMatch(va, "Hits [FLAC]", oneFile("01 - Chappell Roan x Olivia Rodrigo - expectations.flac", 28_000_000)), { whole: true, title: true }, "Various Artists");
+  const unknown = singleAlbumOf("al-u2", "", "expectations", 2026, [{ id: "tr-1", title: "expectations", durationSec: 223 }]);
+  unknown.tracks[0].artistName = "";
+  assert.equal(bothMatch(unknown, "Hits [FLAC]", oneFile("01 - Chappell Roan x Olivia Rodrigo - expectations.flac", 28_000_000)).title, true, "unknown artist");
+});
+
+test("a lone 'version' word is carried by the title's own version word", () => {
+  for (const [title, note] of [["Song (Live)", "Live Version"], ["Song (Acoustic)", "Acoustic Version"], ["Song (Mono)", "Mono Version"]]) {
+    const album = singleAlbumOf("al-lv", "Some Band", title, 2020, [{ id: "tr-1", title, durationSec: 200 }]);
+    assert.equal(matchAlbumReleaseFiles(album, "Some Band [FLAC]", oneFile(`01 - Some Band - Song (${note}).flac`, 30_000_000), FLAC).matched, true, `${title} / ${note}`);
+  }
+  const plain = singleAlbumOf("al-pl", "Some Band", "Song", 2020, [{ id: "tr-1", title: "Song", durationSec: 200 }]);
+  for (const note of ["Wedding Version", "Radio Edit"]) {
+    assert.equal(matchAlbumReleaseFiles(plain, "Some Band [FLAC]", oneFile(`01 - Some Band - Song (${note}).flac`, 30_000_000), FLAC).matched, false, note);
+  }
+  const radio = singleAlbumOf("al-rd", "Some Band", "Song (Radio Edit)", 2020, [{ id: "tr-1", title: "Song (Radio Edit)", durationSec: 200 }]);
+  assert.equal(matchAlbumReleaseFiles(radio, "Some Band [FLAC]", oneFile("01 - Some Band - Song (Radio Edit).flac", 30_000_000), FLAC).matched, true, "requested radio edit");
+});
+
+test("a version word that most files of the release carry belongs to the release, not the track", () => {
+  const titles = ["Pennyroyal Tea", "Dumb", "Polly", "On a Plain", "Something in the Way", "Plateau", "Oh Me", "Lake of Fire"];
+  const live = singleAlbumOf("al-mtv", "Some Band", "MTV Unplugged in New York", 1994, titles.map((t, i) => ({ id: `tr-${i + 1}`, title: t, durationSec: 200 })));
+  live.releaseType = "album";
+  const files = titles.map((t, i) => ({ index: i, path: `${String(i + 1).padStart(2, "0")} - ${t} (Live).flac`, size: 30_000_000 }));
+  assert.equal(matchAlbumReleaseFiles(live, "Rel", files, FLAC).matched, true, "every file tagged (Live)");
+  // One tagged file among plain ones is still another version.
+  const mixed = files.map((f, i) => (i === 0 ? f : { ...f, path: f.path.replace(" (Live)", "") }));
+  assert.equal(Boolean(matchAlbumReleaseFiles(live, "Rel", mixed, FLAC).tracks["tr-1"]), false, "a lone (Live) file");
+});
+
+test("artists credited in the title text count as credited for the lead check", () => {
+  const album = singleAlbumOf("al-ti", "David Guetta", "Titanium (feat. Sia)", 2011, [{ id: "tr-1", title: "Titanium (feat. Sia)", durationSec: 245 }]);
+  assert.equal(matchAlbumReleaseFiles(album, "David Guetta [FLAC]", oneFile("01 - David Guetta & Sia - Titanium (2011 Remaster).flac", 30_000_000), FLAC).matched, true);
+  const other = singleAlbumOf("al-ti2", "David Guetta", "Titanium", 2011, [{ id: "tr-1", title: "Titanium", durationSec: 245 }]);
+  assert.equal(matchAlbumReleaseFiles(other, "David Guetta [FLAC]", oneFile("01 - David Guetta & Sia - Titanium (2011 Remaster).flac", 30_000_000), FLAC).matched, false, "not credited");
+});

@@ -47,7 +47,10 @@ import {
   isVariousArtistsName,
   isWrongVersionRelease,
   fileLeadCollaboration,
-  leadCollaborationNamesOthers,
+  leadCollaboration,
+  collaborationNamesOthers,
+  prepareCollaboration,
+  prepareLeadArtists,
   noteVersionWords,
   joinedArtistSpelling,
   normalizeText,
@@ -1316,7 +1319,7 @@ export function matchAlbumReleaseFiles(
       parsed,
       // Another version of the song, or another artist's: what the name says besides the title.
       noteWords: noteVersionWords(parsed.titleGuess, (q) => CATALOGUE_LABEL_RE.test(q)),
-      leadCollab: fileLeadCollaboration(parsed.rest, parsed.baseName),
+      leadCollab: ((c) => (c ? prepareCollaboration(c) : null))(fileLeadCollaboration(parsed.rest, parsed.baseName)),
       guessNorm,
       guessWords: tokenSetOfNormalized(guessNorm),
       cleanGuess,
@@ -1328,15 +1331,21 @@ export function matchAlbumReleaseFiles(
     };
   });
 
+  // A version word that most of the release's files carry belongs to the release ("(Live)" on every
+  // file of a live album the catalogue names without "live"), not to a track: it refuses nothing.
+  {
+    const counts = new Map<string, number>();
+    for (const pf of parsedFiles) for (const w of pf.noteWords) counts.set(w, (counts.get(w) || 0) + 1);
+    const releaseWide = new Set<string>();
+    for (const [w, n] of counts) if (n >= Math.max(3, Math.ceil(parsedFiles.length / 2))) releaseWide.add(w);
+    if (releaseWide.size > 0) for (const pf of parsedFiles) pf.noteWords = pf.noteWords.filter((w) => !releaseWide.has(w));
+  }
+
   const preparedTracks = album.tracks.map((tr) => {
     const cleanTitle = stripFeaturing(stripEditionSuffix(tr.title));
     const titleNorm = normalizeText(tr.title);
     const cleanTitleNorm = normalizeText(cleanTitle);
-    const trackArtist = String(tr.artistName || "").trim();
-    const leadArtists =
-      trackArtist !== "" && !isVariousArtistsName(trackArtist)
-        ? [trackArtist, ...(tr.featuredArtists || []), String(album.artistName || "").trim()].filter((x) => x && !isVariousArtistsName(x))
-        : [];
+    const leadArtists = prepareLeadArtists(creditedArtistsOf(album, tr));
     return {
       tr,
       // The version words this track may carry in a file's notes: its own and its album's.
@@ -1364,9 +1373,9 @@ export function matchAlbumReleaseFiles(
       // A file whose title notes carry a version word the track and its album do not ("(Wedding
       // Version)", "(JENNIE Remix)") is another version of the song, whatever its number and size
       // say; so is a file led by a collaboration of which the track's artist is only one name, when
-      // the catalogue credits no such collaboration. Same rule as the title matcher.
+      // the catalogue credits no such collaboration. The title matcher applies the same two rules.
       if (pf.noteWords.length > 0 && pf.noteWords.some((w) => !haveVersionWords.has(w))) continue;
-      if (pf.leadCollab && leadCollaborationNamesOthers(pf.leadCollab, leadArtists)) continue;
+      if (pf.leadCollab && collaborationNamesOthers(pf.leadCollab, leadArtists)) continue;
 
       // 1. Title similarity (primary signal, 0..0.55) with O(1) exact-match fast path.
       let titleSim: number;
@@ -1514,6 +1523,19 @@ function isAlbumPartOf(partKey: string, coreKey: string): boolean {
   return partKey.slice(coreKey.length + 1).split(" ").every((w) => ALBUM_SUFFIX_WORD_RE.test(w));
 }
 /** Notes of a catalogue title that name where the song comes from, not which recording it is. */
+/**
+ * The artists a track is credited to: its own, the featured ones (in the catalogue and in the title
+ * text, "Titanium (feat. Sia)") and the album's. Empty when the track's artist is unknown or
+ * "Various Artists": no lead is judged then.
+ */
+function creditedArtistsOf(album: CanonicalAlbum, tr: CanonicalAlbum["tracks"][number]): string[] {
+  const trackArtist = String(tr.artistName || "").trim();
+  if (trackArtist === "" || isVariousArtistsName(trackArtist)) return [];
+  return [trackArtist, ...(tr.featuredArtists || []), ...extractFeaturedFromTitle(tr.title), String(album.artistName || "").trim()].filter(
+    (a) => a && !isVariousArtistsName(a)
+  );
+}
+
 const CATALOGUE_LABEL_RE = /^(?:concert|album|single|studio|original|standard|lp) version$/;
 const SIZE_RATIO_LOSSLESS = { min: 0.25, max: 4.5 };
 /** A title of this many words or more is taken as specific enough to tolerate an unknown lead. */
@@ -1712,6 +1734,15 @@ export function matchTracksInRelease(
     }
     return e;
   };
+  const knownCache = new Map<number, ReturnType<typeof prepareLeadArtists>>();
+  const knownArtists = (ti: number) => {
+    let k = knownCache.get(ti);
+    if (!k) {
+      k = prepareLeadArtists(creditedArtistsOf(album, album.tracks[ti]));
+      knownCache.set(ti, k);
+    }
+    return k;
+  };
   const releaseTitleRuns = (): ReturnType<typeof fileTitleCandidates> => fileTitleCandidates(releaseNameAsTitle(releaseTitle));
   const hiRes = HI_RES_TITLE_RE.test(releaseTitle) || quality.tier === "flac24";
 
@@ -1748,12 +1779,17 @@ export function matchTracksInRelease(
       const sig = titleSignature(c.run);
       if (!sig) continue;
       const fileLabel = labelOf(c.run);
+      const collabNames = leadCollaboration(c.lead);
+      const leadCollab = collabNames ? prepareCollaboration(collabNames) : null;
       const take = (ti: number, exact: boolean) => {
         // The wanted title's catalogue label, forgiven: a file with another label is another version.
         const wanted = forgiving ? labelOf(album.tracks[ti].title) : "";
         if (wanted && fileLabel && fileLabel !== wanted) return;
         const lr = wanted && !fileLabel ? 1 : 0;
         const verdict = classifyLead(c.lead, expectedFor(ti));
+        // A lead that joins the artist to someone the catalogue does not credit ("Chappell Roan x
+        // Olivia Rodrigo - expectations") is another act's recording, whatever the title says.
+        if (leadCollab && collaborationNamesOthers(leadCollab, knownArtists(ti))) return;
         // Text in front of the title that is neither the artist nor the album means another
         // artist's song, unless the title is long enough to be nobody else's: classical files
         // lead with the composer ("Beethoven - Symphony No. 5 in C minor, Op. 67 - I. Allegro").
