@@ -5024,3 +5024,232 @@ test("a file's track number alone never refuses an exact title on a single or a 
   assert.equal(r.tracks[album.tracks[0].id], undefined, "Alpha Song is track 1, the file says 9: the same edition's numbering decides");
   assert.ok(r.tracks[album.tracks[4].id]);
 });
+
+// ---------------------------------------------------------------------------------------------
+// Cold start: a never-played track whose only source is on a slow source (Soulseek answers about 6 s
+// after a query is first sent) is found in time. The host's polling loop is simulated on a clock the
+// fake host advances by what each call blocks.
+// ---------------------------------------------------------------------------------------------
+
+type ColdAnswer = { candidates: SourceCandidate[]; incomplete?: boolean };
+
+function coldStartHost(opts: {
+  /** What the host answers for a query `ageMs` after it was FIRST sent (key: normalised query). */
+  answer: (query: string, ageMs: number) => ColdAnswer;
+  mb?: string;
+  isrc?: boolean;
+}) {
+  const album = albumOf("al-7001", "ADÉLA", "PRIMA", 2024, ["Nicole Kidman", ...trackTitles("Prima Song", 10, 2)], {}, 200);
+  const usenet: SourceCandidate = { title: "ADELA - PRIMA (2024) [FLAC]", indexer: "NZBgeek", nzbUrl: "https://nzb.test/prima", size: 300_000_000 };
+  const slsk: SourceCandidate = { title: "ADÉLA - Nicole Kidman [FLAC]", indexer: "SlskSource", size: 30_000_000, pluginRelease: { plugin: "community.slsksource", id: "nk" } };
+  const { env } = makeFakeHost();
+  let clock = 1_760_000_000_000;
+  env.now = () => clock;
+  const firstSent = new Map<string, number>();
+  const sends: Array<{ at: number; query: string; timeoutMs?: number; firstResults?: boolean }> = [];
+  const logs: string[] = [];
+  env.log = (...args: unknown[]) => { logs.push(`${args[0]} ${String(args[1])}`); };
+  let t0 = clock;
+  const hooks: { onSearch?: (q: SourceQuery) => void } = {};
+  env.sources.resolve = (q: SourceQuery) => {
+    if (q.kind === "indexer_search") {
+      const key = normalizeText(q.query || "");
+      if (!firstSent.has(key)) firstSent.set(key, clock);
+      sends.push({ at: clock - t0, query: q.query || "", timeoutMs: q.timeoutMs, firstResults: q.firstResults });
+      const ans = opts.answer(key, clock - firstSent.get(key)!);
+      const status = ans.incomplete ? "pending" : "answered";
+      const indexers = [{ indexerId: "nzb", status: "answered" }, { indexerId: "slsk", status }];
+      // A blocking ask waits for its first results (then a short settle) or its whole timeout.
+      const waits = q.firstResults ? (ans.candidates.length > 0 ? Math.min(q.settleMs ?? 300, q.timeoutMs ?? 300) : ans.incomplete ? q.timeoutMs ?? 2500 : 5) : Math.min(q.timeoutMs ?? 1, 5);
+      clock += waits;
+      hooks.onSearch?.(q);
+      return { candidates: ans.candidates, indexers, ...(ans.incomplete ? { pending: [{ indexerId: "slsk" }] } : {}) } as never;
+    }
+    if (q.kind === "release_files") {
+      clock += 50;
+      const c = q.candidate as SourceCandidate;
+      if (c.pluginRelease) return { candidates: [{ ...c, files: [{ index: 0, path: "ADÉLA - Nicole Kidman.flac", size: 30_000_000 }] }] };
+      return { candidates: [{ ...c, files: filesOf(["Other Artist - Unrelated/01 - Something Else.flac"], 30_000_000) }] };
+    }
+    if (q.kind === "usenet_check") return { candidates: [{ ...(q.candidate as SourceCandidate), usenetCheck: { available: true, checked: 8, missing: 0 } }] };
+    return { candidates: [] };
+  };
+  env.http.fetch = (req) => req.url.includes("musicbrainz.org/ws/2/recording") && opts.mb
+    ? { status: 200, body: opts.mb }
+    : { status: 404, body: "" };
+  const cache = new KVCache(env);
+  cache.set(`album_v2:${album.id}`, album, 600_000);
+  const settings = review3Settings();
+  const make = () => {
+    const c = new KVCache(env);
+    return new AlbumResolver(env, c, new MusicCatalog(env, c, new DeezerClient(env, c), new MusicBrainzClient(env, c), settings), settings);
+  };
+  const resolver = new AlbumResolver(env, cache, new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings), settings);
+  const item = trackItemFor(album, 0);
+  item.hints = { ...(item.hints || {}), trackArtistName: "ADÉLA", ...(opts.isrc === false ? {} : { isrc: "USABC2400001" }) };
+  /** The host's polling loop: ask, wait clamp(retryInMs, 250..2000), ask again, until an answer that is not pending or 18 s. */
+  const play = (r = resolver) => {
+    t0 = clock;
+    const calls: Array<{ at: number; tookMs: number; res: ReturnType<AlbumResolver["resolve"]> }> = [];
+    while (clock - t0 <= 18_000) {
+      const before = clock;
+      const res = r.resolve({ item });
+      calls.push({ at: before - t0, tookMs: clock - before, res });
+      if (!res.pending) break;
+      clock += Math.min(2000, Math.max(250, res.retryInMs ?? 250));
+    }
+    const last = calls[calls.length - 1];
+    return { calls, last, servedAtMs: last.res.sources.length > 0 ? last.at + last.tookMs : -1 };
+  };
+  return { album, item, usenet, slsk, env, cache, resolver, make, play, sends, logs, hooks, now: () => clock - t0, advance: (ms: number) => { clock += ms; } };
+}
+
+const albumQueryOf = "adela prima";
+const songQueryOf = normalizeText(trackQueryVariants("ADÉLA", "Nicole Kidman")[0]);
+
+test("cold start T1: a track found only by its song query on a source that answers 6 s after it is asked is served by 9 s, never refused before", () => {
+  const h = coldStartHost({
+    answer: (query, age) => {
+      if (query === albumQueryOf) return { candidates: [h.usenet], incomplete: age < 7000 };
+      if (query === songQueryOf) return age >= 6000 ? { candidates: [h.slsk] } : { candidates: [], incomplete: true };
+      return { candidates: [] };
+    },
+  });
+  const r = h.play();
+  assert.ok(r.servedAtMs >= 0, `not served: ${JSON.stringify(r.calls.map((c) => [c.at, c.res.pending, c.res.retryInMs, c.res.sources.length]))}\n${h.logs.join("\n")}`);
+  assert.ok(r.servedAtMs <= 9000, `served after ${r.servedAtMs} ms\n${h.sends.map((s) => `${s.at} ${s.query} t=${s.timeoutMs}`).join("\n")}`);
+  for (const c of r.calls.slice(0, -1)) {
+    assert.equal(c.res.pending, true, `a call at ${c.at} ms was not pending: ${JSON.stringify(c.res)}`);
+    assert.ok((c.res.retryInMs ?? 0) >= 250 && (c.res.retryInMs ?? 0) <= 500, `retry ${c.res.retryInMs} at ${c.at}`);
+  }
+  for (const c of r.calls) assert.ok(c.tookMs < 3500, `a call blocked ${c.tookMs} ms`);
+  // The song query is started in the first call, before the album's own query, without waiting for it.
+  assert.equal(h.sends[0].query, "ADELA Nicole Kidman");
+  assert.equal(h.sends[0].timeoutMs, 1);
+  assert.equal(h.sends[0].firstResults, undefined);
+  assert.equal(normalizeText(h.sends[1].query), albumQueryOf);
+  assert.ok(r.calls[0].at === 0 && h.sends[1].at < 100);
+  // Later asks of the song query only read it (short wait), and are not sent twice within a second.
+  const songSends = h.sends.filter((s) => normalizeText(s.query) === songQueryOf);
+  assert.ok(songSends.slice(1).every((s) => (s.timeoutMs ?? 0) <= 500), JSON.stringify(songSends));
+  for (let i = 1; i < songSends.length; i++) assert.ok(songSends[i].at - songSends[i - 1].at >= 700, JSON.stringify(songSends));
+  assert.ok(h.logs.some((l) => /^debug resolve: tr-\d+ kick-off song query "ADELA Nicole Kidman"/.test(l)), h.logs.join("\n"));
+  assert.ok(h.logs.some((l) => new RegExp(`^info resolve: ${h.item.id} served after \\d+ms via song-query$`).test(l)), h.logs.join("\n"));
+  assert.equal(r.last.res.sources[0].release?.candidate?.pluginRelease?.id, "nk");
+});
+
+test("cold start T2: a track only on another release of its recording is served by 12 s", () => {
+  const mb = JSON.stringify({ recordings: [{ "artist-credit": [{ name: "ADÉLA" }], releases: [
+    { title: "Ain't in LA / Nicole Kidman", status: "Official", "track-count": 2, "artist-credit": [{ name: "ADÉLA" }], "release-group": { "primary-type": "Single" } },
+  ] }] });
+  const recQuery = normalizeText("ADELA Aint in LA Nicole Kidman");
+  const h = coldStartHost({
+    mb,
+    answer: (query, age) => {
+      if (query === albumQueryOf) return { candidates: [h.usenet], incomplete: age < 3000 };
+      if (query === songQueryOf) return { candidates: [], incomplete: age < 2000 };
+      if (query === recQuery) return age >= 6000 ? { candidates: [h.slsk] } : { candidates: [], incomplete: true };
+      return { candidates: [] };
+    },
+  });
+  const r = h.play();
+  assert.ok(r.servedAtMs >= 0, `not served: ${JSON.stringify(r.calls.map((c) => [c.at, c.res.pending, c.res.sources.length]))}\n${h.logs.join("\n")}`);
+  assert.ok(r.servedAtMs <= 12_000, `served after ${r.servedAtMs} ms`);
+  for (const c of r.calls.slice(0, -1)) assert.equal(c.res.pending, true, `a call at ${c.at} ms was not pending: ${JSON.stringify(c.res)}`);
+  const recSend = h.sends.find((s) => normalizeText(s.query) === recQuery);
+  assert.ok(recSend && recSend.at <= 3000, `the other release's first query was sent at ${recSend?.at} ms`);
+  assert.ok(h.logs.some((l) => new RegExp(`^info resolve: ${h.item.id} served after \\d+ms via other-release$`).test(l)), h.logs.join("\n"));
+});
+
+test("cold start T3: nothing anywhere: every query completes empty, the plugin answers empty within 18 s and sends at most 24 distinct searches", () => {
+  const releases = ["Ain't in LA / Nicole Kidman", "Nicole Kidman EP", "Prima Deluxe", "Greatest Hits", "Fifth One"].map((title, i) => ({
+    title, status: "Official", "track-count": 2 + i, "artist-credit": [{ name: "ADÉLA" }], "release-group": { "primary-type": i === 0 ? "Single" : i === 1 ? "EP" : "Album" },
+  }));
+  const h = coldStartHost({
+    mb: JSON.stringify({ recordings: [{ "artist-credit": [{ name: "ADÉLA" }], releases }] }),
+    answer: () => ({ candidates: [] }),
+  });
+  const r = h.play();
+  assert.equal(r.last.res.pending, undefined, `still pending at ${r.last.at}: ${h.logs.join("\n")}`);
+  assert.equal(r.last.res.sources.length, 0);
+  assert.ok(r.last.at + r.last.tookMs <= 18_000, `ended at ${r.last.at + r.last.tookMs} ms`);
+  const distinct = new Set(h.sends.map((s) => s.query));
+  assert.ok(distinct.size <= 24, `${distinct.size} distinct searches`);
+  assert.ok(distinct.size >= 3, "it did look");
+});
+
+test("cold start T3b: a play that already made most of the host's 24 searches sends only what is left and still ends cleanly", () => {
+  const releases = ["Ain't in LA / Nicole Kidman", "Nicole Kidman EP", "Prima Deluxe", "Greatest Hits"].map((title, i) => ({
+    title, status: "Official", "track-count": 2 + i, "artist-credit": [{ name: "ADÉLA" }], "release-group": { "primary-type": i === 0 ? "Single" : i === 1 ? "EP" : "Album" },
+  }));
+  const h = coldStartHost({
+    mb: JSON.stringify({ recordings: [{ "artist-credit": [{ name: "ADÉLA" }], releases }] }),
+    answer: () => ({ candidates: [] }),
+  });
+  // The play has made 20 other distinct searches already (kept in the play's record).
+  h.cache.set(`play_v1:${h.item.id}`, {
+    first: 1_760_000_000_000, last: 1_760_000_000_000, kicked: false,
+    queries: Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`filler ${i}|3000,3010,3040`, { at: 1_760_000_000_000, done: true }])),
+  }, 60_000);
+  const r = h.play();
+  assert.equal(r.last.res.pending, undefined, `still pending at ${r.last.at}`);
+  assert.equal(r.last.res.sources.length, 0);
+  assert.ok(r.last.at + r.last.tookMs <= 18_000);
+  const distinct = new Set(h.sends.map((s) => s.query));
+  assert.ok(distinct.size <= 4, `${distinct.size} distinct searches went out, 4 were left: ${[...distinct].join(" | ")}`);
+  assert.ok(h.logs.some((l) => /not sent: 24 distinct searches already made/.test(l)), "the stop is logged");
+});
+
+test("cold start T4: a warm album (a record that serves the track) sends no kick-off search and answers in one call", () => {
+  const h = coldStartHost({ answer: () => ({ candidates: [] }) });
+  const own: SourceCandidate = { title: "ADELA - PRIMA (2024) [FLAC]", indexer: "NZBgeek", nzbUrl: "https://nzb.test/prima", size: 300_000_000 };
+  const rel = { ...verifiedFor(h.album, "warm", { all: true, kind: "usenet" }), candidate: own };
+  h.cache.set(albumCacheKey(h.album.id), { albumId: h.album.id, resolvedAt: 0, expiresAt: Date.now() + 3_600_000, exhausted: true, resumes: 3, probedRefs: [], releases: [rel] }, 3_600_000);
+  const r = h.play();
+  assert.equal(r.calls.length, 1, "one call");
+  assert.ok(r.last.res.sources.length > 0 && !r.last.res.pending);
+  assert.equal(h.sends.length, 0, `no search was sent: ${h.sends.map((s) => s.query).join(" | ")}`);
+});
+
+test("cold start T5: two overlapping resolve calls for the same track do not send the same query twice", () => {
+  const h = coldStartHost({ answer: () => ({ candidates: [] }) });
+  const other = h.make();
+  let nested: ReturnType<AlbumResolver["resolve"]> | null = null;
+  let fired = false;
+  h.hooks.onSearch = (q) => {
+    // While the album's own search is running on the host, the host sends a second call for the same track.
+    if (!fired && normalizeText(q.query || "") === albumQueryOf) {
+      fired = true;
+      h.advance(300);
+      nested = other.resolve({ item: h.item });
+    }
+  };
+  const first = h.resolver.resolve({ item: h.item });
+  assert.ok(fired && nested, "the second call ran inside the first");
+  assert.equal((nested as ReturnType<AlbumResolver["resolve"]> | null)?.pending, true, "the second call waits");
+  assert.equal((nested as ReturnType<AlbumResolver["resolve"]> | null)?.sources.length, 0);
+  assert.ok(first.pending || first.sources.length === 0);
+  const counts = new Map<string, number>();
+  for (const s of h.sends) counts.set(normalizeText(s.query), (counts.get(normalizeText(s.query)) || 0) + 1);
+  for (const [query, n] of counts) assert.equal(n, 1, `"${query}" was sent ${n} times: ${h.sends.map((s) => `${s.at} ${s.query}`).join(" | ")}`);
+});
+
+test("cold start T5b: a second call that arrives while a long blocking search is still running does not send it again", () => {
+  // The album's query waits its whole 2.5 s (nothing answered yet); the second call comes 1.5 s into it.
+  const h = coldStartHost({ answer: (query) => (query === albumQueryOf ? { candidates: [], incomplete: true } : { candidates: [] }) });
+  const other = h.make();
+  let nested: ReturnType<AlbumResolver["resolve"]> | null = null;
+  let fired = false;
+  h.hooks.onSearch = (q) => {
+    if (!fired && normalizeText(q.query || "") === albumQueryOf) {
+      fired = true;
+      h.advance(-1000); // the call is 1.5 s into its 2.5 s wait (the fake added the whole wait already)
+      nested = other.resolve({ item: h.item });
+      h.advance(1000);
+    }
+  };
+  h.resolver.resolve({ item: h.item });
+  assert.ok(fired && nested);
+  assert.equal((nested as ReturnType<AlbumResolver["resolve"]> | null)?.pending, true);
+  assert.equal(h.sends.filter((s) => normalizeText(s.query) === albumQueryOf).length, 1, h.sends.map((s) => `${s.at} ${s.query}`).join(" | "));
+});

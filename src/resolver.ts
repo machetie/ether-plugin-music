@@ -2818,7 +2818,8 @@ export class AlbumResolver {
     if (!step.done) {
       // A release whose search is still unfinished is waited for a while (a slow source answers
       // seconds after it is asked), then the next release is tried; this one is not remembered as a miss.
-      if ((step.unsettled || step.deferred) && this.env.now() - plan.startedAt >= RECORDING_RELEASE_WAIT_MS) {
+      // Only after a read that has just found it unfinished (a call that merely waited out the dedup guard has not looked).
+      if (step.unsettled && this.env.now() - plan.startedAt >= RECORDING_RELEASE_WAIT_MS) {
         unfinished = true;
         this.env.log("debug", `resolve-recording: ${recording} release ${plan.idx + 1} still unfinished after ${RECORDING_RELEASE_WAIT_MS}ms; trying the next`);
       } else {
