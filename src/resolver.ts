@@ -76,6 +76,27 @@ const SEARCH_DEDUP_WINDOW_MS = 5 * 60 * 1000;
  * call that arrives sooner does not send the same search twice.
  */
 const SEARCH_INFLIGHT_WAIT_MS = 800;
+/**
+ * The cadence of everything that is not a track play (the album job, concerts): the host answers a
+ * repeated identical query from the running search only during a play; elsewhere every ask is a new
+ * fan-out to all indexers, counted against a host-wide cap of detached searches. These keep the
+ * values the plugin had before the cold-start change.
+ */
+const SEARCH_INFLIGHT_WAIT_LEGACY_MS = 6_000;
+const INCOMPLETE_MEMO_REUSE_LEGACY_MS = 2500;
+const INCONCLUSIVE_RETRY_LEGACY_MS = 1500;
+const MAX_INCONCLUSIVE_SEARCHES_LEGACY = 8;
+/**
+ * No blocking step of a play's /resolve call (a search with a wait, a MusicBrainz fetch, an NZB
+ * listing, a usenet_check) starts unless its worst case ends before this many ms from the start
+ * of the call: the host kills a call at 5 s.
+ */
+const CALL_HARD_BUDGET_MS = 4300;
+const MB_LOOKUP_WORST_MS = 3500;
+const NZB_LISTING_WORST_MS = 3000;
+const USENET_CHECK_WORST_MS = 3000;
+const SLOW_LISTING_WORST_MS = 1500;
+const METADATA_FETCH_WORST_MS = 4000;
 const SEARCH_MEMO_MAX_CANDIDATES = 25;
 const RESOLVE_STEP_BUDGET_MS = 1400;
 /**
@@ -2174,6 +2195,10 @@ export class AlbumResolver {
   private playItemId = "";
   /** The clock at the start of this call: play bookkeeping uses it instead of reading the clock again. */
   private callAt = 0;
+  /** A track play's /resolve call: the fast cadence applies (see SEARCH_INFLIGHT_WAIT_LEGACY_MS for the rest). */
+  private fast = false;
+  /** A search was refused because the play used its 24: what it would have found is unknown, never a miss. */
+  private searchCapped = false;
   /** The play record has been written (a call that never needed it, such as a cache hit, writes nothing). */
   private playStored = false;
   /** "short": the first send of a song or other-release query waits briefly, and its variants are not all started at once. */
@@ -2192,8 +2217,7 @@ export class AlbumResolver {
    * for PLAY_GAP_MS, or is older than PLAY_MAX_MS is over: the next call starts a new one.
    */
   private beginPlay(itemId: string): void {
-    const now = this.env.now();
-    this.callAt = now;
+    const now = this.callAt;
     const rec = this.cache.get<PlayRecord>(playKey(itemId), { fresh: true });
     this.playItemId = itemId;
     this.playStored = false;
@@ -2213,6 +2237,11 @@ export class AlbumResolver {
     this.play = rec;
     this.playStored = true;
     this.cache.set(playKey(this.playItemId), rec, PLAY_MAX_MS);
+  }
+
+  /** Whether a blocking step of at most `worstMs` would not end before the call's hard budget (play calls only). */
+  private tooLateFor(worstMs: number): boolean {
+    return this.fast && this.env.now() - this.callAt + worstMs > CALL_HARD_BUDGET_MS;
   }
 
   /** Counts one more distinct search for this play; false when the host's cap would be passed. */
@@ -2263,6 +2292,9 @@ export class AlbumResolver {
     this.play = null;
     this.playItemId = "";
     this.sendMode = "block";
+    this.fast = false;
+    this.searchCapped = false;
+    this.callAt = this.env.now();
     if (!item || !item.id) return { sources: [] };
 
     if (item.level === "concert" || item.id.startsWith("co-")) {
@@ -2271,6 +2303,7 @@ export class AlbumResolver {
     const hints = (item.hints || {}) as Record<string, unknown>;
     if (!String(item.parentId || hints.albumId || "")) return this.resolveAlbumItem(req);
 
+    this.fast = true;
     this.beginPlay(item.id);
     return this.finishCall(item.id, this.resolveAlbumItem(req));
   }
@@ -2285,10 +2318,12 @@ export class AlbumResolver {
     const play = this.play;
     if (!play) return res;
     if (res.sources.length > 0) {
-      if (!play.served) {
+      // Said only for a play that had something to wait for (not for an answer from a cached record
+      // in its first call): the plugin's log keeps few lines.
+      if (!play.served && (this.playStored || play.first < this.callAt)) {
         const via = play.via || "album";
         this.env.log("info", `resolve: ${itemId} served after ${Math.max(0, this.env.now() - play.first)}ms via ${via}`);
-        if (this.playStored) this.mutatePlay((p) => { p.served = true; });
+        this.mutatePlay((p) => { p.served = true; });
       }
       return res;
     }
@@ -2614,9 +2649,9 @@ export class AlbumResolver {
    * runs; "nothing" only when every query is tried and the other releases are done.
    */
   private missOnAlbum(item: KindItem, excluded: Set<string>, albumId: string, emptyTtlSec: number, noMemory: boolean, ranSearchThisCall = false): KindResolveResponse {
-    const callStart = this.env.now();
     const pending = (retryInMs = PENDING_RETRY_MS): KindResolveResponse => ({ pending: true, retryInMs, sources: [] });
-    const budgetLeft = () => this.env.now() - callStart < CALL_SOFT_BUDGET_MS;
+    // Measured from the start of the whole call (the album search before this may have used most of it).
+    const budgetLeft = () => this.env.now() - this.callAt < CALL_SOFT_BUDGET_MS;
     const answered = (): KindResolveResponse | null => {
       const fresh = this.cache.get<CachedAlbumResolution>(albumCacheKey(albumId));
       const sources = fresh && !fresh.negative ? this.buildTrackSources(item, fresh.releases, excluded) : [];
@@ -2667,6 +2702,9 @@ export class AlbumResolver {
       } else {
         waiting = this.pendingTrackQueries(item, albumId).length > 0;
       }
+
+      // The play used its 24 searches: what was refused is unknown, not a miss. Nothing is remembered.
+      if (this.searchCapped) return { sources: [], ttlSec: INCOMPLETE_EMPTY_TTL_SEC };
 
       // The song's other releases: from the moment every song query is tried, or early (the slow
       // source answers seconds after it is asked, so waiting for the song queries first costs the play).
@@ -2783,6 +2821,11 @@ export class AlbumResolver {
     }
     let plan = this.cache.get<RecordingPlan>(recordingPlanKey(isrc));
     if (!plan) {
+      // The MusicBrainz fetch may take 3.5 s: it starts only in a call that has time for it.
+      if (this.cache.get(`mb:isrc:${isrc.toUpperCase()}`) === null && this.tooLateFor(MB_LOOKUP_WORST_MS)) {
+        this.logOnce(`rec_late:${isrc}`, `resolve-recording: ${recording} MusicBrainz lookup left for the next call (this one has used ${this.env.now() - this.callAt}ms)`);
+        return { pending: true, retryInMs: 250, sources: [] };
+      }
       const looked = this.catalog.recordingReleases(isrc);
       if (looked.status === "busy") {
         this.logOnce(`rec_busy:${isrc}`, `resolve-recording: ${recording} waits: MusicBrainz is busy`);
@@ -2822,6 +2865,7 @@ export class AlbumResolver {
     } finally {
       this.sendMode = prevMode;
     }
+    if (this.searchCapped) return { sources: [], ttlSec: INCOMPLETE_EMPTY_TTL_SEC };
     let unfinished = false;
     if (!step.done) {
       // A release whose search is still unfinished is waited for a while (a slow source answers
@@ -2934,6 +2978,9 @@ export class AlbumResolver {
     this.play = null;
     this.playItemId = "";
     this.sendMode = "block";
+    this.fast = false;
+    this.searchCapped = false;
+    this.callAt = this.env.now();
     if (!item) return { done: true, verifiedCount: 0 };
 
     const hints = (item.hints || {}) as Record<string, unknown>;
@@ -2996,36 +3043,55 @@ export class AlbumResolver {
       ageMs: Math.max(0, nowMs - (m.since ?? m.at)),
     });
     // An incomplete answer past its reuse window is searched again; it stays the fallback.
+    const fast = this.fast;
+    const reuseMs = fast ? INCOMPLETE_MEMO_REUSE_MS : INCOMPLETE_MEMO_REUSE_LEGACY_MS;
+    const inflightMs = fast ? SEARCH_INFLIGHT_WAIT_MS : SEARCH_INFLIGHT_WAIT_LEGACY_MS;
     let staleIncomplete: SearchQueryMemo | null = null;
     let since = nowMs;
+    let reAsk = false;
     if (memo) {
-      since = memo.since ?? memo.at;
       const age = nowMs - memo.at;
-      const busy = typeof memo.busyUntil === "number" && nowMs < memo.busyUntil;
+      const busy = fast && typeof memo.busyUntil === "number" && nowMs < memo.busyUntil;
       if (memo.status === "done") {
-        if (!memo.incomplete || age < INCOMPLETE_MEMO_REUSE_MS || busy) return answerOf(memo);
+        if (!memo.incomplete || age < reuseMs || busy) return answerOf(memo);
         staleIncomplete = memo;
-      } else if (age < SEARCH_INFLIGHT_WAIT_MS || busy) {
+        since = memo.since ?? memo.at;
+        reAsk = fast;
+      } else if (age < inflightMs || busy) {
         // Another call asked the host a moment ago: no second identical search.
         return { ...answerOf(memo), candidates: [], rawCount: 0, deferredInFlight: true, incomplete: true };
+      } else if (fast) {
+        // An unfinished one is asked again: the host holds what the slow sources delivered meanwhile.
+        since = memo.since ?? memo.at;
+        reAsk = true;
+      } else {
+        // The previous attempt never finished (a host timeout cut it off): search afresh.
+        this.cache.delete(memoKey);
       }
-      // An unfinished one is asked again: the host holds what the slow sources delivered meanwhile.
     }
-    // The host allows only so many distinct searches per play: one more would fail the whole resolve.
-    if (!this.registerPlaySearch(query, category)) {
-      this.env.log("debug", `indexer_search ${entityId} "${query}" not sent: ${MAX_SEARCHES_PER_PLAY} distinct searches already made for this play`);
-      return { candidates: [], rawCount: 0, fromCache: true, errored: false, deferredInFlight: false, elapsedMs: 0, incomplete: false, ageMs: 0, capped: true };
-    }
-
     // How long this ask may block: a query already sent is only read (the host answers from what it holds).
     let askTimeout = timeoutMs;
-    if (mode === "kick") askTimeout = KICKOFF_TIMEOUT_MS;
-    else if (memo) askTimeout = Math.min(timeoutMs, READ_TIMEOUT_MS);
-    else if (mode === "short") askTimeout = Math.min(timeoutMs, FIRST_SEND_TIMEOUT_MS);
-    const settleMs = mode === "short" || memo ? 100 : interactive ? 300 : 500;
+    if (fast) {
+      if (mode === "kick") askTimeout = KICKOFF_TIMEOUT_MS;
+      else if (reAsk) askTimeout = Math.min(timeoutMs, READ_TIMEOUT_MS);
+      else if (mode === "short") askTimeout = Math.min(timeoutMs, FIRST_SEND_TIMEOUT_MS);
+      // A wait that would not end before the call's hard budget is not started: the next call does it.
+      if (askTimeout > KICKOFF_TIMEOUT_MS && nowMs - this.callAt + askTimeout > CALL_HARD_BUDGET_MS) {
+        if (staleIncomplete) return answerOf(staleIncomplete);
+        return { ...(memo ? answerOf(memo) : { candidates: [], rawCount: 0, fromCache: true, errored: false, elapsedMs: 0, ageMs: 0 }), candidates: [], rawCount: 0, deferredInFlight: true, incomplete: true };
+      }
+    }
+    // The host allows only so many distinct searches per play: one more would fail the whole resolve.
+    // Nothing was searched: the answer is "unfinished" (never "found nothing"), so no miss is remembered from it.
+    if (!this.registerPlaySearch(query, category)) {
+      this.searchCapped = true;
+      this.env.log("debug", `indexer_search ${entityId} "${query}" not sent: ${MAX_SEARCHES_PER_PLAY} distinct searches already made for this play`);
+      return { candidates: [], rawCount: 0, fromCache: true, errored: false, deferredInFlight: false, elapsedMs: 0, incomplete: true, ageMs: 0, capped: true };
+    }
+    const settleMs = fast && (mode === "short" || reAsk) ? 100 : interactive ? 300 : 500;
 
     const reqAt = this.env.now();
-    const busyUntil = reqAt + askTimeout + 400;
+    const busyUntil = fast ? reqAt + askTimeout + 400 : undefined;
     if (staleIncomplete) {
       // Restart the reuse window before asking: a poll that arrives while this search runs
       // reuses the earlier answer instead of starting its own search.
@@ -3175,6 +3241,10 @@ export class AlbumResolver {
     if (!stage) {
       // Self-heal legacy KV bloat from <=0.2.4 installs before persisting stage/release entries.
       this.cache.sweepLegacyBloat(64);
+      // The provider fetch for an album not known yet may take 4 s: a call that has used time already leaves it to the next.
+      if (this.tooLateFor(METADATA_FETCH_WORST_MS) && !this.cache.get<CanonicalAlbum>(`album_v2:${albumId}`)) {
+        return { done: false, verifiedCount: 0, retryInMs: 250, deferred: true };
+      }
       const album = this.loadAlbumForResolve(albumId, item);
       if (this.albumLoadFailed) {
         // The provider did not answer: that says nothing about the album. Try again shortly
@@ -3199,6 +3269,10 @@ export class AlbumResolver {
         // Another worker is currently running the same album search; yield briefly without
         // firing a duplicate parallel search or caching a premature negative result.
         return { done: false, verifiedCount: 0, retryInMs: 350, deferred: true };
+      }
+      if (trackQuery && this.searchCapped && searched.rawCount === 0) {
+        // The query was never sent (the play's searches are used up): not tried, not a miss.
+        return { done: true, verifiedCount: 0 };
       }
       if (trackQuery) {
         // The song query found nothing new to list: the album's record stands as it was. One that
@@ -3279,12 +3353,12 @@ export class AlbumResolver {
       // Usenet release_files fetches an NZB over HTTP (1-3s), and unconfirmed Debrid probes
       // (Real-Debrid / AllDebrid / Debrid-Link) may invoke acquireOn (~0.5-1.5s); yield
       // cleanly if we already consumed part of the 5s route budget.
-      if (isUsenetCandidate(cand) && this.env.now() - startMs >= 900) {
+      if (isUsenetCandidate(cand) && (this.env.now() - startMs >= 900 || this.tooLateFor(NZB_LISTING_WORST_MS))) {
         if (this.enoughServing(stage, serving)) break;
         this.cache.set(albumStageKey(albumId), stage, STAGE_CACHE_TTL_MS);
         return { done: false, verifiedCount: 0 };
       }
-      if (!isUsenetCandidate(cand) && !cand.cached && this.env.now() - startMs >= 1500) {
+      if (!isUsenetCandidate(cand) && !cand.cached && (this.env.now() - startMs >= 1500 || this.tooLateFor(SLOW_LISTING_WORST_MS))) {
         if (this.enoughServing(stage, serving)) break;
         this.cache.set(albumStageKey(albumId), stage, STAGE_CACHE_TTL_MS);
         return { done: false, verifiedCount: 0 };
@@ -3352,6 +3426,17 @@ export class AlbumResolver {
    * without remembering a negative, so the next play searches afresh.
    */
   private inconclusive(entityId: string, unsettled = true): { done: boolean; verifiedCount: number; retryInMs?: number; inconclusive?: boolean; unsettled?: boolean } {
+    if (!this.fast) {
+      // Not a play: the plugin's earlier cadence, a try every 1.5 s, 8 of them.
+      const legacyKey = `search_retry:${entityId}`;
+      const tries = (this.cache.get<number>(legacyKey) || 0) + 1;
+      if (tries <= MAX_INCONCLUSIVE_SEARCHES_LEGACY) {
+        this.cache.set(legacyKey, tries, INCONCLUSIVE_WINDOW_MS);
+        return { done: false, verifiedCount: 0, retryInMs: INCONCLUSIVE_RETRY_LEGACY_MS };
+      }
+      this.env.log("info", `resolve: ${entityId} search still inconclusive after ${MAX_INCONCLUSIVE_SEARCHES_LEGACY} tries; not caching a negative`);
+      return { done: true, verifiedCount: 0, inconclusive: true };
+    }
     const key = `search_retry_v2:${entityId}`;
     const now = this.env.now();
     const rec = this.cache.get<{ n: number; first: number }>(key);
@@ -3685,6 +3770,11 @@ export class AlbumResolver {
         }
         break;
       }
+      if (res.capped) {
+        // Never sent: not "found nothing". The answer stays unfinished, nothing negative is stored from it.
+        incomplete = true;
+        break;
+      }
       lastAgeMs = res.ageMs;
       totalRawFromIndexer += res.rawCount;
       this.env.log(
@@ -3919,7 +4009,7 @@ export class AlbumResolver {
     const used = stage.usenetChecksUsed || 0;
     if (used >= MAX_USENET_CHECKS_PER_ALBUM) return "unknown";
     // Too late in this slice to fit inside Ether's 5 s deadline: check first thing next slice.
-    if (this.env.now() - startMs >= USENET_CHECK_START_CUTOFF_MS) return "defer";
+    if (this.env.now() - startMs >= USENET_CHECK_START_CUTOFF_MS || this.tooLateFor(USENET_CHECK_WORST_MS)) return "defer";
 
     stage.usenetChecksUsed = used + 1;
     try {

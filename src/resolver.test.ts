@@ -2610,11 +2610,16 @@ test("ranking a long result list stops when the slice is out of time instead of 
     size: 130_000_000,
   }));
   const { env } = makeFakeHost({
-    onResolve: (q) => (q.kind === "indexer_search" ? { candidates: many } : { candidates: [] }),
+    onResolve: (q) => {
+      // The engine turns slow once the album's own search has been sent (the song query before it is not what is measured).
+      if (q.kind === "indexer_search" && /discovery/i.test(q.query || "")) slow = true;
+      return q.kind === "indexer_search" ? { candidates: many } : { candidates: [] };
+    },
   });
   // A slow engine: every look at the clock is 120 ms later.
   let now = 1_760_000_000_000;
-  env.now = () => (now += 120);
+  let slow = false;
+  env.now = () => (slow ? (now += 120) : now);
   const logs: string[] = [];
   env.log = (_level, line) => { logs.push(line); };
   const cache = new KVCache(env);
@@ -5038,6 +5043,13 @@ function coldStartHost(opts: {
   answer: (query: string, ageMs: number) => ColdAnswer;
   mb?: string;
   isrc?: boolean;
+  /** How long the MusicBrainz fetch takes. */
+  mbMs?: number;
+  /** How long an NZB file listing takes, and whether the Usenet release holds the whole album. */
+  listMs?: number;
+  usenetServes?: boolean;
+  /** Extra time a search of this query blocks (a slow indexer). */
+  searchMs?: (query: string) => number;
 }) {
   const album = albumOf("al-7001", "ADÉLA", "PRIMA", 2024, ["Nicole Kidman", ...trackTitles("Prima Song", 10, 2)], {}, 200);
   const usenet: SourceCandidate = { title: "ADELA - PRIMA (2024) [FLAC]", indexer: "NZBgeek", nzbUrl: "https://nzb.test/prima", size: 300_000_000 };
@@ -5061,22 +5073,25 @@ function coldStartHost(opts: {
       const indexers = [{ indexerId: "nzb", status: "answered" }, { indexerId: "slsk", status }];
       // A blocking ask waits for its first results (then a short settle) or its whole timeout.
       const waits = q.firstResults ? (ans.candidates.length > 0 ? Math.min(q.settleMs ?? 300, q.timeoutMs ?? 300) : ans.incomplete ? q.timeoutMs ?? 2500 : 5) : Math.min(q.timeoutMs ?? 1, 5);
-      clock += waits;
+      clock += waits + (opts.searchMs?.(key) ?? 0);
       hooks.onSearch?.(q);
       return { candidates: ans.candidates, indexers, ...(ans.incomplete ? { pending: [{ indexerId: "slsk" }] } : {}) } as never;
     }
     if (q.kind === "release_files") {
-      clock += 50;
       const c = q.candidate as SourceCandidate;
+      clock += c.pluginRelease ? 50 : opts.listMs ?? 50;
       if (c.pluginRelease) return { candidates: [{ ...c, files: [{ index: 0, path: "ADÉLA - Nicole Kidman.flac", size: 30_000_000 }] }] };
+      if (opts.usenetServes) return { candidates: [{ ...c, files: filesOf(album.tracks.map((t, i) => `ADELA - PRIMA/${pad2(i + 1)} - ${t.title}.flac`)) }] };
       return { candidates: [{ ...c, files: filesOf(["Other Artist - Unrelated/01 - Something Else.flac"], 30_000_000) }] };
     }
     if (q.kind === "usenet_check") return { candidates: [{ ...(q.candidate as SourceCandidate), usenetCheck: { available: true, checked: 8, missing: 0 } }] };
     return { candidates: [] };
   };
-  env.http.fetch = (req) => req.url.includes("musicbrainz.org/ws/2/recording") && opts.mb
-    ? { status: 200, body: opts.mb }
-    : { status: 404, body: "" };
+  env.http.fetch = (req) => {
+    if (!req.url.includes("musicbrainz.org/ws/2/recording")) return { status: 404, body: "" };
+    clock += opts.mbMs ?? 0;
+    return opts.mb ? { status: 200, body: opts.mb } : { status: 404, body: "" };
+  };
   const cache = new KVCache(env);
   cache.set(`album_v2:${album.id}`, album, 600_000);
   const settings = review3Settings();
@@ -5209,6 +5224,7 @@ test("cold start T4: a warm album (a record that serves the track) sends no kick
   assert.equal(r.calls.length, 1, "one call");
   assert.ok(r.last.res.sources.length > 0 && !r.last.res.pending);
   assert.equal(h.sends.length, 0, `no search was sent: ${h.sends.map((s) => s.query).join(" | ")}`);
+  assert.ok(!h.logs.some((l) => /served after/.test(l)), `a warm hit logs nothing new: ${h.logs.join(" | ")}`);
 });
 
 test("cold start T5: two overlapping resolve calls for the same track do not send the same query twice", () => {
@@ -5252,4 +5268,120 @@ test("cold start T5b: a second call that arrives while a long blocking search is
   assert.ok(fired && nested);
   assert.equal((nested as ReturnType<AlbumResolver["resolve"]> | null)?.pending, true);
   assert.equal(h.sends.filter((s) => normalizeText(s.query) === albumQueryOf).length, 1, h.sends.map((s) => `${s.at} ${s.query}`).join(" | "));
+});
+
+test("cold start: no blocking step starts in a call that cannot finish it before 4.3 s (slow MusicBrainz, slow NZB listing)", () => {
+  // A slow MusicBrainz (3.5 s) after an album wait of 2.5 s: the lookup waits for the next call.
+  const mb = JSON.stringify({ recordings: [{ "artist-credit": [{ name: "ADÉLA" }], releases: [
+    { title: "Ain't in LA / Nicole Kidman", status: "Official", "track-count": 2, "artist-credit": [{ name: "ADÉLA" }], "release-group": { "primary-type": "Single" } },
+  ] }] });
+  const recQuery = normalizeText("ADELA Aint in LA Nicole Kidman");
+  const h = coldStartHost({
+    mb,
+    mbMs: 3500,
+    // The album's search is slow (1.9 s) and finds nothing, for good: the call has used 1.9 s when the song's other releases come up.
+    searchMs: (query) => (query === albumQueryOf ? 1900 : 0),
+    answer: (query, age) => {
+      if (query === albumQueryOf) return { candidates: [] };
+      if (query === songQueryOf) return { candidates: [], incomplete: age < 1000 };
+      if (query === recQuery) return age >= 6000 ? { candidates: [h.slsk] } : { candidates: [], incomplete: true };
+      return { candidates: [] };
+    },
+  });
+  const r = h.play();
+  for (const c of r.calls) assert.ok(c.tookMs < 4500, `a call at ${c.at} blocked ${c.tookMs} ms`);
+  assert.ok(r.servedAtMs >= 0 && r.servedAtMs <= 14_000, `served at ${r.servedAtMs}: ${JSON.stringify(r.calls.map((c) => [c.at, c.tookMs, c.res.pending]))}\n${h.logs.join("\n")}`);
+  for (const c of r.calls.slice(0, -1)) assert.equal(c.res.pending, true);
+
+  // A Usenet release whose NZB listing takes 3 s is not listed in a call that has used about 2 s already
+  // (the step that lists it is a later one in the call, so its own clock starts fresh).
+  const longTitle = "Nicole Kidman And The Long Walk Home From The Prima Sessions";
+  const variants = trackQueryVariants("ADÉLA", longTitle).map((q) => normalizeText(q));
+  assert.ok(variants.length >= 2, `needs two song queries: ${variants.join(" | ")}`);
+  const nzb: SourceCandidate = { title: "ADELA - Nicole Kidman (2024) [FLAC]", indexer: "NZBgeek", nzbUrl: "https://nzb.test/nk", size: 30_000_000 };
+  const g = coldStartHost({
+    listMs: 3000,
+    // The first song query is slow to answer each time it is asked, and never finishes within the play.
+    searchMs: (query) => (query === variants[0] ? 1500 : 0),
+    answer: (query) => {
+      if (query === variants[0]) return { candidates: [], incomplete: true };
+      if (query === variants[1]) return { candidates: [nzb] };
+      return { candidates: [] };
+    },
+  });
+  g.item.title = longTitle;
+  const r2 = g.play();
+  for (const c of r2.calls) assert.ok(c.tookMs < 4500, `a call at ${c.at} blocked ${c.tookMs} ms`);
+  assert.ok(g.sends.some((x) => normalizeText(x.query) === variants[1]), "the second song query was sent");
+});
+
+test("the album job (not a play) keeps the earlier cadence: same searches at the same times as before the cold-start change, no kick-off", () => {
+  // Outside a play the host answers a repeated query with a brand new fan-out to every indexer, so the
+  // job must not ask more often than it did: a search that stays unfinished is asked again after 6 s.
+  // The timeline below is what the version before the change (dddb4ca) sent for this exact script.
+  const album = albumOf("al-1", "Some Band", "Some Album", 2020, ["First Song", "Second Song"]);
+  const { env } = makeFakeHost();
+  let clock = 1_760_000_000_000;
+  env.now = () => clock;
+  const sent: string[] = [];
+  env.sources.resolve = (q: SourceQuery) => {
+    if (q.kind !== "indexer_search") return { candidates: [] };
+    sent.push(`${clock - 1_760_000_000_000} ${q.query}`);
+    clock += 100;
+    return { candidates: [], pending: [{ indexerId: "s" }], indexers: [{ indexerId: "n", status: "answered" }, { indexerId: "s", status: "pending" }] } as never;
+  };
+  const cache = new KVCache(env);
+  cache.set(`album_v2:${album.id}`, album, 600_000);
+  const settings = review3Settings();
+  const resolver = new AlbumResolver(env, cache, new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings), settings);
+  const item = trackItemFor(album, 0);
+  for (let i = 0; i < 25; i++) {
+    resolver.runAlbumResolveJob({ item });
+    clock += 500;
+  }
+  assert.deepEqual(sent, [
+    "0 Some Band Some Album",
+    "100 Some Band Some Album 2020",
+    "6200 Some Band Some Album",
+    "6300 Some Band Some Album 2020",
+    "12400 Some Band Some Album",
+    "12500 Some Band Some Album 2020",
+  ]);
+  assert.ok(!sent.some((l) => /first song/i.test(l)), "no song query is kicked off outside a play");
+});
+
+test("cold start: a search the play's cap refused is never remembered as a miss (no negative album, no recording miss, no tried mark)", () => {
+  const releases = ["Ain't in LA / Nicole Kidman", "Nicole Kidman EP"].map((title, i) => ({
+    title, status: "Official", "track-count": 2 + i, "artist-credit": [{ name: "ADÉLA" }], "release-group": { "primary-type": i === 0 ? "Single" : "EP" },
+  }));
+  const mb = JSON.stringify({ recordings: [{ "artist-credit": [{ name: "ADÉLA" }], releases }] });
+  const negatives = (h: { kvMapKeys: () => string[]; read: (k: string) => { negative?: boolean } | null }) =>
+    h.kvMapKeys().filter((k) => k.startsWith("alb_rel_v17:") && h.read(k)?.negative);
+  for (const used of [24, 22]) {
+    const h = coldStartHost({ mb, answer: () => ({ candidates: [] }) });
+    h.cache.set(`play_v1:${h.item.id}`, {
+      first: 1_760_000_000_000, last: 1_760_000_000_000, kicked: false,
+      queries: Object.fromEntries(Array.from({ length: used }, (_, i) => [`filler ${i}|3000,3010,3040`, { at: 1_760_000_000_000, done: true }])),
+    }, 60_000);
+    const r = h.play();
+    assert.equal(r.last.res.sources.length, 0);
+    assert.equal(r.last.res.pending, undefined, `ended: ${JSON.stringify(r.last.res)}`);
+    assert.ok((r.last.res.ttlSec ?? 999) <= 30, `an unfinished answer's short ttl, got ${r.last.res.ttlSec}`);
+    const keys = [...(h.env.kv.list("") as string[])];
+    const read = (k: string) => {
+      const raw = h.env.kv.get(k);
+      return raw ? ((JSON.parse(raw) as { v: { negative?: boolean } }).v) : null;
+    };
+    const neg = negatives({ kvMapKeys: () => keys, read });
+    if (used === 24) {
+      assert.deepEqual(keys.filter((k) => k.startsWith("alb_rel_v17:")), [], "nothing was searched, nothing is concluded");
+    } else {
+      // Two searches were left (the kick-off and the album's): the album answered, complete and empty, which is a real verdict.
+      assert.ok(!keys.some((k) => k.startsWith("alb_rel_v17:rec-")), `no recording record: ${keys.join(" ")}`);
+      assert.deepEqual(neg.filter((k) => k.startsWith("alb_rel_v17:rec-")), []);
+    }
+    const state = h.cache.get<{ tried: string[]; attempts: Record<string, number> }>(`trk_q_v2:${h.album.id}:${h.item.id}`);
+    assert.ok(!(state?.tried || []).includes("ADELA Nicole Kidman") || used === 22, `a query that was never sent is not marked tried: ${JSON.stringify(state)}`);
+    assert.ok(!h.logs.some((l) => /remembered/.test(l)) || used === 22);
+  }
 });
