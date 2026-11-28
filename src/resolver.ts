@@ -1332,18 +1332,6 @@ export function matchAlbumReleaseFiles(
     };
   });
 
-  // A live-type word that most of the release's files carry belongs to the release ("(Live)" on every
-  // file of a live album the catalogue names without "live"), not to a track: it refuses nothing. Any
-  // other version word (remix, karaoke, sped up...) refuses however many files carry it: a pack of
-  // them is a pack of other versions.
-  {
-    const counts = new Map<string, number>();
-    for (const pf of parsedFiles) for (const w of pf.noteWords) counts.set(w, (counts.get(w) || 0) + 1);
-    const releaseWide = new Set<string>();
-    for (const [w, n] of counts) if (LIVE_TYPE_VERSION_WORDS.has(w) && n >= Math.max(3, Math.ceil(parsedFiles.length / 2))) releaseWide.add(w);
-    if (releaseWide.size > 0) for (const pf of parsedFiles) pf.noteWords = pf.noteWords.filter((w) => !releaseWide.has(w));
-  }
-
   const preparedTracks = album.tracks.map((tr) => {
     const cleanTitle = stripFeaturing(stripEditionSuffix(tr.title));
     const titleNorm = normalizeText(tr.title);
@@ -1351,8 +1339,8 @@ export function matchAlbumReleaseFiles(
     const leadArtists = prepareLeadArtists(creditedArtistsOf(album, tr));
     return {
       tr,
-      // The version words this track may carry in a file's notes: its own and its album's.
-      haveVersionWords: new Set([...versionWordsOf(tr.title), ...versionWordsOf(album.title)]),
+      // The version words this track may carry in a file's notes: its own and its album's (live-type words count as one family).
+      haveVersionWords: haveVersionWordsOf(tr.title, album.title),
       leadArtists,
       titleNorm,
       titleWords: tokenSetOfNormalized(titleNorm),
@@ -1531,6 +1519,14 @@ function isAlbumPartOf(partKey: string, coreKey: string): boolean {
  * text, "Titanium (feat. Sia)") and the album's. Empty when the track's artist is unknown or
  * "Various Artists": no lead is judged then.
  */
+function haveVersionWordsOf(trackTitle: string, albumTitle: string): Set<string> {
+  const have = new Set([...versionWordsOf(trackTitle), ...versionWordsOf(albumTitle)]);
+  // "Live", "Unplugged", "Concert" and "Tour" name one kind of recording: "MTV Unplugged in New York"
+  // carries files tagged "(Live)", and a studio title carries none of them.
+  if (Array.from(LIVE_TYPE_VERSION_WORDS).some((w) => have.has(w))) for (const w of LIVE_TYPE_VERSION_WORDS) have.add(w);
+  return have;
+}
+
 function creditedArtistsOf(album: CanonicalAlbum, tr: CanonicalAlbum["tracks"][number]): string[] {
   const trackArtist = String(tr.artistName || "").trim();
   if (trackArtist === "" || isVariousArtistsName(trackArtist)) return [];

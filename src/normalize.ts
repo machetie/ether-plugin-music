@@ -1149,7 +1149,7 @@ export function fileLeadCollaboration(rest: string, baseName = ""): string[] | n
   return null;
 }
 
-/** The version words that name a live performance: the only ones a whole release may carry. */
+/** The version words that name a live performance: one family, any of them carries the others. */
 export const LIVE_TYPE_VERSION_WORDS: ReadonlySet<string> = new Set(["live", "unplugged", "concert", "tour"]);
 
 /** Words of a name, prepared once for the comparisons of a collaboration check. */

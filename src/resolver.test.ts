@@ -5868,15 +5868,25 @@ test("a lone 'version' word is carried by the title's own version word", () => {
   assert.equal(matchAlbumReleaseFiles(radio, "Some Band [FLAC]", oneFile("01 - Some Band - Song (Radio Edit).flac", 30_000_000), FLAC).matched, true, "requested radio edit");
 });
 
-test("a version word that most files of the release carry belongs to the release, not the track", () => {
+test("live-type words are one family: a live-type word in the album or track title carries a '(Live)' tag, a studio title carries none", () => {
   const titles = ["Pennyroyal Tea", "Dumb", "Polly", "On a Plain", "Something in the Way", "Plateau", "Oh Me", "Lake of Fire"];
-  const live = singleAlbumOf("al-mtv", "Some Band", "MTV Unplugged in New York", 1994, titles.map((t, i) => ({ id: `tr-${i + 1}`, title: t, durationSec: 200 })));
-  live.releaseType = "album";
+  const tracks = titles.map((t, i) => ({ id: `tr-${i + 1}`, title: t, durationSec: 200 }));
   const files = titles.map((t, i) => ({ index: i, path: `${String(i + 1).padStart(2, "0")} - ${t} (Live).flac`, size: 30_000_000 }));
-  assert.equal(matchAlbumReleaseFiles(live, "Rel", files, FLAC).matched, true, "every file tagged (Live)");
-  // One tagged file among plain ones is still another version.
-  const mixed = files.map((f, i) => (i === 0 ? f : { ...f, path: f.path.replace(" (Live)", "") }));
-  assert.equal(Boolean(matchAlbumReleaseFiles(live, "Rel", mixed, FLAC).tracks["tr-1"]), false, "a lone (Live) file");
+  for (const name of ["MTV Unplugged in New York", "Live at Wembley"]) {
+    const live = singleAlbumOf("al-live", "Some Band", name, 1994, tracks);
+    live.releaseType = "album";
+    assert.equal(matchAlbumReleaseFiles(live, "Rel", files, FLAC).matched, true, name);
+  }
+  const studio = singleAlbumOf("al-studio", "Some Band", "Plain Album", 1994, tracks);
+  studio.releaseType = "album";
+  assert.equal(matchAlbumReleaseFiles(studio, "Rel", files, FLAC).matched, false, "a full (Live) pack on a studio album");
+  // Accepted cost: a live album whose title has no live-type word is refused in the fallback.
+  const alive = singleAlbumOf("al-alive", "Some Band", "Alive 2007", 2007, tracks);
+  alive.releaseType = "album";
+  assert.equal(matchAlbumReleaseFiles(alive, "Rel", files, FLAC).matched, false, "Alive 2007");
+  // A track title with the word carries it for that track.
+  const one = singleAlbumOf("al-one", "Some Band", "Plain Album", 1994, [{ id: "tr-1", title: "Song (Live)", durationSec: 200 }]);
+  assert.equal(matchAlbumReleaseFiles(one, "Rel", oneFile("01 - Song (Unplugged).flac"), FLAC).matched, true, "family within the track title");
 });
 
 test("artists credited in the title text count as credited for the lead check", () => {
@@ -5902,7 +5912,7 @@ test("an '&' lead is no mashup: real collaborations credited to one name map in 
   assert.equal(bothMatch(album, "Rel", oneFile("01 - Chappell Roan & Olivia Rodrigo - expectations (original_mix).flac", 28_000_000)).whole, false);
 });
 
-test("only live-type words are a property of a whole release: a pack of other versions is refused", () => {
+test("a pack of other versions is refused however many files carry the note", () => {
   const titles = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel"];
   const album = singleAlbumOf("al-pack", "Some Band", "Plain Album", 2020, titles.map((t, i) => ({ id: `tr-${i + 1}`, title: t, durationSec: 200 })));
   album.releaseType = "album";
@@ -5916,6 +5926,5 @@ test("only live-type words are a property of a whole release: a pack of other ve
   }
   const ep = singleAlbumOf("al-ep", "Some Band", "Plain EP", 2020, titles.slice(0, 3).map((t, i) => ({ id: `tr-${i + 1}`, title: t, durationSec: 200 })));
   assert.equal(matchAlbumReleaseFiles(ep, "Rel", packFiles("Remix").slice(0, 3), FLAC).matched, false, "3-remix EP");
-  // Live-type words keep their release-wide exemption (the MTV Unplugged case above).
-  assert.equal(matchAlbumReleaseFiles(album, "Rel", packFiles("Live"), FLAC).matched, true, "live pack");
+  assert.equal(matchAlbumReleaseFiles(album, "Rel", packFiles("Live"), FLAC).matched, false, "live pack on a studio album");
 });
