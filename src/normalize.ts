@@ -842,7 +842,7 @@ export function isVariousArtistsName(name: string): boolean {
 // "with Y", "From Z") that holds one of them is no credit: "(feat. Drake Remix)", "(With
 // Orchestra)", "(From Live at Wembley)".
 const VERSION_WORD_RE =
-  /\b(?:live|remix(?:es|ed)?|rmx|mix(?:es|ed)?|edits?|demos?|acoustic|instrumental|karaoke|version|versions|ver|sessions?|orchestra|orchestral|mono|stereo|unplugged|cover|rework(?:ed)?|bootleg|extended|radio|club|dub|cappella|acapella|piano|strings|stripped|alternate|alternative|alt|take|rehearsal|concert|tour)\b/;
+  /\b(?:live|remix(?:es|ed)?|rmx|mix(?:es|ed)?|edits?|demos?|acoustic|instrumental|karaoke|version|versions|ver|sessions?|orchestra|orchestral|mono|stereo|unplugged|cover|rework(?:ed)?|bootleg|extended|radio|club|dub|cappella|acapella|piano|strings|stripped|alternate|alternative|alt|take|rehearsal|concert|tour|mashup|flip|sped|slowed|nightcore)\b/;
 
 /** The words of a text that name another version of a song ("live", "remix", "demo"...), normalized. */
 export function versionWordsOf(text: string): string[] {
@@ -1098,3 +1098,61 @@ export function classifyLead(lead: string[], exp: ExpectedLead): LeadVerdict {
   return named ? "named" : "neutral";
 }
 
+/**
+ * The version words that the trailing notes of a FILE's title carry ("(Wedding Version)" gives
+ * "version", "(JENNIE Remix)" gives "remix"). Credits and remaster/edition marks are no notes
+ * (titleSignature drops them); `ignore` names notes that are no mark of a recording (catalogue
+ * labels such as "Album Version"). Computed once per file: a track "has" the file's version when
+ * its own title or its album's title carries every one of these words.
+ */
+export function noteVersionWords(fileTitle: string, ignore?: (note: string) => boolean): string[] {
+  const sig = titleSignature(fileTitle);
+  if (!sig || sig.quals.length === 0) return [];
+  const out: string[] = [];
+  for (const q of sig.quals) {
+    if (ignore && ignore(q)) continue;
+    for (const w of versionWordsOf(q)) if (!out.includes(w)) out.push(w);
+  }
+  return out;
+}
+
+const COLLAB_JOINER_RE = /\s+(?:x|\u00d7|vs\.?|versus|&)\s+/i;
+const NUMBER_SEGMENT_RE = /^(?:\d{1,3}|(?:cd|disc|disk|d|track|tr|trk|no|side)\s*\d{1,3})$/i;
+
+/**
+ * The artists a file name leads with when it names several joined by "x", "vs" or "&" ("Chappell
+ * Roan x Olivia Rodrigo - expectations"); null when the name leads with no such collaboration.
+ * Only the segment in front of a title counts: a lone "Rock & Roll.flac" leads with nothing.
+ */
+export function fileLeadCollaboration(rest: string, baseName = ""): string[] | null {
+  for (const c of fileTitleCandidates(rest, baseName)) {
+    for (const seg of c.lead) {
+      if (NUMBER_SEGMENT_RE.test(seg.trim())) continue;
+      const parts = seg.split(COLLAB_JOINER_RE).map((x) => x.trim()).filter(Boolean);
+      return parts.length >= 2 ? parts : null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Whether a collaboration lead names someone besides the expected artists while naming one of
+ * them: the requested artist is only one of several leads and the catalogue credits no such
+ * collaboration. Every part that is an expected artist (its words in the part or the part's words
+ * in the artist: "Daryl Hall" for "Hall"), or the whole lead equal to one expected artist
+ * ("Simon & Garfunkel", "Hall & Oates"), is no other. With no artist known nothing is judged.
+ */
+export function leadCollaborationNamesOthers(parts: string[], artists: string[]): boolean {
+  const known = artists.map((a) => leadTokens(a)).filter((t) => t.length > 0);
+  if (known.length === 0) return false;
+  const whole = new Set(leadTokens(parts.join(" ")));
+  if (known.some((t) => t.length === whole.size && t.every((w) => whole.has(w)))) return false;
+  let named = false;
+  let other = false;
+  for (const part of parts) {
+    const toks = leadTokens(part);
+    if (known.some((t) => tokensCompatible(toks, t))) named = true;
+    else other = true;
+  }
+  return named && other;
+}

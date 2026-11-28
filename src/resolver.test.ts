@@ -1828,20 +1828,20 @@ test("0.2.5: KVCache auto-evicts low-priority dz:* entries on quota_exceeded and
     sources: { resolve: () => ({ candidates: [] }) },
   };
 
-  // Fill store to quota with legacy & bulky dz:* entries + 1 protected alb_rel_v17 key.
+  // Fill store to quota with legacy & bulky dz:* entries + 1 protected alb_rel_v18 key.
   store.set("alb_rel_v5:al-1", JSON.stringify({ v: {}, e: now + 60_000 }));
   store.set("dz:album:123", JSON.stringify({ v: { big: "x".repeat(500) }, e: now + 60_000 }));
   store.set("dz:artist:27:albums:p:0:100", JSON.stringify({ v: { data: [] }, e: now + 60_000 }));
   store.set("dz:search:ar:daft:8", JSON.stringify({ v: { data: [] }, e: now + 60_000 }));
-  store.set("alb_rel_v17:al-keep", JSON.stringify({ v: { keep: true }, e: now + 60_000 }));
+  store.set("alb_rel_v18:al-keep", JSON.stringify({ v: { keep: true }, e: now + 60_000 }));
 
   const cache = new KVCache(env);
-  // 1. Writing a new alb_rel_v17 key while at quota must auto-evict low-priority bloat and succeed!
-  cache.set("alb_rel_v17:al-new", { ok: true }, 60_000);
-  assert.ok(store.has("alb_rel_v17:al-new"), "new alb_rel_v17 write must succeed after quota auto-eviction");
-  assert.ok(store.has("alb_rel_v17:al-keep"), "existing alb_rel_v17 entry must be preserved");
+  // 1. Writing a new alb_rel_v18 key while at quota must auto-evict low-priority bloat and succeed!
+  cache.set("alb_rel_v18:al-new", { ok: true }, 60_000);
+  assert.ok(store.has("alb_rel_v18:al-new"), "new alb_rel_v18 write must succeed after quota auto-eviction");
+  assert.ok(store.has("alb_rel_v18:al-keep"), "existing alb_rel_v18 entry must be preserved");
 
-  // 2. sweepLegacyBloat cleans remaining legacy prefixes + bulky dz:* keys while keeping album_v2 & alb_rel_v17.
+  // 2. sweepLegacyBloat cleans remaining legacy prefixes + bulky dz:* keys while keeping album_v2 & alb_rel_v18.
   maxKeys = 50;
   store.set("album_meta:al-old", JSON.stringify({ v: {}, e: now + 60_000 }));
   store.set("alb_stage_v4:al-old", JSON.stringify({ v: {}, e: now + 60_000 }));
@@ -1858,8 +1858,8 @@ test("0.2.5: KVCache auto-evicts low-priority dz:* entries on quota_exceeded and
   assert.equal(store.has("dz:album:999"), false);
   assert.equal(store.has("dz:artist:27:albums:p:100:100"), false);
   assert.equal(store.has("album_v2:al-keep"), true);
-  assert.equal(store.has("alb_rel_v17:al-keep"), true);
-  assert.equal(store.has("alb_rel_v17:al-new"), true);
+  assert.equal(store.has("alb_rel_v18:al-keep"), true);
+  assert.equal(store.has("alb_rel_v18:al-new"), true);
 });
 
 test("0.2.6: stops at the first query that yields a well-matched release and skips strictly narrower variants on 0 results", () => {
@@ -5398,7 +5398,7 @@ coldTest("cold start: a search the play's cap refused is never remembered as a m
   }));
   const mb = JSON.stringify({ recordings: [{ "artist-credit": [{ name: "ADÉLA" }], releases }] });
   const negatives = (h: { kvMapKeys: () => string[]; read: (k: string) => { negative?: boolean } | null }) =>
-    h.kvMapKeys().filter((k) => k.startsWith("alb_rel_v17:") && h.read(k)?.negative);
+    h.kvMapKeys().filter((k) => k.startsWith("alb_rel_v18:") && h.read(k)?.negative);
   for (const used of [24, 22]) {
     const h = coldStartHost({ mb, answer: () => ({ candidates: [] }) });
     h.cache.set(`play_v1:${h.item.id}`, {
@@ -5416,11 +5416,11 @@ coldTest("cold start: a search the play's cap refused is never remembered as a m
     };
     const neg = negatives({ kvMapKeys: () => keys, read });
     if (used === 24) {
-      assert.deepEqual(keys.filter((k) => k.startsWith("alb_rel_v17:")), [], "nothing was searched, nothing is concluded");
+      assert.deepEqual(keys.filter((k) => k.startsWith("alb_rel_v18:")), [], "nothing was searched, nothing is concluded");
     } else {
       // Two searches were left (the kick-off and the album's): the album answered, complete and empty, which is a real verdict.
-      assert.ok(!keys.some((k) => k.startsWith("alb_rel_v17:rec-")), `no recording record: ${keys.join(" ")}`);
-      assert.deepEqual(neg.filter((k) => k.startsWith("alb_rel_v17:rec-")), []);
+      assert.ok(!keys.some((k) => k.startsWith("alb_rel_v18:rec-")), `no recording record: ${keys.join(" ")}`);
+      assert.deepEqual(neg.filter((k) => k.startsWith("alb_rel_v18:rec-")), []);
     }
     const state = h.cache.get<{ tried: string[]; attempts: Record<string, number> }>(`trk_q_v2:${h.album.id}:${h.item.id}`);
     assert.ok(!(state?.tried || []).includes("ADELA Nicole Kidman") || used === 22, `a query that was never sent is not marked tried: ${JSON.stringify(state)}`);
@@ -5451,11 +5451,11 @@ function fillStoreAtQuota(store: Map<string, string>, now: number, total = 10_00
   const add = (prefix: string, n: number) => { for (let i = 0; i < n; i++) put(`${prefix}${i}`); };
   for (const [v, n] of [[6, 6], [7, 4], [8, 13], [11, 69], [12, 35], [14, 62], [15, 63], [16, 60]]) add(`alb_rel_v${v}:al-`, n);
   add("trk_q_v1:al-", 25);
-  add("alb_rel_v17:al-", 28);
+  add("alb_rel_v18:al-", 28);
   add("trk_q_v2:al-", 10);
   add("search_retry:al-", 20);
   add("sq_v1:al-", 40);
-  add("alb_stage_v10:al-", 3);
+  add("alb_stage_v11:al-", 3);
   add("play_v1:tr-", 5);
   add("served_v1:tr-", 5);
   add("dz:search:x", 15);
@@ -5589,7 +5589,7 @@ coldTest("cold start: a lone Soulseek single among four candidates is not held p
 
 function fillStoreNoDead(store: Map<string, string>, now: number): void {
   const put = (k: string) => store.set(k, JSON.stringify({ v: { k }, exp: now + 24 * 3_600_000 }));
-  for (let i = 0; i < 28; i++) put(`alb_rel_v17:al-${i}`);
+  for (let i = 0; i < 28; i++) put(`alb_rel_v18:al-${i}`);
   for (let i = 0; i < 20; i++) put(`sq_v1:al-${i}`);
   for (const k of ["rl:deezer:win", "kv:bloat_swept:v1"]) put(k);
   for (let i = 0; store.size < 10_000; i++) put(`album_v2:al-${100_000 + ((i * 7919) % 900_000)}`);
@@ -5702,4 +5702,125 @@ coldTest("cold start: a 4 s metadata fetch, a 3.5 s MusicBrainz fetch and a debr
   assert.ok(r.calls.some((c) => c.seq.includes("deezer")) && r.calls.some((c) => c.seq.includes("mb")), "the metadata fetch and the MusicBrainz fetch happened");
   assert.ok(r.servedAtMs >= 0, `the play completes: ${JSON.stringify(r.calls.map((c) => [c.at, c.tookMs, c.seq.join("+"), c.res.pending]))}`);
   console.log(`FETCHES served at ${r.servedAtMs} ms in ${r.calls.length} calls`);
+});
+
+
+// ---- wrong version picked (2026-11-28): the whole-album fallback took a near-miss title on the strength of the track number ----
+function singleAlbumOf(id: string, artist: string, title: string, year: number, tracks: Array<{ id: string; title: string; durationSec: number; feat?: string[] }>): CanonicalAlbum {
+  return {
+    id, deezerAlbumId: 1, artistId: "ar-1", deezerArtistId: 1, artistName: artist, title, releaseDate: `${year}-01-01`, year, releaseType: "single",
+    genres: [], label: "", fans: 0, durationSec: tracks.reduce((a, t) => a + t.durationSec, 0), trackCount: tracks.length, discCount: 1, coverXL: "", coverBig: "", curation: [],
+    tracks: tracks.map((t, i) => ({ id: t.id, deezerTrackId: i + 1, title: t.title, disc: 1, trackNumber: i + 1, durationSec: t.durationSec, explicit: false, artistName: artist, featuredArtists: t.feat })),
+  };
+}
+const wrongVersionCases = [
+  {
+    name: "Ordinary / Wedding Version",
+    album: singleAlbumOf("al-705691371", "Alex Warren", "Ordinary", 2025, [{ id: "tr-1", title: "Ordinary", durationSec: 186 }]),
+    release: "Alex Warren-Ordinary (Wedding Version)-(075679615237)-SINGLE-16BIT-WEB-FLAC-2025-7SH",
+    files: [{ index: 0, path: "01-alex_warren-ordinary_(wedding_version).flac", size: 21_537_332 }],
+    wanted: "tr-1",
+  },
+  {
+    name: "Dracula (with JENNIE) / JENNIE Remix",
+    album: singleAlbumOf("al-910510411", "Tame Impala", "Dracula (with JENNIE)", 2026, [
+      { id: "tr-1", title: "Dracula (with JENNIE)", durationSec: 209, feat: ["JENNIE"] },
+      { id: "tr-2", title: "Dracula", durationSec: 205 },
+    ]),
+    release: "Tame Impala [FLAC]",
+    files: [
+      { index: 0, path: "1. Tame Impala - Dracula (JENNIE Remix).flac", size: 69_901_053 },
+      { index: 1, path: "2. Tame Impala - Dracula.flac", size: 73_171_471 },
+    ],
+    wanted: "tr-1",
+  },
+  {
+    name: "expectations / Chappell Roan x Olivia Rodrigo (Original Mix)",
+    album: singleAlbumOf("al-1121904292", "Olivia Rodrigo", "expectations", 2026, [
+      { id: "tr-1", title: "expectations", durationSec: 223 },
+      { id: "tr-2", title: "expectations", durationSec: 221 },
+    ]),
+    release: "Chappell Roan x Olivia Rodrigo-ExpEctations-(00881061725206)-16BIT-WEB-FLAC-2026-1TZNH",
+    files: [
+      { index: 0, path: "01-chappell_roan_x_olivia_rodrigo-expectations_(original_mix).flac", size: 28_899_595 },
+      { index: 1, path: "02-olivia_rodrigo-expectations_(original_mix).flac", size: 28_666_028 },
+    ],
+    wanted: "tr-1",
+  },
+];
+
+for (const c of wrongVersionCases) {
+  test(`a file that names a version the track does not is no match, whatever its number says: ${c.name}`, () => {
+    const whole = matchAlbumReleaseFiles(c.album, c.release, c.files, "flac_preferred");
+    assert.equal(Boolean(whole.tracks[c.wanted]), false, `whole-album mapping must not serve ${c.wanted}: ${JSON.stringify(whole.tracks[c.wanted])}`);
+    const byTitle = matchTracksInRelease(c.album, c.release, c.files, "flac_preferred");
+    assert.equal(Boolean(byTitle.tracks[c.wanted]), false);
+  });
+}
+
+const FLAC = "flac_preferred" as const;
+const oneFile = (path: string, size = 30_000_000) => [{ index: 0, path, size }];
+
+test("whole-album fallback controls: plain, requested remix, credits, remaster, album-title version word and catalogue label still map", () => {
+  const ordinary = wrongVersionCases[0].album;
+  assert.equal(matchAlbumReleaseFiles(ordinary, "Alex Warren - Ordinary (2025) [FLAC]", oneFile("01 - Ordinary.flac", 21_000_000), FLAC).matched, true, "plain");
+  const remix = singleAlbumOf("al-x", "Tame Impala", "Dracula (JENNIE Remix)", 2026, [{ id: "tr-1", title: "Dracula (JENNIE Remix)", durationSec: 209 }]);
+  assert.equal(matchAlbumReleaseFiles(remix, "Tame Impala - Dracula (JENNIE Remix) [FLAC]", oneFile("01 - Dracula (JENNIE Remix).flac", 40_000_000), FLAC).matched, true, "requested remix");
+  const remixNear = matchAlbumReleaseFiles(remix, "Tame Impala [FLAC]", oneFile("01 - Tame Impala - Dracula (JENNIE Remix).flac", 40_000_000), FLAC);
+  assert.equal(Boolean(remixNear.tracks["tr-1"]), true, "requested remix, artist in the file name");
+  const credit = singleAlbumOf("al-y", "Tame Impala", "Dracula (with JENNIE)", 2026, [{ id: "tr-1", title: "Dracula (with JENNIE)", durationSec: 209, feat: ["JENNIE"] }]);
+  assert.equal(matchAlbumReleaseFiles(credit, "Tame Impala - Dracula [FLAC]", oneFile("01 - Dracula (feat. JENNIE) (2011 Remaster).flac"), FLAC).matched, true, "credit + remaster");
+  assert.equal(matchAlbumReleaseFiles(credit, "Tame Impala - Dracula [FLAC]", oneFile("01 - Dracula (with JENNIE).flac"), FLAC).matched, true, "with-credit");
+  assert.equal(matchAlbumReleaseFiles(ordinary, "Alex Warren - Ordinary [FLAC]", oneFile("01 - Ordinary (2011 Remaster).flac", 21_000_000), FLAC).matched, true, "remaster");
+  assert.equal(matchAlbumReleaseFiles(ordinary, "Alex Warren - Ordinary [FLAC]", oneFile("01 - Ordinary (Album Version).flac", 21_000_000), FLAC).matched, true, "album version label");
+  assert.equal(matchAlbumReleaseFiles(ordinary, "Alex Warren - Ordinary [FLAC]", oneFile("01 - Ordinary (Single Version).flac", 21_000_000), FLAC).matched, true, "single version label");
+  const live = singleAlbumOf("al-z", "Alex Warren", "Ordinary (Live Version)", 2025, [{ id: "tr-1", title: "Ordinary", durationSec: 186 }]);
+  assert.equal(matchAlbumReleaseFiles(live, "Alex Warren - Ordinary [FLAC]", oneFile("01 - Ordinary (Live).flac", 21_000_000), FLAC).matched, true, "version word in the album title");
+});
+
+test("whole-album fallback refuses the other version words: mashup, flip, sped up, slowed, nightcore", () => {
+  const ordinary = wrongVersionCases[0].album;
+  for (const note of ["Mashup", "Flip", "Sped Up", "Slowed", "Nightcore", "Wedding Version"]) {
+    const m = matchAlbumReleaseFiles(ordinary, "Alex Warren - Ordinary [FLAC]", oneFile(`01 - Ordinary (${note}).flac`, 21_000_000), FLAC);
+    assert.equal(m.matched, false, note);
+  }
+});
+
+test("whole-album fallback refuses a file led by a collaboration the catalogue does not credit", () => {
+  const album = singleAlbumOf("al-c", "Olivia Rodrigo", "expectations", 2026, [{ id: "tr-1", title: "expectations", durationSec: 223 }]);
+  for (const name of [
+    "01-chappell_roan_x_olivia_rodrigo-expectations.flac",
+    "01 - Chappell Roan vs Olivia Rodrigo - expectations.flac",
+    "01. Olivia Rodrigo & Chappell Roan - expectations.flac",
+  ]) {
+    assert.equal(matchAlbumReleaseFiles(album, "Olivia Rodrigo [FLAC]", oneFile(name, 28_000_000), FLAC).matched, false, name);
+  }
+  // Controls: the artist alone, a credited featured artist, and a collaboration that is the artist's own name.
+  assert.equal(matchAlbumReleaseFiles(album, "Olivia Rodrigo [FLAC]", oneFile("01 - Olivia Rodrigo - expectations (2011 Remaster).flac", 28_000_000), FLAC).matched, true);
+  const feat = singleAlbumOf("al-f", "Olivia Rodrigo", "expectations", 2026, [{ id: "tr-1", title: "expectations", durationSec: 223, feat: ["Chappell Roan"] }]);
+  assert.equal(matchAlbumReleaseFiles(feat, "Olivia Rodrigo [FLAC]", oneFile("01-olivia_rodrigo_x_chappell_roan-expectations_(2011_remaster).flac", 28_000_000), FLAC).matched, true, "credited feature");
+  const duo = singleAlbumOf("al-d", "Daryl Hall & John Oates", "Rich Girl", 1977, [{ id: "tr-1", title: "Rich Girl", durationSec: 143 }]);
+  assert.equal(matchAlbumReleaseFiles(duo, "Hall & Oates [FLAC]", oneFile("01 - Hall & Oates - Rich Girl (2011 Remaster).flac", 20_000_000), FLAC).matched, true, "duo is the artist");
+  const rock = singleAlbumOf("al-r", "Olivia Rodrigo", "Rock & Roll", 2026, [{ id: "tr-1", title: "Rock & Roll", durationSec: 143 }]);
+  assert.equal(matchAlbumReleaseFiles(rock, "Olivia Rodrigo [FLAC]", oneFile("01 - Rock & Roll (2011 Remaster).flac", 20_000_000), FLAC).matched, true, "title with a joiner");
+});
+
+test("Ordinary: with the Wedding Version and a plain release on offer, the plain file is served", () => {
+  const album = wrongVersionCases[0].album;
+  const wedding: SourceCandidate = { title: wrongVersionCases[0].release, indexer: "SlskSource", size: 21_537_332, pluginRelease: { plugin: "community.slsksource", id: "wed" } };
+  const plainC: SourceCandidate = { title: "Alex Warren-Ordinary-(075679615236)-SINGLE-16BIT-WEB-FLAC-2025-7SH", indexer: "SlskSource", size: 22_000_000, pluginRelease: { plugin: "community.slsksource", id: "plain" } };
+  const resolver = resolverFor(album, (q) => {
+    if (q.kind === "indexer_search") return { candidates: [wedding, plainC] };
+    if (q.kind === "release_files") {
+      const files = q.candidate?.pluginRelease?.id === "wed"
+        ? [{ index: 0, path: "01-alex_warren-ordinary_(wedding_version).flac", size: 21_537_332 }]
+        : [{ index: 0, path: "01-alex_warren-ordinary.flac", size: 22_000_000 }];
+      return { candidates: [{ ...q.candidate!, files }] };
+    }
+    return { candidates: [] };
+  });
+  let res = resolver.resolve({ item: trackItemFor(album, 0) });
+  for (let i = 0; i < 8 && res.pending; i++) res = resolver.resolve({ item: trackItemFor(album, 0) });
+  assert.ok(res.sources.length >= 1);
+  assert.ok(res.sources.every((s) => s.release?.candidate?.pluginRelease?.id === "plain"), JSON.stringify(res.sources.map((s) => s.release?.file)));
 });

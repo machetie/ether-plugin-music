@@ -46,6 +46,9 @@ import {
   isRejectedReleaseForRequest,
   isVariousArtistsName,
   isWrongVersionRelease,
+  fileLeadCollaboration,
+  leadCollaborationNamesOthers,
+  noteVersionWords,
   joinedArtistSpelling,
   normalizeText,
   normalizeTitleKey,
@@ -1311,6 +1314,9 @@ export function matchAlbumReleaseFiles(
     return {
       ...af,
       parsed,
+      // Another version of the song, or another artist's: what the name says besides the title.
+      noteWords: noteVersionWords(parsed.titleGuess, (q) => CATALOGUE_LABEL_RE.test(q)),
+      leadCollab: fileLeadCollaboration(parsed.rest, parsed.baseName),
       guessNorm,
       guessWords: tokenSetOfNormalized(guessNorm),
       cleanGuess,
@@ -1326,8 +1332,16 @@ export function matchAlbumReleaseFiles(
     const cleanTitle = stripFeaturing(stripEditionSuffix(tr.title));
     const titleNorm = normalizeText(tr.title);
     const cleanTitleNorm = normalizeText(cleanTitle);
+    const trackArtist = String(tr.artistName || "").trim();
+    const leadArtists =
+      trackArtist !== "" && !isVariousArtistsName(trackArtist)
+        ? [trackArtist, ...(tr.featuredArtists || []), String(album.artistName || "").trim()].filter((x) => x && !isVariousArtistsName(x))
+        : [];
     return {
       tr,
+      // The version words this track may carry in a file's notes: its own and its album's.
+      haveVersionWords: new Set([...versionWordsOf(tr.title), ...versionWordsOf(album.title)]),
+      leadArtists,
       titleNorm,
       titleWords: tokenSetOfNormalized(titleNorm),
       cleanTitle,
@@ -1341,11 +1355,18 @@ export function matchAlbumReleaseFiles(
   const pairs: Pair[] = [];
 
   for (let ti = 0; ti < preparedTracks.length; ti++) {
-    const { tr, titleNorm, titleWords, cleanTitleNorm, cleanTitleWords } = preparedTracks[ti];
+    const { tr, titleNorm, titleWords, cleanTitleNorm, cleanTitleWords, haveVersionWords, leadArtists } = preparedTracks[ti];
 
     for (let fi = 0; fi < parsedFiles.length; fi++) {
       const pf = parsedFiles[fi];
       let score = 0;
+
+      // A file whose title notes carry a version word the track and its album do not ("(Wedding
+      // Version)", "(JENNIE Remix)") is another version of the song, whatever its number and size
+      // say; so is a file led by a collaboration of which the track's artist is only one name, when
+      // the catalogue credits no such collaboration. Same rule as the title matcher.
+      if (pf.noteWords.length > 0 && pf.noteWords.some((w) => !haveVersionWords.has(w))) continue;
+      if (pf.leadCollab && leadCollaborationNamesOthers(pf.leadCollab, leadArtists)) continue;
 
       // 1. Title similarity (primary signal, 0..0.55) with O(1) exact-match fast path.
       let titleSim: number;
