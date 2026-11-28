@@ -421,7 +421,9 @@ export class MusicCatalog {
     if (!unixSec) return false;
     const nowSec = Math.floor(this.env.now() / 1000);
     // Releases within the last 365 days qualify for New Releases (with newest sorted first).
-    return nowSec - unixSec <= 365 * 86400 && unixSec <= nowSec + 30 * 86400;
+    // Not one that is still to come: Ether refuses to play a title before its release date,
+    // and the shelf sorts newest first, so announced albums would fill its head unplayable.
+    return nowSec - unixSec <= 365 * 86400 && unixSec <= nowSec;
   }
 
   /**
@@ -884,6 +886,8 @@ export class MusicCatalog {
     const curation: string[] = [...(extra.extraCuration || [])].filter((tag) => {
       // Never tag compilations as "New Release" (e.g. posthumous Legacy greatest-hits packages).
       if (tag === "New Release" && releaseType === "compilation") return false;
+      // Nor an album that is not out yet, whatever chart or editorial list named it.
+      if (tag === "New Release" && unixSec > Math.floor(this.env.now() / 1000)) return false;
       return true;
     });
     if (this.isRecentRelease(unixSec) && (releaseType === "album" || releaseType === "ep")) {
@@ -940,7 +944,14 @@ export class MusicCatalog {
     const { year, unixSec } = parseReleaseDate(album.releaseDate);
     const effectiveYear = album.year || year;
     const decade = decadeOfYear(effectiveYear);
-    const rating = popularityToRating(album.fans, chartBonus + (album.curation.includes("Charting") ? 0.5 : 0));
+    // A copy stored before an album's release date was checked can still carry "New Release"
+    // (loadCanonicalAlbumResult only ever adds tags to a cached copy). Filter at emit time so the
+    // next time the item is emitted it loses the tag, and the etag (which counts tags) changes.
+    const curation =
+      unixSec > Math.floor(this.env.now() / 1000) || album.releaseType === "compilation"
+        ? album.curation.filter((tag) => tag !== "New Release")
+        : album.curation;
+    const rating = popularityToRating(album.fans, chartBonus + (curation.includes("Charting") ? 0.5 : 0));
 
     const summaryParts: string[] = [];
     summaryParts.push(album.artistName);
@@ -953,7 +964,7 @@ export class MusicCatalog {
     const fields: Record<string, unknown> = {
       genres: album.genres,
       decade,
-      curation: album.curation,
+      curation,
       releaseType: album.releaseType,
       popularity: album.fans,
       artistName: album.artistName,
@@ -993,7 +1004,7 @@ export class MusicCatalog {
         upc: album.upc,
         releaseGroupMbid: album.releaseGroupMbid,
       },
-      etag: `al4-${album.deezerAlbumId}-${album.trackCount}-${album.curation.length}-${safeIndex}`,
+      etag: `al4-${album.deezerAlbumId}-${album.trackCount}-${curation.length}-${safeIndex}`,
     };
   }
 

@@ -1476,3 +1476,80 @@ test("defect 6: pages are followed and a listing within one track of the stated 
   assert.equal(rf.status, "ok");
   assert.equal(rf.album?.tracks.length, 60);
 });
+
+// ---- "New Release" never goes to an album that is not out yet ----
+function releaseCatalog(releaseDate: string, recordType = "album") {
+  const kv = new Map<string, string>();
+  let now = Date.UTC(2026, 10, 29, 12, 0, 0);
+  const env: HostEnv = {
+    now: () => now,
+    log: () => {},
+    kv: {
+      get: (k) => kv.get(k) ?? null,
+      put: (k, v) => { kv.set(k, v); },
+      delete: (k) => { kv.delete(k); },
+      list: (p = "") => [...kv.keys()].filter((k) => k.startsWith(p)),
+    },
+    settings: { get: () => ({}) },
+    sources: { resolve: () => ({}) },
+    http: {
+      fetch: () => ({
+        status: 200,
+        body: JSON.stringify({
+          id: 77, title: "Announced", nb_tracks: 1, duration: 200, fans: 10, release_date: releaseDate, record_type: recordType,
+          artist: { id: 1, name: "A" }, genres: { data: [] },
+          tracks: { data: [{ id: 701, title: "T", duration: 200, track_position: 1, disk_number: 1, artist: { id: 1, name: "A" }, isrc: "X701" }] },
+        }),
+      }),
+    },
+  };
+  const cache = new KVCache(env);
+  const settings: any = { enrichMusicBrainz: false, qualityPreference: "flac_preferred" };
+  const catalog = new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings);
+  return { catalog, kv, setNow: (ms: number) => { now = ms; } };
+}
+const hasNewRelease = (c: { curation: string[] } | null) => Boolean(c && c.curation.includes("New Release"));
+
+test("new release: an album dated in the future is not tagged, however it was named", () => {
+  const h = releaseCatalog("2026-12-04");
+  assert.equal(hasNewRelease(h.catalog.loadCanonicalAlbum(77, { allowMusicBrainz: false })), false);
+  const h2 = releaseCatalog("2027-03-12");
+  assert.equal(
+    hasNewRelease(h2.catalog.loadCanonicalAlbum(77, { allowMusicBrainz: false, extraCuration: ["Charting", "New Release"] })),
+    false
+  );
+});
+
+test("new release: the same album gets the tag once its date has passed", () => {
+  const h = releaseCatalog("2026-12-04");
+  assert.equal(hasNewRelease(h.catalog.loadCanonicalAlbum(77, { allowMusicBrainz: false })), false);
+  const h3 = releaseCatalog("2026-12-04");
+  h3.setNow(Date.UTC(2026, 11, 5, 12, 0, 0));
+  assert.equal(hasNewRelease(h3.catalog.loadCanonicalAlbum(77, { allowMusicBrainz: false })), true);
+  const h2 = releaseCatalog("2026-12-04");
+  h2.setNow(Date.UTC(2026, 11, 5, 12, 0, 0));
+  assert.equal(hasNewRelease(h2.catalog.loadCanonicalAlbum(77, { allowMusicBrainz: false, extraCuration: ["New Release"] })), true);
+});
+
+test("new release: an album from the last year still gets it, an older one does not", () => {
+  assert.equal(hasNewRelease(releaseCatalog("2026-06-01").catalog.loadCanonicalAlbum(77, { allowMusicBrainz: false })), true);
+  assert.equal(hasNewRelease(releaseCatalog("2025-01-01").catalog.loadCanonicalAlbum(77, { allowMusicBrainz: false })), false);
+});
+
+test("new release: a compilation never gets it, dated today or named by a seed", () => {
+  const h = releaseCatalog("2026-11-01", "compilation");
+  assert.equal(hasNewRelease(h.catalog.loadCanonicalAlbum(77, { allowMusicBrainz: false, extraCuration: ["New Release"] })), false);
+});
+
+test("new release: a stored copy that carries the tag loses it on emit while the album is unreleased", () => {
+  const h = releaseCatalog("2026-12-04");
+  const album = h.catalog.loadCanonicalAlbum(77, { allowMusicBrainz: false })!;
+  const stored = { ...album, curation: ["Charting", "New Release"] };
+  const before = h.catalog.buildAlbumItem(stored);
+  assert.deepEqual((before.fields as any).curation, ["Charting"]);
+  assert.match(before.etag!, /-1-/);
+  h.setNow(Date.UTC(2026, 11, 5, 12, 0, 0));
+  const after = h.catalog.buildAlbumItem(stored);
+  assert.deepEqual((after.fields as any).curation, ["Charting", "New Release"]);
+  assert.notEqual(before.etag, after.etag);
+});
