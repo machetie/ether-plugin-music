@@ -22,6 +22,7 @@ import type {
   VideoQualityPreference,
 } from "./types.ts";
 import { KVCache, HOUR_MS, rethrowHostFault } from "./kv.ts";
+import { KV_KEYS } from "./kvkeys.ts";
 import { MusicCatalog, parseNumericId, albumExternalId, recordingOf } from "./catalog.ts";
 import type { MBRecordingRelease } from "./musicbrainz.ts";
 import { getCuratedConcertById, type CuratedConcert } from "./concerts.ts";
@@ -147,7 +148,7 @@ interface TrackQueryState {
 }
 const TRACK_QUERY_TTL_MS = 5 * 60 * 1000;
 function trackQueryKey(albumId: string, itemId: string): string {
-  return `trk_q_v2:${albumId}:${itemId}`;
+  return `${KV_KEYS.trackQuery}${albumId}:${itemId}`;
 }
 /** A song query that is still unfinished and empty this long after it was sent lets the next one start. */
 const SONG_QUERY_NEXT_AFTER_MS = 3000;
@@ -177,7 +178,7 @@ const CALL_SOFT_BUDGET_MS = 2500;
 /** The album's own search is not refreshed in passing in a call that has used this long. */
 const CALL_REFRESH_CUTOFF_MS = 2000;
 function playKey(itemId: string): string {
-  return `play_v1:${itemId}`;
+  return `${KV_KEYS.play}${itemId}`;
 }
 interface PlayQuery {
   at: number;
@@ -201,13 +202,13 @@ interface PlayRecord {
 /** A search that starts afresh for an album the host keeps asking about: at most once per this long. */
 const FRESH_SEARCH_TTL_MS = 10 * 60 * 1000;
 function freshSearchKey(albumId: string): string {
-  return `fresh_search_v1:${albumId}`;
+  return `${KV_KEYS.freshSearch}${albumId}`;
 }
 function unscoredKey(albumId: string): string {
-  return `unscored_v1:${albumId}`;
+  return `${KV_KEYS.unscored}${albumId}`;
 }
 function servedKey(itemId: string): string {
-  return `served_v1:${itemId}`;
+  return `${KV_KEYS.served}${itemId}`;
 }
 interface ServedRecord {
   at: number;
@@ -255,7 +256,7 @@ export function formatDroppedAtNameRanking(
 }
 
 export function albumCacheKey(albumId: string): string {
-  return `alb_rel_v17:${albumId}`;
+  return `${KV_KEYS.albumRelease}${albumId}`;
 }
 
 /**
@@ -291,7 +292,7 @@ function excludedSigOf(excluded: Set<string>): string {
 }
 
 function recordingPlanKey(isrc: string): string {
-  return `rec_plan_v2:${isrc}`;
+  return `${KV_KEYS.recordingPlan}${isrc}`;
 }
 
 /**
@@ -465,20 +466,20 @@ export function pickRecordingReleases(releases: MBRecordingRelease[], ownAlbumTi
 }
 
 function albumStageKey(albumId: string): string {
-  return `alb_stage_v10:${albumId}`;
+  return `${KV_KEYS.albumStage}${albumId}`;
 }
 
 export function concertCacheKey(concertId: string): string {
-  return `concert_rel_v2:${concertId}`;
+  return `${KV_KEYS.concertRelease}${concertId}`;
 }
 
 function concertStageKey(concertId: string): string {
-  return `concert_stage_v2:${concertId}`;
+  return `${KV_KEYS.concertStage}${concertId}`;
 }
 
 export function searchMemoKey(entityId: string, query: string): string {
   const norm = normalizeText(query).slice(0, 96) || query.trim().toLowerCase().slice(0, 96);
-  return `sq_v1:${entityId}:${norm}`;
+  return `${KV_KEYS.searchMemo}${entityId}:${norm}`;
 }
 
 interface SearchQueryMemo {
@@ -3428,7 +3429,7 @@ export class AlbumResolver {
   private inconclusive(entityId: string, unsettled = true): { done: boolean; verifiedCount: number; retryInMs?: number; inconclusive?: boolean; unsettled?: boolean } {
     if (!this.fast) {
       // Not a play: the plugin's earlier cadence, a try every 1.5 s, 8 of them.
-      const legacyKey = `search_retry:${entityId}`;
+      const legacyKey = `${KV_KEYS.searchRetryLegacy}${entityId}`;
       const tries = (this.cache.get<number>(legacyKey) || 0) + 1;
       if (tries <= MAX_INCONCLUSIVE_SEARCHES_LEGACY) {
         this.cache.set(legacyKey, tries, INCONCLUSIVE_WINDOW_MS);
@@ -3437,7 +3438,7 @@ export class AlbumResolver {
       this.env.log("info", `resolve: ${entityId} search still inconclusive after ${MAX_INCONCLUSIVE_SEARCHES_LEGACY} tries; not caching a negative`);
       return { done: true, verifiedCount: 0, inconclusive: true };
     }
-    const key = `search_retry_v2:${entityId}`;
+    const key = `${KV_KEYS.searchRetry}${entityId}`;
     const now = this.env.now();
     const rec = this.cache.get<{ n: number; first: number }>(key);
     // Only counted tries keep the window open: a host asking every 30 s must not keep the

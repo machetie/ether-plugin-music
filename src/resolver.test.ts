@@ -1816,20 +1816,20 @@ test("0.2.5: KVCache auto-evicts low-priority dz:* entries on quota_exceeded and
     sources: { resolve: () => ({ candidates: [] }) },
   };
 
-  // Fill store to quota with legacy & bulky dz:* entries + 1 protected alb_rel_v6 key.
+  // Fill store to quota with legacy & bulky dz:* entries + 1 protected alb_rel_v17 key.
   store.set("alb_rel_v5:al-1", JSON.stringify({ v: {}, e: now + 60_000 }));
   store.set("dz:album:123", JSON.stringify({ v: { big: "x".repeat(500) }, e: now + 60_000 }));
   store.set("dz:artist:27:albums:p:0:100", JSON.stringify({ v: { data: [] }, e: now + 60_000 }));
   store.set("dz:search:ar:daft:8", JSON.stringify({ v: { data: [] }, e: now + 60_000 }));
-  store.set("alb_rel_v6:al-keep", JSON.stringify({ v: { keep: true }, e: now + 60_000 }));
+  store.set("alb_rel_v17:al-keep", JSON.stringify({ v: { keep: true }, e: now + 60_000 }));
 
   const cache = new KVCache(env);
-  // 1. Writing a new alb_rel_v6 key while at quota must auto-evict low-priority bloat and succeed!
-  cache.set("alb_rel_v6:al-new", { ok: true }, 60_000);
-  assert.ok(store.has("alb_rel_v6:al-new"), "new alb_rel_v6 write must succeed after quota auto-eviction");
-  assert.ok(store.has("alb_rel_v6:al-keep"), "existing alb_rel_v6 entry must be preserved");
+  // 1. Writing a new alb_rel_v17 key while at quota must auto-evict low-priority bloat and succeed!
+  cache.set("alb_rel_v17:al-new", { ok: true }, 60_000);
+  assert.ok(store.has("alb_rel_v17:al-new"), "new alb_rel_v17 write must succeed after quota auto-eviction");
+  assert.ok(store.has("alb_rel_v17:al-keep"), "existing alb_rel_v17 entry must be preserved");
 
-  // 2. sweepLegacyBloat cleans remaining legacy prefixes + bulky dz:* keys while keeping album_v2 & alb_rel_v6.
+  // 2. sweepLegacyBloat cleans remaining legacy prefixes + bulky dz:* keys while keeping album_v2 & alb_rel_v17.
   maxKeys = 50;
   store.set("album_meta:al-old", JSON.stringify({ v: {}, e: now + 60_000 }));
   store.set("alb_stage_v4:al-old", JSON.stringify({ v: {}, e: now + 60_000 }));
@@ -1846,8 +1846,8 @@ test("0.2.5: KVCache auto-evicts low-priority dz:* entries on quota_exceeded and
   assert.equal(store.has("dz:album:999"), false);
   assert.equal(store.has("dz:artist:27:albums:p:100:100"), false);
   assert.equal(store.has("album_v2:al-keep"), true);
-  assert.equal(store.has("alb_rel_v6:al-keep"), true);
-  assert.equal(store.has("alb_rel_v6:al-new"), true);
+  assert.equal(store.has("alb_rel_v17:al-keep"), true);
+  assert.equal(store.has("alb_rel_v17:al-new"), true);
 });
 
 test("0.2.6: stops at the first query that yields a well-matched release and skips strictly narrower variants on 0 results", () => {

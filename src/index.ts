@@ -46,6 +46,10 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
     const path = String(req.path || "");
     const isBackgroundSync =
       path === "/ether/v1/kinds/music/browse" || path === "/ether/v1/kinds/music/changes";
+    // Routes nobody waits on (the host's catalogue sync and the album job) may run the full KV reclaim
+    // pass when the store is full; every other route, /resolve first, only frees a few keys when a write hits the quota.
+    const background = isBackgroundSync || path === "/ether/job/resolve-album";
+    cache.setBulkEviction(background);
     const dz = new DeezerClient(host, cache, isBackgroundSync);
     const mb = new MusicBrainzClient(host, cache);
     const lrc = new LrclibClient(host, cache);
@@ -55,6 +59,7 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
     const body = parseBody(req);
 
     try {
+      if (background) cache.reclaimIfNeeded();
       // Health, configure, and test routes (EPP/1)
       if (path === "/health" || path === "/ether/health") {
         return { status: 200, body: { ok: true, status: "ok", plugin: "ether.music", version: PLUGIN_VERSION } };

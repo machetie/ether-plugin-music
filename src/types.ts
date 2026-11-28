@@ -242,6 +242,8 @@ export interface HostEnv {
     put: (key: string, value: string) => void;
     delete: (key: string) => void;
     list: (prefix?: string) => string[];
+    /** The host's running tally of this plugin's store (one row read), when the host has it. */
+    usage?: () => { bytes: number; keys: number; quotaBytes: number; quotaKeys: number };
   };
   http: {
     fetch: (req: HttpFetchRequest) => HttpFetchResponse;

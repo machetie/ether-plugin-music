@@ -47,37 +47,36 @@ test("defect B: at the key cap a high-value write evicts a low-value entry inste
   for (let i = 0; i < 10; i++) cache.set(`sq_v1:al-${i}:q`, { i }, HOUR);
   assert.equal(h.store.size, 10);
   const other = new KVCache(h.env); // a later request: nothing in memory
-  other.set("alb_rel_v12:al-new", { releases: [] }, 24 * HOUR);
-  assert.ok(h.store.has("alb_rel_v12:al-new"), "high-value entry stored");
+  other.set("alb_rel_v17:al-new", { releases: [] }, 24 * HOUR);
+  assert.ok(h.store.has("alb_rel_v17:al-new"), "high-value entry stored");
   assert.equal(h.store.size, 10);
   assert.equal([...h.store.keys()].filter((k) => k.startsWith("sq_v1:")).length, 9, "one memo was evicted");
 });
 
-test("defect B: expired entries go before live ones, whatever their class", () => {
+test("defect B: dead versions go before anything else, whatever else is there", () => {
   const h = makeCappedHost(6);
   const cache = new KVCache(h.env);
-  cache.set("album_v2:al-expired", { a: 1 }, HOUR); // high-ish class but about to expire
+  cache.set("alb_rel_v12:al-dead", { a: 1 }, 24 * HOUR); // a version nothing reads any more
   for (let i = 0; i < 5; i++) cache.set(`sq_v1:live-${i}`, { i }, 24 * HOUR);
-  h.advance(2 * HOUR);
-  new KVCache(h.env).set("alb_rel_v12:al-new", { r: 1 }, HOUR);
-  assert.ok(h.store.has("alb_rel_v12:al-new"));
-  assert.equal(h.store.has("album_v2:al-expired"), false, "expired entry evicted first");
+  new KVCache(h.env).set("alb_rel_v17:al-new", { r: 1 }, HOUR);
+  assert.ok(h.store.has("alb_rel_v17:al-new"));
+  assert.equal(h.store.has("alb_rel_v12:al-dead"), false, "the dead version was evicted first");
   assert.equal([...h.store.keys()].filter((k) => k.startsWith("sq_v1:")).length, 5, "live memos untouched");
 });
 
-test("defect B: lowest class and oldest write go first; rate gates and verified results survive", () => {
+test("defect B: the lowest class goes first; rate gates and the resolver's current records survive", () => {
   const h = makeCappedHost(6);
   const cache = new KVCache(h.env);
-  cache.set("alb_rel_v12:al-1", { r: 1 }, 24 * HOUR);
+  cache.set("alb_rel_v17:al-1", { r: 1 }, 24 * HOUR);
   cache.set("album_v2:al-1", { a: 1 }, 24 * HOUR);
-  cache.set("dz:artist:1", { n: 1 }, 24 * HOUR);
+  cache.set("dz:search:x", { n: 1 }, 24 * HOUR);
   h.env.kv.put("rl:deezer:win", "[1]");
   cache.set("sq_v1:old", { q: 1 }, 2 * HOUR);
   cache.set("sq_v1:newer", { q: 2 }, 20 * HOUR);
-  new KVCache(h.env).set("alb_stage_v6:al-2", { s: 1 }, HOUR);
-  assert.ok(h.store.has("alb_stage_v6:al-2"));
-  assert.equal(h.store.has("sq_v1:old"), false, "oldest memo evicted");
-  for (const k of ["sq_v1:newer", "alb_rel_v12:al-1", "album_v2:al-1", "dz:artist:1", "rl:deezer:win"]) {
+  new KVCache(h.env).set("alb_stage_v10:al-2", { s: 1 }, HOUR);
+  assert.ok(h.store.has("alb_stage_v10:al-2"));
+  assert.equal(h.store.has("dz:search:x"), false, "the lowest class went");
+  for (const k of ["sq_v1:old", "sq_v1:newer", "alb_rel_v17:al-1", "album_v2:al-1", "rl:deezer:win"]) {
     assert.ok(h.store.has(k), `${k} kept`);
   }
 });
@@ -86,8 +85,8 @@ test("defect B: the byte cap evicts too", () => {
   const h = makeCappedHost(1000, 3000);
   const cache = new KVCache(h.env);
   for (let i = 0; i < 3; i++) cache.set(`sq_v1:${i}`, { pad: "x".repeat(600) }, HOUR);
-  new KVCache(h.env).set("alb_rel_v12:big", { pad: "y".repeat(1200) }, HOUR);
-  assert.ok(h.store.has("alb_rel_v12:big"));
+  new KVCache(h.env).set("alb_rel_v17:big", { pad: "y".repeat(1200) }, HOUR);
+  assert.ok(h.store.has("alb_rel_v17:big"));
 });
 
 test("defect B: normal writes never list or scan the store", () => {
@@ -129,9 +128,13 @@ test("defect B: unevictable full store logs once and keeps the in-memory copy", 
 test("kvKeyClass: priority table", () => {
   assert.equal(kvKeyClass("rl:deezer:win"), -1);
   assert.equal(kvKeyClass("alb_rel_v5:x"), 0);
-  assert.equal(kvKeyClass("sq_v1:x"), 1);
+  assert.equal(kvKeyClass("alb_rel_v16:x"), 0, "a version that is not the current one is dead");
+  assert.equal(kvKeyClass("trk_q_v1:x"), 0);
+  assert.equal(kvKeyClass("search_retry:x"), 4, "still read by the job and concerts");
+  assert.equal(kvKeyClass("dz:search:x"), 1);
+  assert.equal(kvKeyClass("sq_v1:x"), 4, "a play in progress");
   assert.equal(kvKeyClass("dz:artist:1"), 2);
   assert.equal(kvKeyClass("mb:rg:x"), 2);
   assert.equal(kvKeyClass("album_v2:al-1"), 3);
-  assert.equal(kvKeyClass("alb_rel_v12:al-1"), 4);
+  assert.equal(kvKeyClass("alb_rel_v17:al-1"), 4);
 });

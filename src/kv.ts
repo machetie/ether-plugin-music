@@ -7,6 +7,7 @@ import type {
   CuratedSize,
 } from "./types.ts";
 import { DEFAULT_CHART_COUNTRIES } from "./charts.ts";
+import { isCurrentResolverKey, isDeadVersionKey, VERSIONED_STEMS, KV_KEYS } from "./kvkeys.ts";
 
 const FATAL_FAULT_CODES = new Set([
   "aborted",
@@ -80,6 +81,13 @@ export function defaultHostEnv(): HostEnv {
         const res = g.kv.list(prefix);
         return Array.isArray(res) ? res : [];
       },
+      // A running tally on the host (one row read): the store's size without listing it.
+      ...(typeof g.kv.usage === "function"
+        ? { usage: () => {
+            const u = g.kv.usage();
+            return { bytes: Number(u?.bytes) || 0, keys: Number(u?.keys) || 0, quotaBytes: Number(u?.quotaBytes) || 0, quotaKeys: Number(u?.quotaKeys) || 0 };
+          } }
+        : {}),
     },
     http: {
       fetch: (req) => g.http.fetch(req),
@@ -170,36 +178,56 @@ function isBulkyArtistAlbumsPageKey(k: string): boolean {
  * quota_exceeded; nothing is evicted by the host and expired entries are never reaped.
  */
 const KEY_CHARGE_BYTES = 256;
-/** Reads one eviction round may spend inspecting entries (each read is a host call). */
-const EVICT_READ_BUDGET = 150;
+/**
+ * One full reclaim pass (a background route, or a write that hit the quota there) brings the store
+ * down to this many keys: 1,500 slots of headroom, so the next hundreds of new keys need no
+ * eviction at all. (Before, every new key at the cap paid a listing of all 10,000 keys.)
+ */
+export const KV_LOW_WATER_KEYS = 8500;
+/** A background route starts a reclaim pass when the host's key tally is this high (the host refuses at 10,000). */
+export const KV_HIGH_WATER_KEYS = 9500;
+const KV_HOST_QUOTA_KEYS = 10000;
+/** A write that hits the quota inside a /resolve call frees only this many keys, found without listing the store. */
+const EVICT_MINIMAL_BATCH = 40;
+/** Victims a reclaim pass leaves for the /resolve path to delete, chosen then so no listing is needed there (plus the sweep tag). */
+const EVICT_POOL_KEY = "kv:evict_pool:v1";
+const EVICT_POOL_SIZE = 600;
+/** Changes whenever a resolver key version is bumped: the dead-version sweep then runs again. */
+const DEAD_SWEEP_TAG = Object.values(KV_KEYS).join("|");
 const WRITE_FAIL_LOG_INTERVAL_MS = 60_000;
 
 /**
  * Eviction class of a key, derived from its prefix. Lower classes are given up first.
  *   -1 never evicted: rate gates and small control keys (rl:, ss:, kv:)
- *    0 dead legacy prefixes
- *    1 search memos and probe/retry counters (sq_v1:, search_retry_v2:, play_v1:, exp:artist:keys:, imdb_concert_v1:,
- *      dz:search:, playlists_bucket, playlists_cursor)
- *    2 rebuildable provider data (dz:*, mb:, caa:, lrc:, artist_art_v1:, curated:, rec_plan_v1:)
+ *    0 dead: legacy prefixes and every resolver key under a version that is not the current one
+ *      (kvkeys.ts derives "current" from the constants the resolver uses); removed first, unread
+ *    1 ephemeral caches (exp:artist:keys:, imdb_concert_v1:, dz:search:, playlists_bucket, playlists_cursor)
+ *    2 rebuildable provider data (dz:*, mb:, caa:, lrc:, artist_art_v1:, curated:)
  *    3 catalogue data (album_v2:, concert_meta_v1:, backfill:, exp:alb_parent:) and unknown prefixes
- *    4 verified results and in-progress stage state (alb_rel_v12:, concert_rel_v2:, alb_stage_v6:, concert_stage_v2:)
+ *    4 the resolver's current records: plays in progress (alb_stage_, sq_v1:, play_v1:, trk_q_, search_retry*,
+ *      rec_plan_, served_v1:, ...) and verified results (alb_rel_v<current>:, concert_rel_v2:); last resort only
  */
 export function kvKeyClass(key: string): number {
   if (key.startsWith("rl:") || key.startsWith("ss:") || key.startsWith("kv:")) return -1;
   for (const p of LEGACY_BLOAT_PREFIXES) if (key.startsWith(p)) return 0;
+  if (isDeadVersionKey(key)) return 0;
+  if (isCurrentResolverKey(key)) return 4;
   if (
-    key.startsWith("sq_v1:") || key.startsWith("search_retry:") || key.startsWith("search_retry_v2:") || key.startsWith("play_v1:") || key.startsWith("exp:artist:keys:") ||
+    key.startsWith("exp:artist:keys:") ||
     key.startsWith("imdb_concert_v1:") || key.startsWith("dz:search:") || key === "playlists_bucket" || key === "playlists_cursor"
   ) return 1;
   if (
     key.startsWith("dz:") || key.startsWith("mb:") || key.startsWith("caa:") || key.startsWith("lrc:") ||
-    key.startsWith("artist_art_v1:") || key.startsWith("curated:") || key.startsWith("rec_plan_v")
+    key.startsWith("artist_art_v1:") || key.startsWith("curated:")
   ) return 2;
-  if (
-    key.startsWith("alb_rel_v") || key.startsWith("concert_rel_v2:") ||
-    key.startsWith("alb_stage_v") || key.startsWith("concert_stage_v2:")
-  ) return 4;
   return 3;
+}
+
+/** The `v` part of two stored envelopes (`{"v":...,"exp":N}`) is the same text. */
+function sameValueJson(a: string, b: string): boolean {
+  const ai = a.lastIndexOf(',"exp":');
+  const bi = b.lastIndexOf(',"exp":');
+  return ai > 0 && ai === bi && a.slice(0, ai) === b.slice(0, bi);
 }
 
 function keyPrefixForLog(key: string): string {
@@ -212,7 +240,13 @@ const lastWriteFailLog = new WeakMap<object, number>();
 
 export class KVCache {
   private env: HostEnv;
-  private mem = new Map<string, { v: unknown; exp: number }>();
+  /** `raw` is the envelope as stored on the host, when this copy is known to be there. */
+  private mem = new Map<string, { v: unknown; exp: number; raw?: string }>();
+  /** Whether a quota failure may run the full reclaim pass (background routes) or only the cheap minimum (anything a player waits for). */
+  private bulkAllowed = true;
+  private bulkRan = false;
+  private minimalExhausted = false;
+  private deferredPool: string | null = null;
 
   constructor(env: HostEnv) {
     this.env = env;
@@ -235,7 +269,7 @@ export class KVCache {
       if (!parsed || typeof parsed.exp !== "number") return null;
       if (parsed.exp <= now) return null;
       if (!options?.fresh) {
-        this.mem.set(key, parsed);
+        this.mem.set(key, { v: parsed.v, exp: parsed.exp, raw });
       }
       return parsed.v;
     } catch (err) {
@@ -260,11 +294,23 @@ export class KVCache {
   }
 
   set<T>(key: string, value: T, ttlMs: number, options?: { persist?: boolean }): void {
-    const exp = this.env.now() + ttlMs;
+    const now = this.env.now();
+    const exp = now + ttlMs;
     const envObj: CacheEnvelope<T> = { v: value, exp };
-    this.mem.set(key, envObj);
-    if (options?.persist === false) return;
-    this.putPersisted(key, JSON.stringify(envObj));
+    if (options?.persist === false) {
+      this.mem.set(key, envObj);
+      return;
+    }
+    const payload = JSON.stringify(envObj);
+    // The same value that this instance read from or wrote to the host, with most of its life left:
+    // nothing to write (a new key costs the store a slot, a rewrite costs a host call).
+    const prev = this.mem.get(key);
+    if (prev?.raw && prev.exp > now && prev.exp - now >= ttlMs / 2 && sameValueJson(prev.raw, payload)) {
+      prev.v = value;
+      return;
+    }
+    const stored = this.putPersisted(key, payload);
+    this.mem.set(key, stored ? { v: value, exp, raw: payload } : envObj);
   }
 
   /**
@@ -282,13 +328,12 @@ export class KVCache {
       lastErr = err;
     }
     if (isQuotaError(lastErr)) {
-      const need = payload.length;
-      for (const factor of [1, 6]) {
-        const evicted = this.evictForWrite(key, need * factor);
-        if (evicted === 0) break;
+      const evicted = this.evictForWrite(key, payload.length);
+      if (evicted > 0) {
         try {
           this.env.kv.put(key, payload);
           this.env.log("info", `kv: evicted ${evicted} entries to store ${keyPrefixForLog(key)} (${payload.length} bytes)`);
+          this.flushPool();
           return true;
         } catch (retryErr) {
           rethrowHostFault(retryErr);
@@ -312,15 +357,104 @@ export class KVCache {
     } catch { /* logging must never fail a write */ }
   }
 
+  private flushPool(): void {
+    const pool = this.deferredPool;
+    if (!pool) return;
+    this.deferredPool = null;
+    try {
+      this.env.kv.put(EVICT_POOL_KEY, pool);
+    } catch (err) {
+      rethrowHostFault(err);
+    }
+  }
+
+  /** Background routes (browse, changes, the album job) may run the full reclaim pass; everything else only the cheap minimum. */
+  setBulkEviction(allowed: boolean): void {
+    this.bulkAllowed = allowed;
+  }
+
   /**
-   * Make room for one write of about `needBytes` (value bytes; each freed key also frees its 256-byte charge). Called only
-   * after the host refused a put, so the full key listing costs nothing on normal writes.
-   * Order: dead legacy prefixes; then expired entries of any class (found by reading at most
-   * EVICT_READ_BUDGET entries, lowest class first); then live entries of the lowest class first,
-   * oldest expiry first (expiry minus a fixed per-prefix TTL is the write time, so this is
-   * least-recently-written). Rate gates and control keys are never touched. Returns deletions.
+   * Called at the start of a background route: when the host's tally says the store is near its
+   * key or byte limit, one full reclaim pass runs now, before any write fails. The tally is a
+   * single row read on the host (kv.usage), so asking costs nothing like a listing.
+   * Returns the number of keys removed.
+   */
+  reclaimIfNeeded(): number {
+    if (this.bulkRan || !this.env.kv.usage) return 0;
+    let usage: { bytes: number; keys: number; quotaBytes: number; quotaKeys: number };
+    try {
+      usage = this.env.kv.usage();
+    } catch (err) {
+      rethrowHostFault(err);
+      return 0;
+    }
+    const quotaKeys = usage.quotaKeys || KV_HOST_QUOTA_KEYS;
+    const highKeys = Math.min(KV_HIGH_WATER_KEYS, Math.floor(quotaKeys * 0.95));
+    const nearBytes = usage.quotaBytes > 0 && usage.bytes >= usage.quotaBytes * 0.9;
+    if (usage.keys < highKeys && !nearBytes) return 0;
+    this.bulkRan = true;
+    const n = this.evictBulk("", 0, usage.keys, nearBytes);
+    this.flushPool();
+    return n;
+  }
+
+  /**
+   * Make room after the host refused a put. `needBytes` is the value size of that write.
+   * - Where the full pass is allowed (background routes) and has not run yet in this call: ONE pass
+   *   down to KV_LOW_WATER_KEYS (evictBulk), so the next hundreds of writes need nothing.
+   * - Anywhere else (a call a player waits for): the cheap minimum (evictMinimal), no listing of the
+   *   store and no per-key reads. The full pass is left to a background route.
+   * Returns how many keys were removed.
    */
   evictForWrite(keepKey: string, needBytes: number): number {
+    if (this.bulkAllowed && !this.bulkRan) {
+      this.bulkRan = true;
+      return this.evictBulk(keepKey, needBytes);
+    }
+    return this.evictMinimal(keepKey);
+  }
+
+  private deleteQuietly(k: string): boolean {
+    try {
+      this.env.kv.delete(k);
+      this.mem.delete(k);
+      return true;
+    } catch (err) {
+      rethrowHostFault(err);
+      return false;
+    }
+  }
+
+  /** `n` of `arr` spread evenly over it, from an offset that moves with the clock (no reads: key order is all there is). */
+  private strideTake(arr: string[], n: number): string[] {
+    if (n <= 0 || arr.length === 0) return [];
+    if (n >= arr.length) return arr.slice();
+    const stride = arr.length / n;
+    const offset = Math.floor(this.env.now() / 1000) % Math.max(1, Math.floor(stride));
+    const out: string[] = [];
+    const seen = new Set<number>();
+    for (let i = 0; i < n; i++) {
+      const idx = Math.min(arr.length - 1, Math.floor(i * stride) + offset);
+      if (seen.has(idx)) continue;
+      seen.add(idx);
+      out.push(arr[idx]);
+    }
+    return out;
+  }
+
+  /**
+   * The full reclaim pass: ONE listing of the store, no per-key reads. Down to KV_LOW_WATER_KEYS keys:
+   *  (a) every dead key (old version prefixes, legacy prefixes), unread;
+   *  (b) then, only as far as still needed, by class: 1 ephemeral caches, 2 provider copies,
+   *      `album_v2:` catalogue copies, other class 3, and last of all the resolver's current records (class 4).
+   *      Within a class the victims are spread evenly over the key order from an offset that moves with the
+   *      clock: a key list carries no ages and reading thousands of entries to find the oldest is what made
+   *      every new key at the cap slow. The catalogue copies are re-fetchable, so an arbitrary 1,500
+   *      of 9,469 is cheap to lose.
+   * Never the key being written, nor class -1 (rate gates, control keys). Leaves a pool of further
+   * victims in EVICT_POOL_KEY for the /resolve path.
+   */
+  private evictBulk(keepKey: string, needBytes: number, knownKeys?: number, byteBound = false): number {
     let keys: string[];
     try {
       keys = this.env.kv.list("");
@@ -328,69 +462,95 @@ export class KVCache {
       rethrowHostFault(err);
       return 0;
     }
-    const now = this.env.now();
-    const byClass: string[][] = [[], [], [], [], []];
+    const groups: Record<string, string[]> = { dead: [], c1: [], c2: [], album: [], c3: [], c4: [] };
     for (const k of keys) {
       if (!k || k === keepKey) continue;
       const c = kvKeyClass(k);
-      if (c >= 0) byClass[c].push(k);
+      if (c < 0) continue;
+      if (c === 0) groups.dead.push(k);
+      else if (c === 3 && k.startsWith("album_v2:")) groups.album.push(k);
+      else groups["c" + c].push(k);
+    }
+    const total = knownKeys ?? keys.length;
+    // Down to the low-water mark, one slot more for the write that failed; a store near its byte limit gives a further 1,000 slots.
+    let need = Math.max(0, total - KV_LOW_WATER_KEYS) + (keepKey ? 1 : 0) + (byteBound ? 1000 : 0);
+    need = Math.max(need, Math.ceil(needBytes / KEY_CHARGE_BYTES));
+    const victims: string[] = [...groups.dead];
+    let remaining = Math.max(0, need - victims.length);
+    for (const g of ["c1", "c2", "album", "c3", "c4"]) {
+      if (remaining <= 0) break;
+      const take = this.strideTake(groups[g], remaining);
+      victims.push(...take);
+      remaining -= take.length;
     }
     let deleted = 0;
-    let freed = 0;
-    const enough = () => deleted > 0 && freed >= needBytes;
-    const drop = (k: string, size: number): void => {
-      try {
-        this.env.kv.delete(k);
-        this.mem.delete(k);
+    const gone = new Set<string>();
+    for (const k of victims) {
+      if (this.deleteQuietly(k)) {
         deleted++;
-        freed += size + KEY_CHARGE_BYTES;
-      } catch (err) {
-        rethrowHostFault(err);
+        gone.add(k);
       }
-    };
-
-    for (const k of byClass[0]) {
-      if (enough()) return deleted;
-      drop(k, 0);
     }
+    // The pool for the /resolve path: further catalogue copies, so no listing is needed there.
+    const pool = this.strideTake(groups.album.filter((k) => !gone.has(k)), EVICT_POOL_SIZE);
+    // Written after the write that triggered this pass (a new key must not take its slot).
+    this.deferredPool = JSON.stringify({ tag: DEAD_SWEEP_TAG, keys: pool });
+    this.env.log(
+      "info",
+      `kv: reclaimed ${deleted} of ${total} keys (dead ${groups.dead.length}, other ${deleted - groups.dead.length}); about ${total - deleted} left`
+    );
+    return deleted;
+  }
 
-    // Expired entries first, whatever their class; remember expiry of the live ones we read.
-    let reads = EVICT_READ_BUDGET;
-    const live: Array<Array<{ k: string; exp: number; size: number }>> = [[], [], [], [], []];
-    const unread: string[][] = [[], [], [], [], []];
-    for (let c = 1; c <= 4; c++) {
-      for (const k of byClass[c]) {
-        if (enough()) return deleted;
-        if (reads <= 0) { unread[c].push(k); continue; }
-        reads--;
-        let raw: string | null = null;
+  /**
+   * The cheap minimum for a write that hit the quota inside a /resolve call: no listing of the
+   * store, no per-key reads. Dead-version keys first (found by listing the few narrow prefixes of
+   * the resolver's families, only when a version was bumped since the last pass), then a fixed
+   * batch from the pool the last full pass left. Nothing found: 0 (the write is dropped, as before,
+   * and the full pass runs on the next background route).
+   */
+  private evictMinimal(keepKey: string): number {
+    if (this.minimalExhausted) return 0;
+    let deleted = 0;
+    let pool: { tag?: string; keys?: string[] } | null = null;
+    try {
+      const raw = this.env.kv.get(EVICT_POOL_KEY);
+      pool = raw ? (JSON.parse(raw) as { tag?: string; keys?: string[] }) : null;
+    } catch (err) {
+      rethrowHostFault(err);
+    }
+    // Dead versions can exist only if no full pass ran since the last version bump.
+    if (!pool || pool.tag !== DEAD_SWEEP_TAG) {
+      for (const stem of [...VERSIONED_STEMS, "album_meta:", "dz:plfresh:"]) {
+        let found: string[] = [];
         try {
-          raw = this.env.kv.get(k);
+          found = this.env.kv.list(stem);
         } catch (err) {
           rethrowHostFault(err);
         }
-        if (!raw) continue;
-        let exp = Number.POSITIVE_INFINITY;
-        try {
-          const parsed = JSON.parse(raw) as { exp?: unknown };
-          if (typeof parsed?.exp === "number") exp = parsed.exp;
-        } catch { /* unreadable entry: treat as live, unknown expiry */ }
-        if (exp <= now) drop(k, raw.length);
-        else live[c].push({ k, exp, size: raw.length });
+        for (const k of found) {
+          if (deleted >= EVICT_MINIMAL_BATCH) break;
+          if (k !== keepKey && isDeadVersionKey(k) && this.deleteQuietly(k)) deleted++;
+        }
+        if (deleted >= EVICT_MINIMAL_BATCH) break;
       }
     }
-
-    for (let c = 1; c <= 4; c++) {
-      live[c].sort((a, b) => a.exp - b.exp);
-      for (const e of live[c]) {
-        if (enough()) return deleted;
-        drop(e.k, e.size);
+    if (deleted === 0 && pool?.keys && pool.keys.length > 0) {
+      const rest: string[] = [];
+      for (const k of pool.keys) {
+        if (deleted < EVICT_MINIMAL_BATCH && k !== keepKey && kvKeyClass(k) >= 0) {
+          if (this.deleteQuietly(k)) deleted++;
+        } else {
+          rest.push(k);
+        }
       }
-      for (const k of unread[c]) {
-        if (enough()) return deleted;
-        drop(k, 0);
+      try {
+        this.env.kv.put(EVICT_POOL_KEY, JSON.stringify({ tag: pool.tag, keys: rest }));
+      } catch (err) {
+        rethrowHostFault(err);
       }
     }
+    if (deleted === 0) this.minimalExhausted = true;
     return deleted;
   }
 
