@@ -1592,14 +1592,56 @@ function expectedLeadOf(
   return { artists, albums: albumTitles, releaseSegments, variousArtists: isVariousArtistsName(album.artistName) };
 }
 
-const TAG_WORD_RE = /^(?:web|flac|mp3|cd|vinyl|lp|ep|320|256|192|v0|24bit|24|16|44|48|96|192khz|16bit|khz|kbps|bit|lossless|hires|hi|res|rip|remaster(?:ed)?|(?:19|20)\d\d)$/;
-/** A segment in front of a title that is numbering or a source/format tag, not an artist or album. */
+// Vocabulary of segments that say how a file is numbered or where it comes from, not who made it.
+const TAG_WORDS = new Set(
+  (
+    "web flac mp3 aac alac wav ogg opus cd cds vinyl lp ep sacd dsd dvd digital bonus deluxe studio single album stereo mono " +
+    "explicit clean official audio video lyrics lyric hq hi res hires lossless rip remaster remastered remastering " +
+    "itunes qobuz tidal bandcamp deezer spotify amazon apple youtube v0 v2 cbr vbr kbps khz hz bit " +
+    "disc disk track tr trk side vol volume part pt no cd"
+  ).split(" ")
+);
+const NUMBERING_WORD_RE = /^(?:\d+(?:\.\d+)?(?:bit|khz|hz|kbps|k|mhz)?|d\d{1,2}(?:t\d{1,3})?|[a-h]{1,2}\d{1,2}|(?:19|20)\d\d)$/;
+const UNIT_WORDS = new Set("disc disk cd track tr trk side vol volume part pt no d".split(" "));
+/**
+ * A segment in front of a title that is numbering or a source/format tag, not an artist or album:
+ * every word is a number, a number with a unit (24bit, 96khz, 320kbps), a disc/track/vinyl code, a
+ * unit word with a number or single letter after it ("Side B", "Vol. 1"), or a tag word.
+ */
 function isNonLeadSegment(seg: string): boolean {
   const t = String(seg || "").trim().toLowerCase();
   if (!t) return true;
-  if (/^(?:d\d{1,2}t\d{1,3}|(?:cd|disc|disk|d)\s*\d{1,2}|\d{1,2}[-.]\d{1,3}|\d{3,4}|[a-h]{1,2}\d{1,2})$/.test(t)) return true;
-  const words = t.split(/[\s,._\-\/]+/).filter(Boolean);
-  return words.length > 0 && words.every((w) => TAG_WORD_RE.test(w));
+  const words = t.split(/[\s,_\-\/]+/).map((w) => w.replace(/^\.+|\.+$/g, "")).filter(Boolean);
+  if (words.length === 0) return true;
+  return words.every((w, i) => {
+    if (NUMBERING_WORD_RE.test(w) || TAG_WORDS.has(w)) return true;
+    // A single letter naming a side, disc or part: "Side B", "Part A".
+    return /^[a-z]$/.test(w) && i > 0 && UNIT_WORDS.has(words[i - 1]);
+  });
+}
+
+/** A name folded for comparison: letters and digits only, "!" as i and "$" as s ("P!nk" = "Pink"). */
+function foldName(text: string): string {
+  return String(text || "").toLowerCase().replace(/!/g, "i").replace(/\$/g, "s").replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+/**
+ * Whether a lead segment names one of the expected artists once spelling is folded: the whole segment,
+ * or a part of it split at a guest marker ("AC/DC feat. Guest", "The 1975 & Guest", "!!! (with Guest)").
+ */
+function foldedNamesExpected(seg: string, expected: ExpectedLead): boolean {
+  const artists = expected.artists.map(foldName).filter(Boolean);
+  if (artists.length === 0) return false;
+  const parts = [seg, ...seg.split(/\s*\(?\s*\b(?:feat|ft|featuring|with)\b\.?\s+|\s+(?:&|and)\s+|\s*,\s*/i)];
+  return parts.some((x) => {
+    const f = foldName(x);
+    return f !== "" && artists.includes(f);
+  });
+}
+
+/** classifyLead's "foreign", segment by segment, with the fallback's spelling and guest tolerance. */
+function leadIsForeign(lead: string[], expected: ExpectedLead): boolean {
+  return lead.some((seg) => classifyLead([seg], expected) === "foreign" && !foldedNamesExpected(seg, expected));
 }
 
 /** Whether a file's title is the wanted title followed by a live note: "Song Live at Wembley 1986". */
@@ -1607,6 +1649,8 @@ function liveNoteAfterTitle(fileTitle: string, trackTitleKey: string): boolean {
   const f = normalizeTitleKey(fileTitle).split(" ").filter(Boolean);
   const t = trackTitleKey.split(" ").filter(Boolean);
   if (t.length === 0 || f.length < t.length + 2) return false;
+  // "Song Concert Version" is a catalogue label, not a live note.
+  if (f.length === t.length + 2 && f[t.length + 1] === "version") return false;
   return t.every((w, i) => f[i] === w) && LIVE_TYPE_VERSION_WORDS.has(f[t.length]);
 }
 
@@ -1641,7 +1685,7 @@ function readingIsAnother(
   }
   return nearest.every(
     (r) =>
-      (classifyLead(r.lead, expected) === "foreign" && !(r.full === fullKey && r.fullWords >= LONG_TITLE_WORDS)) ||
+      (leadIsForeign(r.lead, expected) && !(r.full === fullKey && r.fullWords >= LONG_TITLE_WORDS)) ||
       r.notes.some((w) => !have.has(versionWordFamily(w)))
   );
 }

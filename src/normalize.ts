@@ -1146,7 +1146,13 @@ export function noteVersionWords(fileTitle: string, ignore?: (note: string) => b
   const trailingVersionWord = (w: string): boolean =>
     hasVersionWord(w) && w !== "mono" && w !== "stereo" && !(w === "radio" && cut === baseWords.length);
   while (cut > 1 && trailingVersionWord(baseWords[cut - 1])) cut--;
-  if (cut < baseWords.length) {
+  // The same phrase in brackets decides: "Song Album Version" is "Song (Album Version)". A size or a
+  // mastering word in front of "mix" / "version" ("7 Version", "Stereo Mix") is no other version.
+  const phraseIsBenign = (phrase: string): boolean =>
+    /^(?:\d{1,2}|stereo|mono) (?:mix|version)$/.test(phrase) || noteVersionWords(`x (${phrase})`, ignore).length === 0;
+  let phraseOk = false;
+  for (let c = Math.max(1, cut - 2); c < cut && !phraseOk; c++) phraseOk = phraseIsBenign(baseWords.slice(c).join(" "));
+  if (cut < baseWords.length && !phraseOk) {
     const trailing = baseWords.slice(cut).join(" ");
     if (!(ignore && ignore(trailing))) {
       const words = versionWordsOf(trailing);

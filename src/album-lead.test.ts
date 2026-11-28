@@ -246,3 +246,74 @@ test("joiner split keeps X in a name and a capital X after the joiner", () => {
   assert.deepEqual(leadCollaboration(["A x X x B"]), ["A", "X", "B"]);
   assert.deepEqual(leadCollaboration(["A x X x B"]), ["A", "X", "B"]);
 });
+
+// ---- round 3 ----
+
+const NON_LEAD_TAGS = [
+  "Disc 1 Track 01", "24bit 96kHz", "16bit-44kHz", "16bit/44.1kHz", "96kHz", "Vol. 1", "Part 1", "Side B", "SACD", "DSD", "DVD",
+  "Digital", "Bonus", "Deluxe", "Studio", "Single", "Album", "Stereo", "Mono", "Explicit", "Clean", "iTunes", "Qobuz", "Tidal",
+  "Bandcamp", "Deezer", "Spotify", "320kbps", "Official Audio", "D1-01",
+];
+
+test("any numbering or format tag in front of the title is no lead (fallback)", () => {
+  for (const tag of NON_LEAD_TAGS) {
+    for (const name of [`${tag} - Ordinary.flac`, `01 - ${tag} - Ordinary.flac`]) {
+      assert.deepEqual(fallbackIds(ordinary(), ORD_REL, [name]), ["tr-1"], name);
+    }
+  }
+  const foo = albumOf("Foo Band", "Great Record", ["Alpha Road", "Beta Road", "Gamma Road", "Delta Road"]);
+  const titles = ["Alpha Road", "Beta Road", "Gamma Road", "Delta Road"];
+  for (const tag of ["24bit 96kHz", "Disc 1 Track 01", "SACD", "Deluxe", "Bonus", "Single", "Studio"]) {
+    assert.deepEqual(
+      fallbackIds(foo, "Foo Band - Great Record (2025) [FLAC]", titles.map((t, i) => `0${i + 1} - ${tag} - ${t}.flac`)),
+      ["tr-1", "tr-2", "tr-3", "tr-4"],
+      tag
+    );
+  }
+  for (const name of ["Someone Else - Ordinary.flac", "Karaoke Hits - Ordinary.flac", "Cover Band - Ordinary.flac", "A1 - Someone Else - Ordinary.flac", "WEB - Someone Else - Ordinary.flac", "D1T01 - Cover Band - Ordinary.flac"]) {
+    assert.deepEqual(fallbackIds(ordinary(), ORD_REL, [name]), [], name);
+  }
+});
+
+test("an unbracketed trailing note gets the verdict the same note has in brackets", () => {
+  const song = albumOf("A", "Song", ["Song"]);
+  const rel = "A - Song (2025) [FLAC]";
+  const same = (phrase: string) => {
+    const bare = both(song, rel, `01 - A - Song ${phrase}.flac`).fallback;
+    const bracketed = both(song, rel, `01 - A - Song (${phrase}).flac`).fallback;
+    return { bare, bracketed };
+  };
+  for (const phrase of ["Album Version", "Original Version", "Standard Version", "Studio Version", "Single Version", "LP Version", "Concert Version", "Original Mix", "Radio Version", "Original Edit", "Album Edit"]) {
+    const r = same(phrase);
+    assert.equal(r.bare, r.bracketed, phrase);
+  }
+  for (const phrase of ["Album Version", "Original Version", "Standard Version", "Studio Version", "Single Version", "LP Version", "Concert Version"]) {
+    assert.equal(both(song, rel, `01 - A - Song ${phrase}.flac`).fallback, true, phrase);
+  }
+  // Mastering and size notes: mapped, as on the base.
+  for (const phrase of ["Stereo Mix", "Mono Mix", "7 Version"]) assert.equal(both(song, rel, `01 - A - Song ${phrase}.flac`).fallback, true, phrase);
+  // Real versions are still refused.
+  for (const phrase of ["Radio Version", "Club Mix", "Live", "Remix"]) assert.equal(both(song, rel, `01 - A - Song ${phrase}.flac`).fallback, false, phrase);
+});
+
+test("the artist plus an uncredited guest is a lead for every artist, including AC/DC, The 1975 and !!!", () => {
+  const artists: Array<[string, string]> = [["AC/DC", "AC_DC"], ["AC/DC", "AC DC"], ["AC/DC", "ACDC"], ["The 1975", "The 1975"], ["!!!", "!!!"], ["Foo Band", "Foo Band"], ["Blink-182", "Blink-182"]];
+  for (const [artist, written] of artists) {
+    const album = albumOf(artist, "Some Song", ["Some Song"]);
+    const rel = "Various - Some Song [FLAC]";
+    for (const lead of [`${written} feat. Guest`, `${written} ft. Guest`, `${written} & Guest`, `${written}, Guest`, `${written} with Guest`, `${written} and Guest`, `${written} (feat. Guest)`]) {
+      assert.deepEqual(fallbackIds(album, rel, [`01 - ${lead} - Some Song.flac`]), ["tr-1"], `${artist} / ${lead}`);
+    }
+    assert.deepEqual(fallbackIds(album, rel, [`01 - Somebody Else - Some Song.flac`]), [], artist);
+  }
+});
+
+test("symbol spellings of the artist: P!nk / Pink, Ke$ha / Kesha, M.I.A. / MIA", () => {
+  for (const [artist, written] of [["P!nk", "Pink"], ["Ke$ha", "Kesha"], ["M.I.A.", "MIA"]]) {
+    const album = albumOf(artist, "Some Song", ["Some Song"]);
+    assert.deepEqual(fallbackIds(album, "X - Some Song [FLAC]", [`01 - ${written} - Some Song.flac`]), ["tr-1"], artist);
+    assert.deepEqual(fallbackIds(album, "X - Some Song [FLAC]", [`01 - Nobody - Some Song.flac`]), [], artist);
+  }
+  // Aliases stay refused.
+  assert.deepEqual(fallbackIds(albumOf("Kanye West", "Some Song", ["Some Song"]), "X - Some Song [FLAC]", ["01 - Ye - Some Song.flac"]), []);
+});
