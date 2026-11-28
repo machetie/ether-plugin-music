@@ -1122,10 +1122,12 @@ export function noteVersionWords(fileTitle: string, ignore?: (note: string) => b
   return out;
 }
 
-const COLLAB_JOINER_RE = /\s+(?:x|\u00d7|vs\.?|versus|&)\s+/i;
+// Only the mashup-style joiners: "A & B" (and "and", "+", ",") is how real collaborations and duos are
+// written, and the catalogue often credits only one name for them.
+const COLLAB_JOINER_RE = /\s+(?:x|\u00d7|vs\.?|versus)\s+/i;
 const NUMBER_SEGMENT_RE = /^(?:\d{1,3}|(?:cd|disc|disk|d|track|tr|trk|no|side)\s*\d{1,3})$/i;
 
-/** The names a lead (the segments in front of a title) joins by "x", "vs" or "&"; null when it joins none. */
+/** The names a lead (the segments in front of a title) joins by "x" or "vs"; null when it joins none. */
 export function leadCollaboration(lead: string[]): string[] | null {
   for (const seg of lead) {
     if (NUMBER_SEGMENT_RE.test(seg.trim())) continue;
@@ -1136,7 +1138,7 @@ export function leadCollaboration(lead: string[]): string[] | null {
 }
 
 /**
- * The artists a file name leads with when it names several joined by "x", "vs" or "&" ("Chappell
+ * The artists a file name leads with when it names several joined by "x" or "vs" ("Chappell
  * Roan x Olivia Rodrigo - expectations"); null when the name leads with no such collaboration.
  * Only the segment in front of a title counts: a lone "Rock & Roll.flac" leads with nothing.
  */
@@ -1146,6 +1148,9 @@ export function fileLeadCollaboration(rest: string, baseName = ""): string[] | n
   }
   return null;
 }
+
+/** The version words that name a live performance: the only ones a whole release may carry. */
+export const LIVE_TYPE_VERSION_WORDS: ReadonlySet<string> = new Set(["live", "unplugged", "concert", "tour"]);
 
 /** Words of a name, prepared once for the comparisons of a collaboration check. */
 export interface NameTokens {

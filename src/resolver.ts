@@ -48,6 +48,7 @@ import {
   isWrongVersionRelease,
   fileLeadCollaboration,
   leadCollaboration,
+  LIVE_TYPE_VERSION_WORDS,
   collaborationNamesOthers,
   prepareCollaboration,
   prepareLeadArtists,
@@ -1331,13 +1332,15 @@ export function matchAlbumReleaseFiles(
     };
   });
 
-  // A version word that most of the release's files carry belongs to the release ("(Live)" on every
-  // file of a live album the catalogue names without "live"), not to a track: it refuses nothing.
+  // A live-type word that most of the release's files carry belongs to the release ("(Live)" on every
+  // file of a live album the catalogue names without "live"), not to a track: it refuses nothing. Any
+  // other version word (remix, karaoke, sped up...) refuses however many files carry it: a pack of
+  // them is a pack of other versions.
   {
     const counts = new Map<string, number>();
     for (const pf of parsedFiles) for (const w of pf.noteWords) counts.set(w, (counts.get(w) || 0) + 1);
     const releaseWide = new Set<string>();
-    for (const [w, n] of counts) if (n >= Math.max(3, Math.ceil(parsedFiles.length / 2))) releaseWide.add(w);
+    for (const [w, n] of counts) if (LIVE_TYPE_VERSION_WORDS.has(w) && n >= Math.max(3, Math.ceil(parsedFiles.length / 2))) releaseWide.add(w);
     if (releaseWide.size > 0) for (const pf of parsedFiles) pf.noteWords = pf.noteWords.filter((w) => !releaseWide.has(w));
   }
 

@@ -5791,7 +5791,6 @@ test("whole-album fallback refuses a file led by a collaboration the catalogue d
   for (const name of [
     "01-chappell_roan_x_olivia_rodrigo-expectations.flac",
     "01 - Chappell Roan vs Olivia Rodrigo - expectations.flac",
-    "01. Olivia Rodrigo & Chappell Roan - expectations.flac",
   ]) {
     assert.equal(matchAlbumReleaseFiles(album, "Olivia Rodrigo [FLAC]", oneFile(name, 28_000_000), FLAC).matched, false, name);
   }
@@ -5838,7 +5837,6 @@ test("an untagged collaboration lead is refused by the title matcher as well as 
     "01 - Chappell Roan X Olivia Rodrigo - expectations.flac",
     "01 - Chappell Roan vs. Olivia Rodrigo - expectations.flac",
     "01 - Chappell Roan × Olivia Rodrigo - expectations.flac",
-    "Olivia Rodrigo & Chappell Roan - expectations.flac",
     "01-chappell_roan_x_olivia_rodrigo-expectations.flac",
   ]) {
     assert.deepEqual(bothMatch(album, "Olivia Rodrigo [FLAC]", oneFile(name, 28_000_000)), { whole: false, title: false }, name);
@@ -5885,5 +5883,39 @@ test("artists credited in the title text count as credited for the lead check", 
   const album = singleAlbumOf("al-ti", "David Guetta", "Titanium (feat. Sia)", 2011, [{ id: "tr-1", title: "Titanium (feat. Sia)", durationSec: 245 }]);
   assert.equal(matchAlbumReleaseFiles(album, "David Guetta [FLAC]", oneFile("01 - David Guetta & Sia - Titanium (2011 Remaster).flac", 30_000_000), FLAC).matched, true);
   const other = singleAlbumOf("al-ti2", "David Guetta", "Titanium", 2011, [{ id: "tr-1", title: "Titanium", durationSec: 245 }]);
-  assert.equal(matchAlbumReleaseFiles(other, "David Guetta [FLAC]", oneFile("01 - David Guetta & Sia - Titanium (2011 Remaster).flac", 30_000_000), FLAC).matched, false, "not credited");
+  assert.equal(matchAlbumReleaseFiles(other, "David Guetta [FLAC]", oneFile("01 - David Guetta x Sia - Titanium (2011 Remaster).flac", 30_000_000), FLAC).matched, false, "not credited");
+  assert.equal(matchAlbumReleaseFiles(album, "David Guetta [FLAC]", oneFile("01 - David Guetta x Sia - Titanium (2011 Remaster).flac", 30_000_000), FLAC).matched, true, "credited in the title");
+});
+
+test("an '&' lead is no mashup: real collaborations credited to one name map in both matchers", () => {
+  const cases: Array<[string, string, string, string]> = [
+    ["Calvin Harris", "One Kiss", "01 - Calvin Harris & Dua Lipa - One Kiss.flac", "Calvin Harris [FLAC]"],
+    ["Hootie", "Only Wanna Be With You", "01 - Hootie & The Blowfish - Only Wanna Be With You.flac", "Hootie [FLAC]"],
+    ["Olivia Rodrigo", "expectations", "Olivia Rodrigo & Chappell Roan - expectations.flac", "Olivia Rodrigo [FLAC]"],
+  ];
+  for (const [artist, title, file, rel] of cases) {
+    const album = singleAlbumOf("al-amp", artist, title, 2020, [{ id: "tr-1", title, durationSec: 200 }]);
+    assert.deepEqual(bothMatch(album, rel, oneFile(file, 30_000_000)), { whole: true, title: true }, file);
+  }
+  // The same mashup, joined by "&" and tagged "(original_mix)", is still refused through its version note.
+  const album = singleAlbumOf("al-amp2", "Olivia Rodrigo", "expectations", 2026, [{ id: "tr-1", title: "expectations", durationSec: 223 }]);
+  assert.equal(bothMatch(album, "Rel", oneFile("01 - Chappell Roan & Olivia Rodrigo - expectations (original_mix).flac", 28_000_000)).whole, false);
+});
+
+test("only live-type words are a property of a whole release: a pack of other versions is refused", () => {
+  const titles = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel"];
+  const album = singleAlbumOf("al-pack", "Some Band", "Plain Album", 2020, titles.map((t, i) => ({ id: `tr-${i + 1}`, title: t, durationSec: 200 })));
+  album.releaseType = "album";
+  const packFiles = (note: string) => titles.map((t, i) => ({ index: i, path: `${String(i + 1).padStart(2, "0")} - ${t} (${note}).flac`, size: 30_000_000 }));
+  for (const note of ["Remix", "Karaoke Version", "Instrumental", "Acoustic", "Sped Up", "Wedding Version", "Nightcore", "Slowed", "Mashup", "Piano Version", "Demo"]) {
+    const files = packFiles(note);
+    assert.equal(matchAlbumReleaseFiles(album, "Rel", files, FLAC).matched, false, `full pack: ${note}`);
+    // Half the album tagged: still no release-wide exemption.
+    const half = files.map((f, i) => (i % 2 === 0 ? f : { ...f, path: f.path.replace(` (${note})`, "") }));
+    assert.equal(Object.keys(matchAlbumReleaseFiles(album, "Rel", half, FLAC).tracks).some((id) => Number(id.slice(3)) % 2 === 1), false, `half pack: ${note}`);
+  }
+  const ep = singleAlbumOf("al-ep", "Some Band", "Plain EP", 2020, titles.slice(0, 3).map((t, i) => ({ id: `tr-${i + 1}`, title: t, durationSec: 200 })));
+  assert.equal(matchAlbumReleaseFiles(ep, "Rel", packFiles("Remix").slice(0, 3), FLAC).matched, false, "3-remix EP");
+  // Live-type words keep their release-wide exemption (the MTV Unplugged case above).
+  assert.equal(matchAlbumReleaseFiles(album, "Rel", packFiles("Live"), FLAC).matched, true, "live pack");
 });
