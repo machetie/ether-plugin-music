@@ -172,6 +172,32 @@ const MORE_PROBING_MAX_MS = 20_000;
 const REPEAT_MIN_GAP_MS = 5000;
 const REPEAT_WINDOW_MS = 60_000;
 const SERVED_TTL_MS = 5 * 60 * 1000;
+/**
+ * Soulseek sources the host came back from (see noteRepeatAsFailure). A source of a track is put
+ * behind the others after the first such return and left out after the second; a release (one
+ * peer's folder) that failed for two different tracks is left out for every track. Forgotten after
+ * this long (SlskSource's own back-off for a file a peer does not share is 10 minutes).
+ */
+const SLSK_FAIL_MEMORY_MS = 10 * 60 * 1000;
+/** A track source is left out after this many returns of the host. */
+const SLSK_FAIL_STRIKES_TO_SKIP = 2;
+/** A release is left out for every track when this many different tracks of it failed. */
+const SLSK_FAIL_TRACKS_TO_SKIP_RELEASE = 2;
+/** The most releases the failure record keeps. */
+const SLSK_FAIL_MAX_RELEASES = 60;
+/**
+ * An answer with a Soulseek source is kept by the host this long (it keeps an answer up to 15 min
+ * and the winning source up to ttlSec, and while it holds one it never calls /resolve, so a dead
+ * pick would be replayed and no retry would reach the plugin). A call is cheap: the answer comes from the KV store.
+ */
+const SLSK_ANSWER_TTL_SEC = 10;
+interface SlskFailRecord {
+  /** Per release id: per track id, how often the host came back from it and when last. */
+  releases: Record<string, Record<string, { n: number; at: number }>>;
+}
+function slskFailKey(): string {
+  return `${KV_KEYS.slskFail}all`;
+}
 interface TrackQueryState {
   tried: string[];
   attempts: Record<string, number>;
@@ -247,6 +273,10 @@ function freshSearchKey(albumId: string): string {
 function unscoredKey(albumId: string): string {
   return `${KV_KEYS.unscored}${albumId}`;
 }
+/** A source of the Soulseek plugin (one peer's folder), by the id the plugin gives it. */
+function isSlskSource(id: string): boolean {
+  return id.startsWith("plg:");
+}
 function servedKey(itemId: string): string {
   return `${KV_KEYS.served}${itemId}`;
 }
@@ -256,6 +286,8 @@ interface ServedRecord {
   offered: string[];
   /** Source ids the host came back from. */
   refused: string[];
+  /** The Soulseek sources of this answer were counted as failed already (once per answer). */
+  struck?: boolean;
 }
 
 export interface DroppedCandidate {
@@ -2312,6 +2344,10 @@ export class AlbumResolver {
   private holdSources = false;
   /** "short": the first send of a song or other-release query waits briefly, and its variants are not all started at once. */
   private sendMode: "block" | "short" = "block";
+  /** How many ids the host itself excluded in this call (not those the plugin left out after a failed open). */
+  private hostExcludedCount = 0;
+  /** Release ids left out of this call's answer because the host came back from them. */
+  private failLeftOut = new Set<string>();
 
   constructor(env: HostEnv, cache: KVCache, catalog: MusicCatalog, settings: PluginSettings) {
     this.env = env;
@@ -2538,9 +2574,16 @@ export class AlbumResolver {
       return { sources: [] };
     }
 
-    const excluded = new Set(
+    const hostExcluded = new Set(
       (Array.isArray(req.client?.exclude) ? req.client!.exclude : []).map((s) => String(s))
     );
+    this.hostExcludedCount = hostExcluded.size;
+    // The host reports no failed open of a start; a repeat of the request is the only sign of one.
+    this.noteRepeatAsFailure(item, hostExcluded);
+    // Soulseek sources left out for this track join the host's exclusions: a cached album record
+    // that serves the track only from them is searched again, and the search skips them.
+    this.failLeftOut = this.slskLeftOut(item);
+    const excluded = new Set([...hostExcluded, ...this.failLeftOut]);
 
     // Sources already known when a repeat makes the search go on: they are the answer whenever
     // that search is still running, stays unfinished or finds nothing. Looking for more never
@@ -2992,7 +3035,7 @@ export class AlbumResolver {
    * (only `client.exclude` does) and never touches a tolerance.
    */
   private repeatOf(item: KindItem, excluded: Set<string>): { refused: Set<string>; offered: string[] } | null {
-    if (excluded.size > 0) return null;
+    if (this.hostExcludedCount > 0 || excluded.size > this.failLeftOut.size) return null;
     const rec = this.cache.get<ServedRecord>(servedKey(item.id));
     if (!rec || typeof rec.at !== "number" || !Array.isArray(rec.offered) || !Array.isArray(rec.refused)) return null;
     const age = this.env.now() - rec.at;
@@ -3021,6 +3064,12 @@ export class AlbumResolver {
       const before = sources.filter((s) => again.refused.has(s.id)).sort((x, y) => (rank(x.id) < 0 ? 1e9 : rank(x.id)) - (rank(y.id) < 0 ? 1e9 : rank(y.id)));
       out = [...fresh, ...before];
     }
+    // A Soulseek source the host came back from goes behind the others (it stays when nothing else is known).
+    const memo = this.slskFailRecord();
+    if (Object.keys(memo.releases).length > 0) {
+      const struck = (s: PlayableSource) => this.slskStruck(memo, s.id);
+      out = [...out.filter((s) => !struck(s)), ...out.filter(struck)];
+    }
     // The same cut on every call: what was not offered before first, then the earlier answer in its order.
     out = out.slice(0, MAX_SOURCES_PER_TRACK);
     this.cache.set<ServedRecord>(servedKey(item.id), {
@@ -3036,7 +3085,76 @@ export class AlbumResolver {
         `serve ${item.id} #${i + 1} (${tag}) "${String(rel?.candidate?.title || s.id).slice(0, 50)}" file="${String(rel?.fileHint || rel?.file || rel?.track?.title || "").slice(-50)}" dur=${s.durationSec ?? "?"}s tol=${s.durationToleranceSec ?? "none"}`
       );
     });
-    return { sources: out, ttlSec: 3600 };
+    // The host replays an answer it holds instead of calling again: a Soulseek pick is held only briefly.
+    return { sources: out, ttlSec: out.some((s) => isSlskSource(s.id)) ? SLSK_ANSWER_TTL_SEC : 3600 };
+  }
+
+  /** The record of Soulseek sources the host came back from, without what is older than the memory. */
+  private slskFailRecord(): SlskFailRecord {
+    const rec = this.cache.get<SlskFailRecord>(slskFailKey());
+    const out: SlskFailRecord = { releases: {} };
+    if (!rec || typeof rec.releases !== "object" || !rec.releases) return out;
+    const now = this.env.now();
+    for (const [rid, tracks] of Object.entries(rec.releases)) {
+      if (!tracks || typeof tracks !== "object") continue;
+      for (const [tid, t] of Object.entries(tracks)) {
+        if (!t || typeof t.at !== "number" || typeof t.n !== "number" || now - t.at >= SLSK_FAIL_MEMORY_MS || t.at > now) continue;
+        (out.releases[rid] ||= {})[tid] = { n: t.n, at: t.at };
+      }
+    }
+    return out;
+  }
+
+  /** Whether the host came back from this release for any track (at least once, still remembered). */
+  private slskStruck(memo: SlskFailRecord, releaseId: string): boolean {
+    const tracks = memo.releases[releaseId];
+    return Boolean(tracks && Object.keys(tracks).length > 0);
+  }
+
+  /**
+   * Release ids to leave out for this track: those the host came back from SLSK_FAIL_STRIKES_TO_SKIP
+   * times for this track, and those of a release that failed for SLSK_FAIL_TRACKS_TO_SKIP_RELEASE
+   * different tracks (a peer that cannot be reached fails for every file of the folder).
+   */
+  private slskLeftOut(item: KindItem): Set<string> {
+    const out = new Set<string>();
+    const memo = this.slskFailRecord();
+    for (const [rid, tracks] of Object.entries(memo.releases)) {
+      if ((tracks[item.id]?.n ?? 0) >= SLSK_FAIL_STRIKES_TO_SKIP || Object.keys(tracks).length >= SLSK_FAIL_TRACKS_TO_SKIP_RELEASE) out.add(rid);
+    }
+    return out;
+  }
+
+  /**
+   * The host tells a plugin of a failed open only on a failover inside a running stream (client.exclude);
+   * a start that fails is never reported, and the host asks again with nothing excluded. So a request that
+   * follows the last answer within REPEAT_MIN_GAP_MS..REPEAT_WINDOW_MS is taken as "the host came back from
+   * the Soulseek sources it was given" (Soulseek answers HTTP 502 when the peer does not deliver). Counted
+   * once per answer. A repeat can also be a listener playing the track again, which is why one return only
+   * puts a source behind the others and a second one is needed to leave it out.
+   */
+  private noteRepeatAsFailure(item: KindItem, hostExcluded: Set<string>): void {
+    if (hostExcluded.size > 0) return;
+    const rec = this.cache.get<ServedRecord>(servedKey(item.id));
+    if (!rec || rec.struck || typeof rec.at !== "number" || !Array.isArray(rec.offered)) return;
+    const now = this.env.now();
+    const age = now - rec.at;
+    if (age < REPEAT_MIN_GAP_MS || age > REPEAT_WINDOW_MS) return;
+    const slsk = rec.offered.filter(isSlskSource);
+    if (slsk.length === 0) return;
+    const memo = this.slskFailRecord();
+    for (const rid of slsk) {
+      const tracks = (memo.releases[rid] ||= {});
+      tracks[item.id] = { n: (tracks[item.id]?.n ?? 0) + 1, at: now };
+    }
+    const ids = Object.keys(memo.releases);
+    if (ids.length > SLSK_FAIL_MAX_RELEASES) {
+      const lastAt = (rid: string) => Math.max(...Object.values(memo.releases[rid]).map((t) => t.at));
+      for (const rid of ids.sort((a, b) => lastAt(a) - lastAt(b)).slice(0, ids.length - SLSK_FAIL_MAX_RELEASES)) delete memo.releases[rid];
+    }
+    this.cache.set<SlskFailRecord>(slskFailKey(), memo, SLSK_FAIL_MEMORY_MS);
+    this.cache.set<ServedRecord>(servedKey(item.id), { ...rec, struck: true }, SERVED_TTL_MS);
+    this.env.log("info", `resolve: ${item.id} asked again ${Math.round(age / 1000)}s after the last answer; counted as failed: ${slsk.join(", ")}`);
   }
 
   /**
@@ -3788,7 +3906,12 @@ export class AlbumResolver {
         ? NEGATIVE_UNMATCHED_CACHE_TTL_MS
         : NEGATIVE_EMPTY_CACHE_TTL_MS
     );
-    const ttlMs = finalReleases.length > 0 ? ALBUM_CACHE_TTL_MS : negTtlMs;
+    let ttlMs = finalReleases.length > 0 ? ALBUM_CACHE_TTL_MS : negTtlMs;
+    // A record made while Soulseek sources were left out lacks them for every track of the album: it
+    // is kept only as long as the failures are remembered, then the album is looked at again.
+    if (finalReleases.length > 0 && (stage.excludedSig || "").split("|").some((id) => this.failLeftOut.has(id))) {
+      ttlMs = Math.min(ttlMs, SLSK_FAIL_MEMORY_MS);
+    }
     // Which candidates were listed, and whether that was all of the shortlist: a later play of
     // a track none of the releases serves goes on from here instead of starting over.
     const listedRefs = stage.preRanked.slice(0, stage.nextIdx).map((x) => candidateRefOf(x.cand));

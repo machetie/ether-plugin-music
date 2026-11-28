@@ -20,6 +20,8 @@ export const KV_KEYS = {
   searchRetry: "search_retry_v2:",
   searchRetryLegacy: "search_retry:",
   served: "served_v1:",
+  /** Soulseek sources the host came back from (one record, pruned by age). */
+  slskFail: "slsk_fail_v1:",
   freshSearch: "fresh_search_v1:",
   unscored: "unscored_v1:",
   concertRelease: "concert_rel_v2:",

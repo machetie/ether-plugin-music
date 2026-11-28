@@ -5928,3 +5928,137 @@ test("a pack of other versions is refused however many files carry the note", ()
   assert.equal(matchAlbumReleaseFiles(ep, "Rel", packFiles("Remix").slice(0, 3), FLAC).matched, false, "3-remix EP");
   assert.equal(matchAlbumReleaseFiles(album, "Rel", packFiles("Live"), FLAC).matched, false, "live pack on a studio album");
 });
+
+// ---------------------------------------------------------------------------------------------
+// Soulseek sources the host came back from
+// ---------------------------------------------------------------------------------------------
+// The host never reports a start that failed to open; it asks again with nothing excluded. A repeat of a
+// request (5 s to 60 s after the last answer) is the sign: one return puts a Soulseek source behind the
+// others, a second leaves it out for the track, and a release that failed for two tracks is left out
+// for the whole album.
+
+const slskIds = (r: { sources: Array<{ id: string }> }) => r.sources.map((s) => s.id.replace("plg:community.slsksource:", "slsk:").replace("nzb:https://nzb.test/", "nzb:"));
+
+test("slsk fail A: a Soulseek source the host came back twice for is not offered again for that track, until it is forgotten", () => {
+  const album = albumOf("al-9601", "Test Band", "Test Album", 2001, trackTitles("Disc Song", 4), {}, 254);
+  const item = trackItemFor(album, 0);
+  const h = harness(album, () => ({ candidates: [] }));
+  h.cache.set(albumCacheKey(album.id), { albumId: album.id, resolvedAt: 0, expiresAt: Date.now() + 3_600_000, releases: [verifiedFor(album, "peer1", { kind: "plugin", all: true })], exhausted: true }, 3_600_000);
+  assert.deepEqual(slskIds(h.play(item)), ["slsk:peer1"]);
+  advance(h, 10_000);
+  assert.deepEqual(slskIds(h.play(item)), ["slsk:peer1"], "one return: nothing else is known, the source stays");
+  advance(h, 10_000);
+  const third = h.play(item);
+  assert.deepEqual(slskIds(third), [], "two returns: left out");
+  assert.ok(third.sources.length === 0);
+  // Forgotten after the memory.
+  advance(h, 11 * 60_000);
+  h.cache.set(albumCacheKey(album.id), { albumId: album.id, resolvedAt: 0, expiresAt: Date.now() + 3_600_000, releases: [verifiedFor(album, "peer1", { kind: "plugin", all: true })], exhausted: true }, 3_600_000);
+  assert.deepEqual(slskIds(h.play(item)), ["slsk:peer1"]);
+});
+
+test("slsk fail A: a cached album pick that points at a left-out peer is searched again and the next release answers", () => {
+  const album = albumOf("al-9602", "Test Band", "Test Album", 2001, trackTitles("Disc Song", 4), {}, 254);
+  const item = trackItemFor(album, 0);
+  const alt: SourceCandidate = { title: "Test Band - Test Album (2001) [FLAC]", indexer: "NZBgeek", nzbUrl: "https://nzb.test/alt", size: 150_000_000 };
+  const h = harness(album, (q) => {
+    if (q.kind === "indexer_search") return { candidates: [alt] };
+    if (q.kind === "release_files") return { candidates: [{ ...(q.candidate as SourceCandidate), files: filesOf(album.tracks.map((t, i) => `${pad2(i + 1)} ${t.title}.flac`)) }] };
+    if (q.kind === "usenet_check") return usenetOk(q.candidate as SourceCandidate);
+    return { candidates: [] };
+  });
+  h.cache.set(albumCacheKey(album.id), { albumId: album.id, resolvedAt: 0, expiresAt: Date.now() + 3_600_000, releases: [verifiedFor(album, "peer1", { kind: "plugin", all: true })], exhausted: true }, 3_600_000);
+  assert.deepEqual(slskIds(h.play(item)), ["slsk:peer1"]);
+  advance(h, 10_000);
+  h.play(item);
+  advance(h, 10_000);
+  const next = h.play(item);
+  assert.deepEqual(slskIds(next), ["nzb:alt"], h.logs.join("\n"));
+  assert.ok(h.calls.some((q) => q.kind === "indexer_search"), "the album was searched again");
+  assert.equal(next.sources[0].durationToleranceSec, 8, "the usual duration check stays on");
+});
+
+test("slsk fail A: an album record made while a peer is left out is not kept for a day", () => {
+  const album = albumOf("al-9606", "Test Band", "Test Album", 2001, trackTitles("Disc Song", 4), {}, 254);
+  const item = trackItemFor(album, 0);
+  const alt: SourceCandidate = { title: "Test Band - Test Album (2001) [FLAC]", indexer: "NZBgeek", nzbUrl: "https://nzb.test/alt", size: 150_000_000 };
+  const h = harness(album, (q) => {
+    if (q.kind === "indexer_search") return { candidates: [alt] };
+    if (q.kind === "release_files") return { candidates: [{ ...(q.candidate as SourceCandidate), files: filesOf(album.tracks.map((t, i) => `${pad2(i + 1)} ${t.title}.flac`)) }] };
+    if (q.kind === "usenet_check") return usenetOk(q.candidate as SourceCandidate);
+    return { candidates: [] };
+  });
+  h.cache.set(albumCacheKey(album.id), { albumId: album.id, resolvedAt: 0, expiresAt: Date.now() + 3_600_000, releases: [verifiedFor(album, "peer1", { kind: "plugin", all: true })], exhausted: true }, 3_600_000);
+  h.cache.set(`fresh_search_v1:${album.id}`, 1, 600_000); // the album's search was used up a moment ago
+  h.play(item);
+  advance(h, 10_000);
+  h.play(item);
+  advance(h, 10_000);
+  const next = h.play(item);
+  assert.deepEqual(slskIds(next), ["nzb:alt"], h.logs.join("\n"));
+  const rec = h.cache.get<{ expiresAt: number; releases: Array<{ releaseId: string }> }>(albumCacheKey(album.id))!;
+  assert.ok(!rec.releases.some((r) => r.releaseId.startsWith("plg:")));
+  assert.ok(rec.expiresAt - h.env.now() <= 10 * 60_000 + 1000, "short-lived record");
+});
+
+test("slsk fail B: after one return the other candidate comes first; a Soulseek answer is held by the host only briefly", () => {
+  const album = albumOf("al-9603", "Test Band", "Test Album", 2001, trackTitles("Disc Song", 4), {}, 254);
+  const item = trackItemFor(album, 0);
+  const h = harness(album, () => ({ candidates: [] }));
+  h.cache.set(albumCacheKey(album.id), {
+    albumId: album.id, resolvedAt: 0, expiresAt: Date.now() + 3_600_000, exhausted: true,
+    releases: [verifiedFor(album, "peer1", { kind: "plugin", all: true, score: 200 }), verifiedFor(album, "u1", { all: true, score: 100 })],
+  }, 3_600_000);
+  const first = h.play(item);
+  assert.deepEqual(slskIds(first), ["slsk:peer1", "nzb:u1"]);
+  assert.equal(first.ttlSec, 10, "the host asks again soon instead of replaying a dead pick");
+  advance(h, 10_000);
+  const again = h.play(item);
+  assert.deepEqual(slskIds(again), ["nzb:u1", "slsk:peer1"], "the Usenet release first, the Soulseek one kept last");
+  assertAllChecked(again.sources);
+  // A Usenet-only answer is held as before.
+  const solo = trackItemFor(album, 1);
+  h.cache.set(albumCacheKey(album.id), { albumId: album.id, resolvedAt: 0, expiresAt: Date.now() + 3_600_000, exhausted: true, releases: [verifiedFor(album, "u1", { all: true })] }, 3_600_000);
+  assert.equal(h.play(solo).ttlSec, 3600);
+});
+
+test("slsk fail B: no second request within the window, a request at once or an exclusion counts nothing", () => {
+  const album = albumOf("al-9604", "Test Band", "Test Album", 2001, trackTitles("Disc Song", 4), {}, 254);
+  const item = trackItemFor(album, 0);
+  const h = harness(album, () => ({ candidates: [] }));
+  h.cache.set(albumCacheKey(album.id), {
+    albumId: album.id, resolvedAt: 0, expiresAt: Date.now() + 3_600_000, exhausted: true,
+    releases: [verifiedFor(album, "peer1", { kind: "plugin", all: true, score: 200 }), verifiedFor(album, "u1", { all: true, score: 100 })],
+  }, 3_600_000);
+  for (let i = 0; i < 4; i++) {
+    h.play(item); // at once: under 5 s
+    advance(h, 2_000);
+  }
+  advance(h, 120_000);
+  h.play(item);
+  advance(h, 20_000);
+  h.play(item, ["nzb:https://nzb.test/u1"]);
+  advance(h, 70_000);
+  assert.deepEqual(slskIds(h.play(item)), ["slsk:peer1", "nzb:u1"], "never struck");
+});
+
+test("slsk fail C: a peer that failed for two tracks is left out of every other track of the album", () => {
+  const album = albumOf("al-9605", "Nirvana", "Nevermind", 1991, trackTitles("Disc Song", 5), {}, 254);
+  const h = harness(album, () => ({ candidates: [] }));
+  h.cache.set(albumCacheKey(album.id), {
+    albumId: album.id, resolvedAt: 0, expiresAt: Date.now() + 3_600_000, exhausted: true,
+    releases: [verifiedFor(album, "bats89", { kind: "plugin", all: true, score: 200 }), verifiedFor(album, "u1", { all: true, score: 100 })],
+  }, 3_600_000);
+  // Track 1 fails once (the host asks again), then track 2 does.
+  for (const idx of [0, 1]) {
+    const it = trackItemFor(album, idx);
+    h.play(it);
+    advance(h, 10_000);
+    h.play(it);
+    advance(h, 10_000);
+  }
+  for (const idx of [2, 3, 4]) {
+    const r = h.play(trackItemFor(album, idx));
+    assert.deepEqual(slskIds(r), ["nzb:u1"], `track ${idx + 1} does not use the peer`);
+  }
+});
