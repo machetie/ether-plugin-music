@@ -301,6 +301,20 @@ test("release day: a date that moved keeps the album hidden until the new date",
   assert.equal(h.held()["al-701"].releaseSec, sec(2026, 12, 30));
 });
 
+test("release day: with the call's time spent no album is fetched, and the entry is kept without a failure mark", () => {
+  const calls: string[] = [];
+  const h = harness((req) => { calls.push(req.url); return { status: 404, body: "" }; });
+  heldAt(h, "al-99", sec(2026, 12, 4));
+  h.setNow(Date.UTC(2026, 11, 4, 12, 0, 0));
+  const base = h.catalog.getCuratedSeed;
+  h.catalog.getCuratedSeed = (...a: any[]) => { h.setNow(Date.UTC(2026, 11, 4, 12, 0, 27)); return (base as any)(...a); };
+  const page = h.catalog.changes("v6-1.0");
+  assert.deepEqual(page.upserts!.filter((u) => u.id === "al-99"), []);
+  assert.ok(!calls.some((u) => /\/album\/99/.test(u)), calls.join(" "));
+  assert.ok(h.held()["al-99"]);
+  assert.equal(h.held()["al-99"].failSince, undefined);
+});
+
 // ---- step 5 ----
 test("sweep: a released album with no override and no seed owner is emitted under its own artist when that artist is a seed artist", () => {
   const h = harness();

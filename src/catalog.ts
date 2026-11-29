@@ -1773,12 +1773,15 @@ export class MusicCatalog {
   changes(since: string): KindChangePage {
     // The initial probe only records the baseline cursor: no work, no delete send.
     if (!since) return this.changesRaw(since);
+    const callStartMs = this.env.now();
     this.mergeUnreleasedSeed();
     const page = this.changesRaw(since);
     const hidden = this.hideUnreleased(page.upserts || []);
     const upserts = [...hidden];
     const ids = new Set(upserts.map((u) => u.id));
-    for (const it of this.releaseHeldAlbums(ids)) {
+    // The call as a whole stays inside the 26 s the refresh above budgets for: the release-day loads get what is left, at most RELEASE_FETCH_BUDGET_MS.
+    const fetchBudgetMs = Math.min(RELEASE_FETCH_BUDGET_MS, 26_000 - (this.env.now() - callStartMs));
+    for (const it of this.releaseHeldAlbums(ids, fetchBudgetMs)) {
       ids.add(it.id);
       upserts.push(it);
     }
@@ -1812,7 +1815,7 @@ export class MusicCatalog {
    * A failed or unfinished load keeps the entry for a later call; after RELEASE_GIVE_UP_MS of
    * failing it is dropped. At most RELEASE_MAX_PER_CALL albums per call.
    */
-  private releaseHeldAlbums(upsertIds: Set<string>): KindItem[] {
+  private releaseHeldAlbums(upsertIds: Set<string>, fetchBudgetMs: number): KindItem[] {
     const held = this.heldMap();
     const nowSec = Math.floor(this.env.now() / 1000);
     const due = Object.keys(held)
@@ -1837,13 +1840,13 @@ export class MusicCatalog {
       let album: LoadedAlbum | null = this.cache.get<LoadedAlbum>(`album_v2:${id}`);
       if (!album || album.incomplete || !Array.isArray(album.tracks) || album.tracks.length === 0) {
         album = null;
-        if (rateLimited || fetches >= RELEASE_MAX_FETCHES || this.env.now() - startMs >= RELEASE_FETCH_BUDGET_MS) continue;
+        if (rateLimited || fetches >= RELEASE_MAX_FETCHES || this.env.now() - startMs >= fetchBudgetMs || fetchBudgetMs < 500) continue;
         fetches++;
         let failed = false;
         try {
           const res = this.loadCanonicalAlbumResult(deezerId, {
             allowMusicBrainz: false,
-            timeoutMs: Math.max(500, Math.min(2_000, RELEASE_FETCH_BUDGET_MS - (this.env.now() - startMs))),
+            timeoutMs: Math.max(500, Math.min(2_000, fetchBudgetMs - (this.env.now() - startMs))),
           });
           if (res.album && !res.album.incomplete && res.album.tracks.length > 0) album = res.album;
           else failed = true;
