@@ -658,6 +658,8 @@ interface ResolveStage {
   listed?: ListedCandidate;
   /** The search behind this stage had indexers still running, timed out or failed. */
   searchIncomplete?: boolean;
+  /** The search behind this stage left some indexers out (a background job): no verdict a play trusts. */
+  filtered?: boolean;
   /** When the stage's probing began: lone partial sources are only waited past for so long. */
   startedAt?: number;
   /** The releases the record had when this search began: the new record never lacks one of them. */
@@ -2507,6 +2509,8 @@ export class AlbumResolver {
   private backgroundJob = false;
   /** Indexer ids a background search skips, listed once per call (null: not listed yet). */
   private backgroundSkip: string[] | null = null;
+  /** A search of this call went out with indexers left out: what it finds is no verdict a play may trust. */
+  private filteredSearch = false;
   /** A search was refused because the play used its 24: what it would have found is unknown, never a miss. */
   private searchCapped = false;
   /** The play record has been written (a call that never needed it, such as a cache hit, writes nothing). */
@@ -2694,6 +2698,7 @@ export class AlbumResolver {
     this.sendMode = "block";
     this.fast = false;
     this.backgroundJob = false;
+    this.filteredSearch = false;
     this.searchCapped = false;
     this.blockingOps = 0;
     this.longOps = 0;
@@ -2773,7 +2778,7 @@ export class AlbumResolver {
       if (cached.negative) {
         return this.missOnAlbum(item, excluded, albumId, this.negativeResponseTtlSec(cached), false);
       }
-      const sources = this.buildTrackSources(item, cached.releases, excluded);
+      const sources = this.buildTrackSources(item, cached.releases, excluded, cached.usenetExtra);
       if (sources.length > 0) {
         // The host asks again with no exclusion when it refused every source it was given (it
         // reports a failed source only on a failover inside a stream): then more is looked for
@@ -2870,7 +2875,7 @@ export class AlbumResolver {
       if (known) return this.offerSources(item, known.sources, known.releases, known.again, albumId);
       return this.missOnAlbum(item, excluded, albumId, fresh ? this.negativeResponseTtlSec(fresh) : NEGATIVE_RESPONSE_EMPTY_TTL_SEC, false, true);
     }
-    const built = this.buildTrackSources(item, fresh.releases, excluded);
+    const built = this.buildTrackSources(item, fresh.releases, excluded, fresh.usenetExtra);
     // The sources known before stay, even when this search did not find them again.
     const sources = known ? [...built, ...known.sources.filter((k) => !built.some((b) => b.id === k.id))] : built;
     if (sources.length === 0) {
@@ -3049,7 +3054,7 @@ export class AlbumResolver {
     if (!step.done) return answer([], known.releases);
     const fresh = this.cache.get<CachedAlbumResolution>(albumCacheKey(albumId));
     if (!fresh || fresh.negative) return answer([], known.releases);
-    return answer(this.buildTrackSources(item, fresh.releases, excluded), fresh.releases);
+    return answer(this.buildTrackSources(item, fresh.releases, excluded, fresh.usenetExtra), fresh.releases);
   }
 
   /**
@@ -3104,7 +3109,7 @@ export class AlbumResolver {
       promote();
       if (useHold && !this.songMayAnswer()) return null;
       const fresh = this.cache.get<CachedAlbumResolution>(albumCacheKey(albumId));
-      const sources = fresh && !fresh.negative ? this.buildTrackSources(item, fresh.releases, excluded) : [];
+      const sources = fresh && !fresh.negative ? this.buildTrackSources(item, fresh.releases, excluded, fresh.usenetExtra) : [];
       if (!fresh || sources.length === 0) return null;
       this.mutatePlay((p) => { p.via = "song-query"; });
       return this.offerSources(item, sources, fresh.releases, this.repeatOf(item, excluded), albumId);
@@ -3300,6 +3305,11 @@ export class AlbumResolver {
     }
     let plan = this.cache.get<RecordingPlan>(recordingPlanKey(isrc));
     if (!plan) {
+      // The setting is off: no lookup is made, so no slot is spent on one and nothing is waited for.
+      if (!this.settings.enrichMusicBrainz) {
+        this.env.log("debug", `resolve-recording: ${recording} stops: MusicBrainz is switched off`);
+        return ended(emptyTtlSec);
+      }
       // The MusicBrainz fetch may take 3.5 s: it starts only in a call that has time for it.
       const mbCached = this.cache.get(`mb:isrc:${isrc.toUpperCase()}`) !== null;
       if (!mbCached && !this.canStart("long", MB_LOOKUP_WORST_MS)) {
@@ -3468,6 +3478,7 @@ export class AlbumResolver {
     this.fast = false;
     this.backgroundJob = true;
     this.backgroundSkip = null;
+    this.filteredSearch = false;
     this.searchCapped = false;
     this.blockingOps = 0;
     this.longOps = 0;
@@ -3546,7 +3557,10 @@ export class AlbumResolver {
     /** The play already used its distinct searches: nothing was sent. */
     capped?: boolean;
   } {
-    const memoKey = searchMemoKey(entityId, query);
+    // A filtered (background) search has its own memo: a foreground play never reads or dedups on it.
+    const skipIndexers = this.backgroundJob ? this.backgroundSkipIndexers() : [];
+    if (skipIndexers.length > 0) this.filteredSearch = true;
+    const memoKey = searchMemoKey(entityId, query) + (skipIndexers.length > 0 ? ":bg" : "");
     const memo = this.cache.get<SearchQueryMemo>(memoKey, { fresh: true });
     const nowMs = this.env.now();
     const answerOf = (m: SearchQueryMemo) => ({
@@ -3626,7 +3640,6 @@ export class AlbumResolver {
     try {
       let res: ReturnType<HostEnv["sources"]["resolve"]>;
       try {
-        const skipIndexers = this.backgroundJob ? this.backgroundSkipIndexers() : [];
         res = this.env.sources.resolve({
           kind: "indexer_search",
           query,
@@ -3761,6 +3774,11 @@ export class AlbumResolver {
     if (stage && stage.excludedSig !== excludedSig) {
       stage = null;
     }
+    // A stage a background job left after a filtered search is not resumed by a play: it searches unfiltered.
+    if (stage && stage.filtered && !this.backgroundJob) {
+      this.cache.delete(this.stageKeyOf(albumId));
+      stage = null;
+    }
     if (stage) stage.wantedId = item.id;
 
     if (!stage) {
@@ -3847,6 +3865,7 @@ export class AlbumResolver {
         excludedSig,
         rawCandidateCount: searched.rawCount,
         searchIncomplete: searched.incomplete || undefined,
+        ...(this.filteredSearch ? { filtered: true } : {}),
         ...(searched.unscored ? { hadUnscored: true } : {}),
         ...(earlier ? { earlierReleases: earlier.releases.map((r) => ({ ...r })) } : {}),
         usenetChecksUsed: 0,
@@ -4004,6 +4023,8 @@ export class AlbumResolver {
     const wanted = stage.wantedId;
     const servesWanted = (v: VerifiedAlbumRelease) => !wanted || Boolean(v.tracks[wanted]);
     let finalReleases: VerifiedAlbumRelease[];
+    /** A Usenet archive kept beside a peer-to-peer release: offered after every release of the record, never ahead of one. */
+    let usenetExtra: VerifiedAlbumRelease | undefined;
     const fallbacks = () => {
       const archiveFallbacks = [...(stage.archiveFallbacks || [])].sort((a, b) => b.score - a.score);
       const debridFallbacks = [...(stage.debridFallbacks || [])].sort((a, b) => b.score - a.score);
@@ -4015,9 +4036,9 @@ export class AlbumResolver {
       if (!stage.verified.some(servesWanted)) finalReleases = [...finalReleases, ...fallbacks()];
       else if (finalReleases.some((v) => v.sourceKind === "plugin") && !finalReleases.some((v) => v.sourceKind === "usenet")) {
         // A peer-to-peer release alone ends the play when its one peer fails. A Usenet archive the host
-        // may pick the file out of (unverified) goes beside it, so the host can fail over to it.
-        const usenetFallback = [...(stage.archiveFallbacks || [])].sort((a, b) => b.score - a.score).find((v) => v.sourceKind === "usenet");
-        if (usenetFallback) finalReleases = [...finalReleases, usenetFallback];
+        // may pick the file out of (unverified) is kept beside them (CachedAlbumResolution.usenetExtra): it
+        // is offered after them and takes no part in deciding whether the record serves a track.
+        usenetExtra = [...(stage.archiveFallbacks || [])].sort((a, b) => b.score - a.score).find((v) => v.sourceKind === "usenet");
       }
     } else {
       finalReleases = fallbacks();
@@ -4031,6 +4052,12 @@ export class AlbumResolver {
       // The song query led to nothing playable: the album's record stands as it was.
       this.cache.delete(this.stageKeyOf(albumId));
       return { done: true, verifiedCount: 0 };
+    }
+    if (finalReleases.length === 0 && stage.filtered) {
+      // Nothing found by a search that left sources out (Soulseek, add-ons): that is not "nothing exists".
+      // No negative record; a play searches everything.
+      this.cache.delete(this.stageKeyOf(albumId));
+      return this.inconclusive(albumId);
     }
     if (finalReleases.length === 0 && (stage.searchIncomplete || stage.hadUnscored)) {
       // Nothing playable among what the indexers had answered so far: no verdict yet.
@@ -4064,6 +4091,9 @@ export class AlbumResolver {
       resumes: stage.resumes || 0,
       searchIncomplete: stage.searchIncomplete || undefined,
       excludedSig: stage.excludedSig || undefined,
+      ...(usenetExtra ? { usenetExtra } : {}),
+      // A filtered search never ends a search: the first play that needs more goes on, unfiltered.
+      ...(stage.filtered ? { filtered: true, exhausted: false } : {}),
     };
     this.cache.set(this.recordKeyOf(albumId), record, ttlMs);
     this.cache.delete(this.stageKeyOf(albumId));
@@ -4916,7 +4946,9 @@ export class AlbumResolver {
   private buildTrackSources(
     item: KindItem,
     releases: VerifiedAlbumRelease[],
-    excluded: Set<string>
+    excluded: Set<string>,
+    /** The record's extra Usenet fallback: added last, only when plugin sources are offered and no Usenet one is. */
+    usenetExtra?: VerifiedAlbumRelease
   ): PlayableSource[] {
     const hints = (item.hints || {}) as Record<string, unknown>;
     const durationSec = Number(hints.durationSec || item.fields?.duration || 0) || undefined;
@@ -4929,7 +4961,13 @@ export class AlbumResolver {
       .map((rel, i) => ({ rel, i }))
       // Among partial releases those the album's own search verified come before a single found by the song's query.
       .sort((a, b) => Number(Boolean(a.rel.partial)) - Number(Boolean(b.rel.partial)) || Number(Boolean(a.rel.viaSong)) - Number(Boolean(b.rel.viaSong)) || memberOf(a.rel) - memberOf(b.rel) || a.i - b.i);
-    for (const { rel, i } of order) {
+    let offeredPlugin = false;
+    let offeredUsenet = false;
+    const withExtra: Array<{ rel: VerifiedAlbumRelease; i: number; extra?: boolean }> = [...order];
+    if (usenetExtra) withExtra.push({ rel: usenetExtra, i: releases.length, extra: true });
+    for (const { rel, i, extra } of withExtra) {
+      // The extra fallback comes after every release, and only when it adds the Usenet source that is missing.
+      if (extra && (!offeredPlugin || offeredUsenet)) continue;
       if (isReleaseExcluded(excluded, rel.releaseId, rel.candidate, i)) continue;
       const trackMap = rel.tracks[item.id];
       if (!trackMap) continue;
@@ -4979,6 +5017,8 @@ export class AlbumResolver {
         });
       }
       sources.push(source);
+      if (rel.sourceKind === "plugin") offeredPlugin = true;
+      if (rel.sourceKind === "usenet") offeredUsenet = true;
     }
 
     return sources;

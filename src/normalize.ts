@@ -361,8 +361,11 @@ export function isRejectedReleaseForRequest(
   }
 
   // When requesting a studio album/EP/single, reject compilations & greatest hits unless requested.
-  if (requestedReleaseType === "album" || requestedReleaseType === "ep" || requestedReleaseType === "single") {
+  // soundtrack, remix and other were "album" before MusicBrainz named them: they keep the studio rules, except that a
+  // soundtrack may itself be a various-artists release.
+  if (requestedReleaseType !== "compilation" && requestedReleaseType !== "live") {
     if (
+      requestedReleaseType !== "soundtrack" &&
       !opts?.allowCompilations &&
       /\b(?:greatest\s+hits|best\s+of|the\s+very\s+best|anthology|compilation|various\s+artists|\bva\s+-|\bva\b|essential\s+collection|hits\s+collection|ultimate\s+collection|now\s+thats\s+what\s+i\s+call)\b/i.test(rel) &&
       !/\b(?:greatest\s+hits|best\s+of|anthology|compilation|essential|ultimate)\b/i.test(reqNorm)

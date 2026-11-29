@@ -750,8 +750,8 @@ export class MusicCatalog {
       }
       // A copy stored without MusicBrainz (browse and search never ask) gets it when a caller that may ask loads it.
       if (extra.allowMusicBrainz && this.settings.enrichMusicBrainz && !existing.incomplete && !existing.releaseGroupMbid && !existing.mbChecked) {
-        this.addMusicBrainz(existing);
-        this.cache.set(metaKey, existing, 7 * DAY_MS);
+        // Written only when MusicBrainz answered: a busy or failed call changes nothing and must not extend the copy's life.
+        if (this.addMusicBrainz(existing)) this.cache.set(metaKey, existing, 7 * DAY_MS);
       }
       return { album: existing, status: "ok" };
     }
@@ -966,13 +966,13 @@ export class MusicCatalog {
    * call are no answer (asked again by the next caller that may ask); "no such release group" is remembered
    * on the copy so it is not asked again while the copy lives. Deezer data stays; MusicBrainz only adds.
    */
-  private addMusicBrainz(album: CanonicalAlbum): void {
+  private addMusicBrainz(album: CanonicalAlbum): boolean {
     const res = this.mb.lookupReleaseGroupResult(album.artistName, album.title);
     if (res.status === "miss") {
       album.mbChecked = true;
-      return;
+      return true;
     }
-    if (res.status !== "ok") return;
+    if (res.status !== "ok") return false;
     const info = res.info;
     album.releaseGroupMbid = info.releaseGroupMbid;
     if (info.artistMbid) album.artistMbid = info.artistMbid;
@@ -993,6 +993,7 @@ export class MusicCatalog {
       if (caa?.front1200) album.coverXL = caa.front1200;
       if (caa?.front500) album.coverBig = caa.front500;
     }
+    return true;
   }
 
   /**

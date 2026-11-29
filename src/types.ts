@@ -272,7 +272,9 @@ export interface HostEnv {
 export type QualityPreference = "flac_preferred" | "lossless_only" | "high_bitrate";
 export type VideoQualityPreference = "uhd_preferred" | "1080p_preferred" | "balanced";
 export type CuratedSize = "compact" | "standard" | "large";
-export type ReleaseType = "album" | "ep" | "single" | "live" | "compilation" | "soundtrack" | "remix" | "other";
+/** Every release type the plugin can emit: each must be in the manifest's releaseType enum (the host refuses a batch otherwise). */
+export const RELEASE_TYPES = ["album", "ep", "single", "live", "compilation", "soundtrack", "remix", "other"] as const;
+export type ReleaseType = (typeof RELEASE_TYPES)[number];
 
 export interface PluginSettings {
   qualityPreference: QualityPreference;
@@ -380,6 +382,10 @@ export interface CachedAlbumResolution {
   probedRefs?: string[];
   /** How often the search went on for a track the cached releases did not serve. */
   resumes?: number;
+  /** An unverified Usenet archive kept beside a peer-to-peer release: offered after the others, never counted as serving a track. */
+  usenetExtra?: VerifiedAlbumRelease;
+  /** Found by a search that left some sources out (a background job): a play that needs more searches everything. */
+  filtered?: boolean;
   /** The last search behind this record had indexers still running, timed out or failed: it is not a verdict. */
   searchIncomplete?: boolean;
   /** The exclude set (sorted, joined) the record was resolved under; "" or absent: none. */

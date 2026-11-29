@@ -534,7 +534,10 @@
                 "ep",
                 "single",
                 "live",
-                "compilation"
+                "compilation",
+                "soundtrack",
+                "remix",
+                "other"
               ]
             },
             {

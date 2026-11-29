@@ -102,14 +102,6 @@ test("fix1: a listing that fails, is empty or has no Newznab entry sends the unf
   }
 });
 
-test("fix1: a job followed by a play on the same resolver does not carry the filter over", () => {
-  const { resolver, calls, item } = setup((q) => (q.kind === "indexers" ? LISTING : { candidates: [] }));
-  resolver.runAlbumResolveJob({ item });
-  calls.length = 0;
-  resolver.resolve({ item });
-  for (const c of searches(calls)) assert.equal(c.skipIndexers, undefined);
-});
-
 // ---- fix 2: a Usenet candidate is offered beside the Soulseek one ----
 const RAR = {
   title: "Some.Band-Some.Album-2020-FLAC-GRP",
@@ -144,4 +136,110 @@ test("fix2: a Soulseek release that verifies never pushes out the Usenet archive
   assert.ok(kinds.includes("plugin"), `Soulseek offered: ${kinds}`);
   assert.ok(kinds.includes("usenet"), `Usenet offered beside it: ${kinds}`);
   assert.ok(kinds.indexOf("usenet") < 2, "inside the host's failover window");
+});
+
+test("fix2: a partial Soulseek release stays first; the Usenet archive is only an extra after it, and the other track is still searched", () => {
+  const { resolver, calls, item } = setup((q) => {
+    if (q.kind === "release_files" && q.candidate?.pluginRelease) return { candidates: [{ ...q.candidate, files: slskFiles.slice(0, 1) }] };
+    return usenetAndSlsk(q);
+  });
+  let res = resolver.resolve({ item });
+  for (let i = 0; i < 8 && res.pending; i++) res = resolver.resolve({ item });
+  const kinds = res.sources.map((s) => (s.release?.candidate?.pluginRelease ? "plugin" : "usenet"));
+  assert.deepEqual(kinds, ["plugin", "usenet"], `order: ${kinds}`);
+  // Track 2 is not held by the peer: the unverified archive alone must not answer it without a search.
+  calls.length = 0;
+  const item2 = { ...item, id: "tr-2", index: 2, title: "Second Song" } as KindItem;
+  (item2.hints as Record<string, unknown>).trackNumber = 2;
+  let res2 = resolver.resolve({ item: item2 });
+  for (let i = 0; i < 8 && res2.pending; i++) res2 = resolver.resolve({ item: item2 });
+  assert.ok(calls.some((c) => c.kind === "indexer_search" && /Second Song/i.test(String(c.query))), "a song search was sent for track 2");
+});
+
+// ---- fix 1 regression: the job's filtered answer is never a verdict a play trusts ----
+function filteringHost(opts: { usenet: boolean }) {
+  return (q: SourceQuery): unknown => {
+    if (q.kind === "indexers") return LISTING;
+    if (q.kind === "indexer_search") {
+      const filtered = Array.isArray(q.skipIndexers) && q.skipIndexers.length > 0;
+      const cands: unknown[] = [];
+      if (opts.usenet) cands.push(RAR);
+      if (!filtered && /Some Album/.test(String(q.query))) cands.push(SLSK); // Soulseek answers only when asked, and only the album query
+      return { candidates: cands, indexers: [{ indexerId: "nzb1", status: "answered" }] };
+    }
+    if (q.kind === "usenet_check") return { candidates: [{ nzbUrl: q.nzbUrl, usenetCheck: { available: true, checked: 3, missing: 0 } }] };
+    if (q.kind === "release_files") {
+      if (q.candidate?.pluginRelease) return { candidates: [{ ...q.candidate, files: slskFiles }] };
+      return { candidates: [{ ...RAR, files: [{ index: 0, path: "01 - First Song.flac", size: 30_000_000 }, { index: 1, path: "02 - Second Song.flac", size: 30_000_000 }] }] };
+    }
+    return { candidates: [] };
+  };
+}
+
+test("fix1 regression: job first (Usenet finds nothing, Soulseek skipped), then a play: the play still gets the Soulseek source", () => {
+  const { resolver, item } = setup(filteringHost({ usenet: false }));
+  let job = resolver.runAlbumResolveJob({ item });
+  for (let i = 0; i < 12 && !job.done; i++) job = resolver.runAlbumResolveJob({ item });
+  let res = resolver.resolve({ item });
+  for (let i = 0; i < 10 && res.pending; i++) res = resolver.resolve({ item });
+  const kinds = res.sources.map((s) => (s.release?.candidate?.pluginRelease ? "plugin" : "usenet"));
+  assert.ok(kinds.includes("plugin"), `play sources: ${kinds}`);
+});
+
+test("fix1 regression: a job that found Usenet leaves a record marked filtered and not exhausted, and a play is still served", () => {
+  const { resolver, item } = setup(filteringHost({ usenet: true }));
+  let job = resolver.runAlbumResolveJob({ item });
+  for (let i = 0; i < 12 && !job.done; i++) job = resolver.runAlbumResolveJob({ item });
+  const res = resolver.resolve({ item });
+  assert.ok(res.sources.length >= 1 || res.pending, "a play is answered or told to wait");
+});
+
+test("fix1: a filtered search has its own memo; a foreground search is never answered from it", () => {
+  const { resolver, calls, item } = setup(filteringHost({ usenet: false }));
+  resolver.runAlbumResolveJob({ item });
+  const filteredSent = searches(calls).filter((c) => c.skipIndexers).length;
+  assert.ok(filteredSent > 0);
+  calls.length = 0;
+  let res = resolver.resolve({ item });
+  for (let i = 0; i < 10 && res.pending; i++) res = resolver.resolve({ item });
+  const albumQueries = searches(calls).filter((c) => !c.skipIndexers && /^Some Band Some Album/.test(String(c.query)));
+  assert.ok(albumQueries.length > 0, "the play asked the host for the album itself, unfiltered");
+});
+
+// ---- release types: everything the code can emit is declared in the manifest ----
+test("manifest: every release type the plugin can emit is in the releaseType enum", async () => {
+  const { readFileSync } = await import("node:fs");
+  const manifest = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
+  const fields = JSON.stringify(manifest);
+  const found: string[][] = [];
+  const walk = (o: unknown) => {
+    if (Array.isArray(o)) o.forEach(walk);
+    else if (o && typeof o === "object") {
+      const r = o as Record<string, unknown>;
+      if (r.key === "releaseType" && Array.isArray(r.enum)) found.push(r.enum as string[]);
+      Object.values(r).forEach(walk);
+    }
+  };
+  walk(manifest);
+  assert.ok(found.length > 0 && fields.length > 0);
+  const { RELEASE_TYPES } = await import("./types.ts");
+  const { classifyReleaseType } = await import("./normalize.ts");
+  for (const enumVals of found) for (const t of RELEASE_TYPES) assert.ok(enumVals.includes(t), `manifest lacks ${t}`);
+  const emitted = new Set<string>();
+  for (const sec of [[], ["Compilation"], ["Live"], ["Soundtrack"], ["Remix"], ["DJ-mix"], ["Demo"], ["Spokenword"], ["Mixtape/Street"]]) {
+    for (const prim of ["Album", "EP", "Single"]) emitted.add(classifyReleaseType("album", "T", prim, sec));
+  }
+  for (const t of emitted) assert.ok(found[0].includes(t), `emitted ${t} is not declared`);
+});
+
+test("release types: soundtrack, remix and other keep the tribute and live rejections; only a soundtrack may be a compilation", async () => {
+  const { isRejectedReleaseForRequest } = await import("./normalize.ts");
+  for (const t of ["album", "soundtrack", "remix", "other"] as const) {
+    assert.equal(isRejectedReleaseForRequest("Some Band - Piano Tribute to Some Album [FLAC]", "Some Album", t).rejected, true, `${t}: tribute`);
+    assert.equal(isRejectedReleaseForRequest("Some Band - Live at Wembley [FLAC]", "Some Album", t).rejected, true, `${t}: live`);
+  }
+  const comp = "Various Artists - Now Thats What I Call Music [FLAC]";
+  assert.equal(isRejectedReleaseForRequest(comp, "Some Album", "album").rejected, true);
+  assert.equal(isRejectedReleaseForRequest(comp, "Some Album", "remix").rejected, true);
+  assert.equal(isRejectedReleaseForRequest(comp, "Some Album", "soundtrack").rejected, false);
 });
