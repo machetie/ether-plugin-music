@@ -1828,20 +1828,20 @@ test("0.2.5: KVCache auto-evicts low-priority dz:* entries on quota_exceeded and
     sources: { resolve: () => ({ candidates: [] }) },
   };
 
-  // Fill store to quota with legacy & bulky dz:* entries + 1 protected alb_rel_v19 key.
+  // Fill store to quota with legacy & bulky dz:* entries + 1 protected alb_rel_v20 key.
   store.set("alb_rel_v5:al-1", JSON.stringify({ v: {}, e: now + 60_000 }));
   store.set("dz:album:123", JSON.stringify({ v: { big: "x".repeat(500) }, e: now + 60_000 }));
   store.set("dz:artist:27:albums:p:0:100", JSON.stringify({ v: { data: [] }, e: now + 60_000 }));
   store.set("dz:search:ar:daft:8", JSON.stringify({ v: { data: [] }, e: now + 60_000 }));
-  store.set("alb_rel_v19:al-keep", JSON.stringify({ v: { keep: true }, e: now + 60_000 }));
+  store.set("alb_rel_v20:al-keep", JSON.stringify({ v: { keep: true }, e: now + 60_000 }));
 
   const cache = new KVCache(env);
-  // 1. Writing a new alb_rel_v19 key while at quota must auto-evict low-priority bloat and succeed!
-  cache.set("alb_rel_v19:al-new", { ok: true }, 60_000);
-  assert.ok(store.has("alb_rel_v19:al-new"), "new alb_rel_v19 write must succeed after quota auto-eviction");
-  assert.ok(store.has("alb_rel_v19:al-keep"), "existing alb_rel_v19 entry must be preserved");
+  // 1. Writing a new alb_rel_v20 key while at quota must auto-evict low-priority bloat and succeed!
+  cache.set("alb_rel_v20:al-new", { ok: true }, 60_000);
+  assert.ok(store.has("alb_rel_v20:al-new"), "new alb_rel_v20 write must succeed after quota auto-eviction");
+  assert.ok(store.has("alb_rel_v20:al-keep"), "existing alb_rel_v20 entry must be preserved");
 
-  // 2. sweepLegacyBloat cleans remaining legacy prefixes + bulky dz:* keys while keeping album_v2 & alb_rel_v19.
+  // 2. sweepLegacyBloat cleans remaining legacy prefixes + bulky dz:* keys while keeping album_v2 & alb_rel_v20.
   maxKeys = 50;
   store.set("album_meta:al-old", JSON.stringify({ v: {}, e: now + 60_000 }));
   store.set("alb_stage_v4:al-old", JSON.stringify({ v: {}, e: now + 60_000 }));
@@ -1858,8 +1858,8 @@ test("0.2.5: KVCache auto-evicts low-priority dz:* entries on quota_exceeded and
   assert.equal(store.has("dz:album:999"), false);
   assert.equal(store.has("dz:artist:27:albums:p:100:100"), false);
   assert.equal(store.has("album_v2:al-keep"), true);
-  assert.equal(store.has("alb_rel_v19:al-keep"), true);
-  assert.equal(store.has("alb_rel_v19:al-new"), true);
+  assert.equal(store.has("alb_rel_v20:al-keep"), true);
+  assert.equal(store.has("alb_rel_v20:al-new"), true);
 });
 
 test("0.2.6: stops at the first query that yields a well-matched release and skips strictly narrower variants on 0 results", () => {
@@ -5398,7 +5398,7 @@ coldTest("cold start: a search the play's cap refused is never remembered as a m
   }));
   const mb = JSON.stringify({ recordings: [{ "artist-credit": [{ name: "ADÉLA" }], releases }] });
   const negatives = (h: { kvMapKeys: () => string[]; read: (k: string) => { negative?: boolean } | null }) =>
-    h.kvMapKeys().filter((k) => k.startsWith("alb_rel_v19:") && h.read(k)?.negative);
+    h.kvMapKeys().filter((k) => k.startsWith("alb_rel_v20:") && h.read(k)?.negative);
   for (const used of [24, 22]) {
     const h = coldStartHost({ mb, answer: () => ({ candidates: [] }) });
     h.cache.set(`play_v1:${h.item.id}`, {
@@ -5416,11 +5416,11 @@ coldTest("cold start: a search the play's cap refused is never remembered as a m
     };
     const neg = negatives({ kvMapKeys: () => keys, read });
     if (used === 24) {
-      assert.deepEqual(keys.filter((k) => k.startsWith("alb_rel_v19:")), [], "nothing was searched, nothing is concluded");
+      assert.deepEqual(keys.filter((k) => k.startsWith("alb_rel_v20:")), [], "nothing was searched, nothing is concluded");
     } else {
       // Two searches were left (the kick-off and the album's): the album answered, complete and empty, which is a real verdict.
-      assert.ok(!keys.some((k) => k.startsWith("alb_rel_v19:rec-")), `no recording record: ${keys.join(" ")}`);
-      assert.deepEqual(neg.filter((k) => k.startsWith("alb_rel_v19:rec-")), []);
+      assert.ok(!keys.some((k) => k.startsWith("alb_rel_v20:rec-")), `no recording record: ${keys.join(" ")}`);
+      assert.deepEqual(neg.filter((k) => k.startsWith("alb_rel_v20:rec-")), []);
     }
     const state = h.cache.get<{ tried: string[]; attempts: Record<string, number> }>(`trk_q_v2:${h.album.id}:${h.item.id}`);
     assert.ok(!(state?.tried || []).includes("ADELA Nicole Kidman") || used === 22, `a query that was never sent is not marked tried: ${JSON.stringify(state)}`);
@@ -5451,11 +5451,11 @@ function fillStoreAtQuota(store: Map<string, string>, now: number, total = 10_00
   const add = (prefix: string, n: number) => { for (let i = 0; i < n; i++) put(`${prefix}${i}`); };
   for (const [v, n] of [[6, 6], [7, 4], [8, 13], [11, 69], [12, 35], [14, 62], [15, 63], [16, 60]]) add(`alb_rel_v${v}:al-`, n);
   add("trk_q_v1:al-", 25);
-  add("alb_rel_v19:al-", 28);
+  add("alb_rel_v20:al-", 28);
   add("trk_q_v2:al-", 10);
   add("search_retry:al-", 20);
   add("sq_v1:al-", 40);
-  add("alb_stage_v12:al-", 3);
+  add("alb_stage_v13:al-", 3);
   add("play_v1:tr-", 5);
   add("served_v1:tr-", 5);
   add("dz:search:x", 15);
@@ -5589,7 +5589,7 @@ coldTest("cold start: a lone Soulseek single among four candidates is not held p
 
 function fillStoreNoDead(store: Map<string, string>, now: number): void {
   const put = (k: string) => store.set(k, JSON.stringify({ v: { k }, exp: now + 24 * 3_600_000 }));
-  for (let i = 0; i < 28; i++) put(`alb_rel_v19:al-${i}`);
+  for (let i = 0; i < 28; i++) put(`alb_rel_v20:al-${i}`);
   for (let i = 0; i < 20; i++) put(`sq_v1:al-${i}`);
   for (const k of ["rl:deezer:win", "kv:bloat_swept:v1"]) put(k);
   for (let i = 0; store.size < 10_000; i++) put(`album_v2:al-${100_000 + ((i * 7919) % 900_000)}`);

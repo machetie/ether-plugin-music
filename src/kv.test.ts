@@ -47,8 +47,8 @@ test("defect B: at the key cap a high-value write evicts a low-value entry inste
   for (let i = 0; i < 10; i++) cache.set(`sq_v1:al-${i}:q`, { i }, HOUR);
   assert.equal(h.store.size, 10);
   const other = new KVCache(h.env); // a later request: nothing in memory
-  other.set("alb_rel_v19:al-new", { releases: [] }, 24 * HOUR);
-  assert.ok(h.store.has("alb_rel_v19:al-new"), "high-value entry stored");
+  other.set("alb_rel_v20:al-new", { releases: [] }, 24 * HOUR);
+  assert.ok(h.store.has("alb_rel_v20:al-new"), "high-value entry stored");
   assert.equal(h.store.size, 10);
   assert.equal([...h.store.keys()].filter((k) => k.startsWith("sq_v1:")).length, 9, "one memo was evicted");
 });
@@ -58,8 +58,8 @@ test("defect B: dead versions go before anything else, whatever else is there", 
   const cache = new KVCache(h.env);
   cache.set("alb_rel_v12:al-dead", { a: 1 }, 24 * HOUR); // a version nothing reads any more
   for (let i = 0; i < 5; i++) cache.set(`sq_v1:live-${i}`, { i }, 24 * HOUR);
-  new KVCache(h.env).set("alb_rel_v19:al-new", { r: 1 }, HOUR);
-  assert.ok(h.store.has("alb_rel_v19:al-new"));
+  new KVCache(h.env).set("alb_rel_v20:al-new", { r: 1 }, HOUR);
+  assert.ok(h.store.has("alb_rel_v20:al-new"));
   assert.equal(h.store.has("alb_rel_v12:al-dead"), false, "the dead version was evicted first");
   assert.equal([...h.store.keys()].filter((k) => k.startsWith("sq_v1:")).length, 5, "live memos untouched");
 });
@@ -67,16 +67,16 @@ test("defect B: dead versions go before anything else, whatever else is there", 
 test("defect B: the lowest class goes first; rate gates and the resolver's current records survive", () => {
   const h = makeCappedHost(6);
   const cache = new KVCache(h.env);
-  cache.set("alb_rel_v19:al-1", { r: 1 }, 24 * HOUR);
+  cache.set("alb_rel_v20:al-1", { r: 1 }, 24 * HOUR);
   cache.set("album_v2:al-1", { a: 1 }, 24 * HOUR);
   cache.set("dz:search:x", { n: 1 }, 24 * HOUR);
   h.env.kv.put("rl:deezer:win", "[1]");
   cache.set("sq_v1:old", { q: 1 }, 2 * HOUR);
   cache.set("sq_v1:newer", { q: 2 }, 20 * HOUR);
-  new KVCache(h.env).set("alb_stage_v12:al-2", { s: 1 }, HOUR);
-  assert.ok(h.store.has("alb_stage_v12:al-2"));
+  new KVCache(h.env).set("alb_stage_v13:al-2", { s: 1 }, HOUR);
+  assert.ok(h.store.has("alb_stage_v13:al-2"));
   assert.equal(h.store.has("dz:search:x"), false, "the lowest class went");
-  for (const k of ["sq_v1:old", "sq_v1:newer", "alb_rel_v19:al-1", "album_v2:al-1", "rl:deezer:win"]) {
+  for (const k of ["sq_v1:old", "sq_v1:newer", "alb_rel_v20:al-1", "album_v2:al-1", "rl:deezer:win"]) {
     assert.ok(h.store.has(k), `${k} kept`);
   }
 });
@@ -85,8 +85,8 @@ test("defect B: the byte cap evicts too", () => {
   const h = makeCappedHost(1000, 3000);
   const cache = new KVCache(h.env);
   for (let i = 0; i < 3; i++) cache.set(`sq_v1:${i}`, { pad: "x".repeat(600) }, HOUR);
-  new KVCache(h.env).set("alb_rel_v19:big", { pad: "y".repeat(1200) }, HOUR);
-  assert.ok(h.store.has("alb_rel_v19:big"));
+  new KVCache(h.env).set("alb_rel_v20:big", { pad: "y".repeat(1200) }, HOUR);
+  assert.ok(h.store.has("alb_rel_v20:big"));
 });
 
 test("defect B: normal writes never list or scan the store", () => {
@@ -136,7 +136,7 @@ test("kvKeyClass: priority table", () => {
   assert.equal(kvKeyClass("dz:artist:1"), 2);
   assert.equal(kvKeyClass("mb:rg:x"), 2);
   assert.equal(kvKeyClass("album_v2:al-1"), 3);
-  assert.equal(kvKeyClass("alb_rel_v19:al-1"), 4);
+  assert.equal(kvKeyClass("alb_rel_v20:al-1"), 4);
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -151,11 +151,11 @@ function liveStoreHost() {
   const add = (prefix: string, n: number) => { for (let i = 0; i < n; i++) put(`${prefix}${i}`); };
   for (const [v, n] of [[6, 6], [7, 4], [8, 13], [11, 69], [12, 35], [14, 62], [15, 63], [16, 60]]) add(`alb_rel_v${v}:al-`, n);
   add("trk_q_v1:al-", 25);
-  add("alb_rel_v19:al-", 28);
+  add("alb_rel_v20:al-", 28);
   add("trk_q_v2:al-", 10);
   add("search_retry:al-", 20);
   add("sq_v1:al-", 40);
-  add("alb_stage_v12:al-", 3);
+  add("alb_stage_v13:al-", 3);
   add("play_v1:tr-", 5);
   add("served_v1:tr-", 5);
   add("rec_plan_v2:", 3);
@@ -211,11 +211,11 @@ test("kv at the limit: dead versions go first; current resolver records and cont
   for (const prefix of ["alb_rel_v6:", "alb_rel_v7:", "alb_rel_v8:", "alb_rel_v11:", "alb_rel_v12:", "alb_rel_v14:", "alb_rel_v15:", "alb_rel_v16:", "trk_q_v1:"]) {
     assert.deepEqual(keysWith(h.store, prefix), [], `${prefix} removed`);
   }
-  assert.equal(keysWith(h.store, "alb_rel_v19:").length, 28);
+  assert.equal(keysWith(h.store, "alb_rel_v20:").length, 28);
   assert.equal(keysWith(h.store, "trk_q_v2:").length, 10);
   assert.equal(keysWith(h.store, "search_retry:").length, 20);
   assert.equal(keysWith(h.store, "sq_v1:").length, 40);
-  assert.equal(keysWith(h.store, "alb_stage_v12:").length, 3);
+  assert.equal(keysWith(h.store, "alb_stage_v13:").length, 3);
   assert.equal(keysWith(h.store, "play_v1:").length, 5 + 1);
   assert.equal(keysWith(h.store, "served_v1:").length, 5);
   assert.equal(keysWith(h.store, "rec_plan_v2:").length, 3);
@@ -241,7 +241,7 @@ test("kv on the /resolve path: a quota failure reads no single key and does not 
   assert.ok(bigLists < 2_000, `only narrow listings: ${bigLists} keys listed`);
   assert.ok(h.ops.getKeys.every((k) => k === "kv:evict_pool:v1"), `no per-key reads: ${h.ops.getKeys.join(",")}`);
   assert.ok(h.ops.delete <= 40, `a small batch: ${h.ops.delete}`);
-  assert.equal(keysWith(h.store, "alb_rel_v19:").length, 28, "the current records stay");
+  assert.equal(keysWith(h.store, "alb_rel_v20:").length, 28, "the current records stay");
 
   // After a background pass left its pool: no listing at all, a fixed batch of catalogue copies, still no reads of entries.
   const bg = liveStoreHost();

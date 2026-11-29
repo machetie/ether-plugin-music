@@ -317,3 +317,63 @@ test("symbol spellings of the artist: P!nk / Pink, Ke$ha / Kesha, M.I.A. / MIA",
   // Aliases stay refused.
   assert.deepEqual(fallbackIds(albumOf("Kanye West", "Some Song", ["Some Song"]), "X - Some Song [FLAC]", ["01 - Ye - Some Song.flac"]), []);
 });
+
+// ---- round 4 ----
+
+test("round 4: an artist with a slash plus an uncredited guest is a lead (fallback)", () => {
+  for (const [artist, album, written] of [["AC/DC", "Back in Black", "AC/DC"], ["Foo/Bar", "Some Record", "Foo/Bar"]]) {
+    const a = albumOf(artist, album, ["Some Song"]);
+    const rel = `${artist} - ${album} (2025) [FLAC]`;
+    for (const name of [
+      `01 - ${written} feat. Guest - Some Song.flac`, `01 - ${written} ft. Guest - Some Song.flac`, `01 - ${written} & Guest - Some Song.flac`,
+      `01 - ${written}, Guest - Some Song.flac`, `01 - ${written} with Guest - Some Song.flac`, `01 - ${written} and Guest - Some Song.flac`,
+      `01 - ${written} (feat. Guest) - Some Song.flac`, `${written} feat. Guest - Some Song.flac`, `01. ${written} feat. Guest - Some Song.flac`,
+      `01 ${written} feat. Guest - Some Song.flac`, `01 - ${written} - Some Song.flac`, `01 - ${written.toLowerCase()} feat. Guest - Some Song.flac`,
+    ]) {
+      assert.deepEqual(fallbackIds(a, rel, [name]), ["tr-1"], `${artist}: ${name}`);
+    }
+    for (const name of ["01 - Other Band feat. Guest - Some Song.flac", "01 - Other Band - Some Song.flac"]) {
+      assert.deepEqual(fallbackIds(a, rel, [name]), [], `${artist}: ${name}`);
+    }
+  }
+  // A whole album of such names.
+  const titles = ["Alpha Road", "Beta Sky", "Gamma Ray", "Delta Force"];
+  const acdc = albumOf("AC/DC", "Back in Black", titles);
+  assert.deepEqual(fallbackIds(acdc, "AC/DC - Back in Black (2025) [FLAC]", titles.map((t, i) => `0${i + 1} - AC/DC feat. Guest - ${t}.flac`)), ["tr-1", "tr-2", "tr-3", "tr-4"]);
+});
+
+test("round 4: a dashed standard label after the title is no lead (fallback)", () => {
+  const song = albumOf("A", "Alb", ["Song"]);
+  const rel = "A - Alb (2025) [FLAC]";
+  for (const label of ["Single Version", "Album Version", "LP Version", "Stereo Mix", "Mono"]) {
+    assert.deepEqual(fallbackIds(song, rel, [`01 - Song - ${label}.flac`]), ["tr-1"], label);
+  }
+  // With an artist in front the label is a note on the title, as before.
+  assert.deepEqual(fallbackIds(song, rel, ["01 - A - Song - Single Version.flac"]), ["tr-1"]);
+  assert.deepEqual(fallbackIds(song, rel, ["01 - A - Song - Stereo Mix.flac"]), []);
+  for (const label of ["Live", "Remix", "Acoustic", "Instrumental", "Foo Remix", "Original Mix"]) {
+    assert.deepEqual(fallbackIds(song, rel, [`01 - Song - ${label}.flac`]), [], label);
+  }
+  // Another artist's file stays refused, whatever follows.
+  assert.deepEqual(fallbackIds(song, rel, ["01 - Other Band - Song - Single Version.flac"]), []);
+});
+
+test("round 4: source, format and side tags in front of the title are no lead (fallback)", () => {
+  for (const tag of ["PBTHAL", "HDtracks", "12 inch", "7 inch", "45 RPM", "B"]) {
+    for (const name of [`${tag} - Ordinary.flac`, `01 - ${tag} - Ordinary.flac`]) assert.deepEqual(fallbackIds(ordinary(), ORD_REL, [name]), ["tr-1"], name);
+  }
+  for (const tag of ["U2", "M83", "T2", "E-40", "2Pac", "50 Cent", "Someone Else"]) {
+    for (const name of [`${tag} - Ordinary.flac`, `01 - ${tag} - Ordinary.flac`]) assert.deepEqual(fallbackIds(ordinary(), ORD_REL, [name]), [], name);
+  }
+});
+
+test("round 4: an unbracketed 'performed by' / 'in the style of' note is refused like the bracketed one (fallback)", () => {
+  for (const name of [
+    "01 - Ordinary performed by Foo.flac", "01 - Ordinary in the style of Alex Warren.flac", "01 - Ordinary originally performed by Alex Warren.flac",
+    "01 - Ordinary (performed by Foo).flac",
+  ]) assert.deepEqual(fallbackIds(ordinary(), ORD_REL, [name]), [], name);
+  assert.deepEqual(fallbackIds(ordinary(), ORD_REL, ["01 - Ordinary.flac"]), ["tr-1"]);
+  // A track whose own title holds the phrase keeps its file.
+  const own = albumOf("Foo", "Hits", ["Song in the Style of Elvis"]);
+  assert.deepEqual(fallbackIds(own, "Foo - Hits [FLAC]", ["01 - Foo - Song in the Style of Elvis.flac"]), ["tr-1"]);
+});

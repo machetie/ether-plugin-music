@@ -1298,6 +1298,10 @@ export function matchAlbumReleaseFiles(
     return emptyFail(`mismatched track count: ${audioFiles.length} audio files vs ${canonicalCount} expected`);
   }
 
+  const slashArtists = Array.from(
+    new Set([album.artistName, ...album.tracks.flatMap((t) => [t.artistName, ...(t.featuredArtists || [])])].map((a) => String(a || "").trim()).filter((a) => a.includes("/")))
+  );
+
   // Precompute normalized title forms ONCE per file & track (critical for 40-80 track box sets in WASM).
   const parsedFiles = audioFiles.map((af) => {
     const parsed = parseTrackFilename(af.file.path, album.discCount);
@@ -1311,6 +1315,10 @@ export function matchAlbumReleaseFiles(
         parsed.disc = Number(archDisc[1]);
       }
     }
+    // The name as the lead and version-note rules read it: an artist's slash is no folder, and a dashed
+    // standard label after the title ("Song - Single Version") is no title.
+    const parsedRead = parseTrackFilename(neutralizeSlashArtists(af.file.path, slashArtists), album.discCount);
+    const reading = parseTrackFilename(withoutDashedLabel(neutralizeSlashArtists(af.file.path, slashArtists)), album.discCount);
     const cleanGuess = stripFeaturing(stripEditionSuffix(parsed.titleGuess));
     const cleanBase = stripFeaturing(parsed.baseName);
     const guessNorm = normalizeText(parsed.titleGuess);
@@ -1320,11 +1328,16 @@ export function matchAlbumReleaseFiles(
       ...af,
       parsed,
       // Another version of the song, or another artist's: what the name says besides the title.
-      noteWords: noteVersionWords(parsed.titleGuess, (q) => CATALOGUE_LABEL_RE.test(q)),
-      leadCollab: ((c) => (c ? prepareCollaboration(c) : null))(fileLeadCollaboration(parsed.rest, parsed.baseName)),
+      noteWords: noteVersionWords(reading.titleGuess, (q) => CATALOGUE_LABEL_RE.test(q)),
+      leadCollab: ((c) => (c ? prepareCollaboration(c) : null))(fileLeadCollaboration(reading.rest, reading.baseName)),
       // The ways the name can be read as "segments in front of a title"; empty when none has a lead.
       guessKey: normalizeTitleKey(parsed.titleGuess),
-      leadRuns: ((cands) => (cands.some((c) => c.lead.length > 0) ? cands : []))(fileTitleCandidates(parsed.rest, parsed.baseName))
+      leadRuns: ((cands) => (cands.some((c) => c.lead.length > 0) ? cands : []))(
+        // A dashed standard label also keeps the readings of the whole name: the nearest reading decides.
+        reading === parsedRead
+          ? fileTitleCandidates(reading.rest, reading.baseName)
+          : [...fileTitleCandidates(reading.rest, reading.baseName), ...fileTitleCandidates(parsedRead.rest, parsedRead.baseName)]
+      )
         .map((c0) => {
           // Numbering and format tags in front of a title name nobody: "D1T01", "A1", "WEB".
           const c = { ...c0, lead: c0.lead.filter((seg) => !isNonLeadSegment(seg)) };
@@ -1592,13 +1605,35 @@ function expectedLeadOf(
   return { artists, albums: albumTitles, releaseSegments, variousArtists: isVariousArtistsName(album.artistName) };
 }
 
+/** A path with the slash of an artist's own name ("AC/DC") written as "_", so it is no folder separator. */
+function neutralizeSlashArtists(path: string, artists: string[]): string {
+  let out = path;
+  for (const a of artists) out = out.replace(new RegExp(a.replace(/[.*+?^${}()|[\]\\\/]/g, "\\$&"), "gi"), a.replace(/\//g, "_"));
+  return out;
+}
+
+// A dashed note after the title that only says which standard cut of the song the file is.
+const DASHED_STANDARD_LABEL_RE = /\s+[-\u2013\u2014]\s+(?:single version|album version|lp version|stereo mix|mono)\s*(?=\.[^.\/]*$|$)/i;
+/** A path without a dashed standard label after the title ("01 - Song - Single Version.flac" -> "01 - Song.flac"). */
+function withoutDashedLabel(path: string): string {
+  const base = path.replace(/\\/g, "/").split("/").pop() || "";
+  const stripped = base.replace(DASHED_STANDARD_LABEL_RE, "");
+  if (stripped === base) return path;
+  // Only a name with no artist in front of its title ("01 - Song - Single Version"): after an artist the
+  // label stays a note on the title, as before.
+  const left = parseTrackFilename(stripped).rest;
+  if (!/[\p{L}\p{N}]/u.test(left) || /\s[-\u2013\u2014]\s/.test(left)) return path;
+  return path.slice(0, path.length - base.length) + stripped;
+}
+
 // Vocabulary of segments that say how a file is numbered or where it comes from, not who made it.
 const TAG_WORDS = new Set(
   (
     "web flac mp3 aac alac wav ogg opus cd cds vinyl lp ep sacd dsd dvd digital bonus deluxe studio single album stereo mono " +
     "explicit clean official audio video lyrics lyric hq hi res hires lossless rip remaster remastered remastering " +
     "itunes qobuz tidal bandcamp deezer spotify amazon apple youtube v0 v2 cbr vbr kbps khz hz bit " +
-    "disc disk track tr trk side vol volume part pt no cd"
+    "disc disk track tr trk side vol volume part pt no cd " +
+    "pbthal hdtracks inch rpm"
   ).split(" ")
 );
 const NUMBERING_WORD_RE = /^(?:\d+(?:\.\d+)?(?:bit|khz|hz|kbps|k|mhz)?|d\d{1,2}(?:t\d{1,3})?|[a-h]{1,2}\d{1,2}|(?:19|20)\d\d)$/;
@@ -1615,8 +1650,8 @@ function isNonLeadSegment(seg: string): boolean {
   if (words.length === 0) return true;
   return words.every((w, i) => {
     if (NUMBERING_WORD_RE.test(w) || TAG_WORDS.has(w)) return true;
-    // A single letter naming a side, disc or part: "Side B", "Part A".
-    return /^[a-z]$/.test(w) && i > 0 && UNIT_WORDS.has(words[i - 1]);
+    // A single letter naming a side, disc or part ("Side B", "Part A"), or standing alone as the side ("B - Title").
+    return /^[a-z]$/.test(w) && (words.length === 1 || (i > 0 && UNIT_WORDS.has(words[i - 1])));
   });
 }
 

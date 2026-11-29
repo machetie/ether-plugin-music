@@ -5,9 +5,9 @@
  */
 export const KV_KEYS = {
   /** Verified releases of an album (24 h). */
-  albumRelease: "alb_rel_v19:",
+  albumRelease: "alb_rel_v20:",
   /** An album resolve in progress (2 min). */
-  albumStage: "alb_stage_v12:",
+  albumStage: "alb_stage_v13:",
   /** Which song queries were tried for a track. */
   trackQuery: "trk_q_v2:",
   /** The other releases of a recording being searched. */

@@ -1160,6 +1160,10 @@ export function noteVersionWords(fileTitle: string, ignore?: (note: string) => b
       for (const w of core.length > 0 ? core : words) if (!out.includes(w)) out.push(w);
     }
   }
+  // "Ordinary performed by Foo", "Ordinary in the style of Foo": the bracketed credit without its brackets
+  // (after at least one word of title).
+  const credit = sig.base.match(/^\S+(?: \S+)*? (originally performed by|performed by|in the style of) \S/);
+  if (credit && !out.includes(credit[1])) out.push(credit[1]);
   for (const q of sig.quals) {
     if (ignore && ignore(q)) continue;
     const words = versionWordsOf(q);
