@@ -26,6 +26,7 @@ import {
 import { MusicBrainzClient } from "./musicbrainz.ts";
 import { UNRELEASED_SEED } from "./unreleased-seed.ts";
 import { HostLookup, type HeldRow } from "./host-holds.ts";
+import { STALE_CHARTING_ALBUMS } from "./charting-stale-seed.ts";
 import { DEFAULT_CHART_COUNTRIES, parseChartCountriesEx, type ChartCountry } from "./charts.ts";
 import { GENRE_CHARTS, GENRE_TO_DEEZER_ID, ICONIC_ARTISTS, DECADE_QUERIES } from "./curated.ts";
 import {
@@ -368,6 +369,24 @@ const FILL_QUEUE_MAX = 6_000;
 const FILL_BUDGET_MS = 10_000;
 const FILL_BYTES_MAX = 2_500_000;
 
+/** How many of Deezer's worldwide chart tracks set "Popular albums right now" and "Top songs". */
+export const CHART_NOW_TRACKS = 100;
+/** What the chart tags follow. Control key, never evicted. */
+const CHART_NOW_KEY = "kv:chart_now:v1";
+/** Set once the stale "Charting" tags of earlier builds (charting-stale-seed.ts) were queued for clearing. */
+const CHARTING_CLEANED_KEY = "kv:charting_cleaned:v1";
+/** Tag re-sends per entry and bucket while the host does not show the wanted state. */
+const CHART_NOW_SENDS = 3;
+/** The chart read of a bucket: albums and tracks on it (`done`: the host showed the tag this bucket, `n`: sends),
+ * and what left it (`clear`, re-sent without the tag; never deleted). */
+export interface ChartNowRec {
+  bucket: string;
+  albums: Record<string, { n?: number; done?: boolean }>;
+  tracks: Record<string, { a: string; n?: number; done?: boolean }>;
+  clear: Array<{ id: string; kind: "album" | "track"; a?: string; n?: number }>;
+  failed?: { bucket: string; n: number };
+}
+
 /** A pick refused with rate-limit semantics (403, 429, quota) on this many calls in a row is
  * skipped for the pass instead of holding it up. */
 const CHART_PICK_MAX_FAILS = 2;
@@ -544,6 +563,9 @@ export class MusicCatalog {
   private fillNewAlbumRows = new WeakSet<KindItem>();
   private fillExpandRows = new WeakSet<KindItem>();
   private chartTagRows = new WeakSet<KindItem>();
+  private chartNowMemo: ChartNowRec | null = null;
+  /** Chart albums (and tracks) the host lacks, handed from the chart tags to the fill queue in this call. */
+  private chartFill: Array<{ a: number; t: number[] }> = [];
   /** The response number the host sent back as `since`, and the one this /changes call returns. */
   private sinceSeq = 0;
   /** False for a plain cursor (the browse probe, an older version): it proves nothing either way. */
@@ -896,7 +918,7 @@ export class MusicCatalog {
         pictureBig: a.picture_big || a.picture_medium || "",
         fans: a.nb_fan || 0,
         nbAlbum: a.nb_album || 0,
-        addCuration: ["Trending", "Charting"],
+        addCuration: ["Trending"],
         chartBonus: bonus,
       });
     }
@@ -908,7 +930,7 @@ export class MusicCatalog {
       if (!tr.artist?.id || !tr.artist?.name) continue;
       const bonus = Math.max(0.15, 0.75 - i * 0.03);
       upsertArtist(tr.artist.id, tr.artist.name, {
-        addCuration: ["Charting", "Trending", "New Release"],
+        addCuration: ["Trending", "New Release"],
         addChartAlbumId: tr.album?.id,
         addNewReleaseAlbumId: tr.album?.id,
         chartBonus: bonus,
@@ -924,7 +946,7 @@ export class MusicCatalog {
         if (!tr.artist?.id || !tr.artist?.name) continue;
         upsertArtist(tr.artist.id, tr.artist.name, {
           addGenres: [gc.label],
-          addCuration: i < 3 ? ["Charting"] : [],
+          addCuration: [],
           addChartAlbumId: tr.album?.id,
           chartBonus: Math.max(0.1, 0.55 - i * 0.06),
         });
@@ -938,7 +960,7 @@ export class MusicCatalog {
       upsertArtist(al.artist.id, al.artist.name, {
         pictureXL: al.artist.picture_xl || "",
         pictureBig: al.artist.picture_big || "",
-        addCuration: ["New Release", "Charting"],
+        addCuration: ["New Release"],
         addChartAlbumId: al.id,
         addNewReleaseAlbumId: al.id,
         chartBonus: 0.4,
@@ -1383,17 +1405,20 @@ export class MusicCatalog {
    * never before the release date, never for a compilation, never for an unknown date.
    */
   private emittedCuration(album: CanonicalAlbum, unixSec: number): string[] {
+    // "Charting" is decided from the current chart record (refreshChartNow), never from a stored copy or the seed.
+    const curation = album.curation.filter((tag) => tag !== "Charting");
+    if (this.chartNowRec().albums[album.id]) curation.push("Charting");
     if (this.isUnreleased(unixSec) || album.releaseType === "compilation") {
-      return album.curation.filter((tag) => tag !== "New Release");
+      return curation.filter((tag) => tag !== "New Release");
     }
     if (
-      !album.curation.includes("New Release") &&
+      !curation.includes("New Release") &&
       this.isRecentRelease(unixSec) &&
       (album.releaseType === "album" || album.releaseType === "ep")
     ) {
-      return [...album.curation, "New Release"];
+      return [...curation, "New Release"];
     }
-    return album.curation;
+    return curation;
   }
 
   /**
@@ -1476,7 +1501,7 @@ export class MusicCatalog {
     const effectiveYear = album.year || year;
     const decade = decadeOfYear(effectiveYear);
     const curation = this.emittedCuration(album, unixSec);
-    const rating = popularityToRating(album.fans, chartBonus + (curation.includes("Charting") ? 0.5 : 0));
+    const rating = popularityToRating(album.fans, chartBonus);
 
     const summaryParts: string[] = [];
     summaryParts.push(album.artistName);
@@ -1561,6 +1586,8 @@ export class MusicCatalog {
       if (tr.featuredArtists && tr.featuredArtists.length > 0) {
         fields.featuredArtists = tr.featuredArtists;
       }
+      // "Top songs": a track on the current chart (refreshChartNow) carries the tag; no other track has curation.
+      if (this.chartNowRec().tracks[tr.id]) fields.curation = ["Charting"];
 
       return {
         id: tr.id,
@@ -1632,7 +1659,7 @@ export class MusicCatalog {
       for (const cid of seedEntry.chartAlbumIds) {
         if (chosen.length >= maxAlbums) break;
         const known = byId.get(cid);
-        const cur: string[] = ["Charting"];
+        const cur: string[] = [];
         if (seedEntry.newReleaseAlbumIds.includes(cid)) cur.push("New Release");
         addAlbum(cid, known?.title || String(cid), cur);
       }
@@ -2019,6 +2046,8 @@ export class MusicCatalog {
     this.lookupMemo = null;
     this.staged = [];
     this.stagedFill = new Map();
+    this.chartFill = [];
+    this.chartNowMemo = null;
     // One deadline for the whole call: no Deezer, MusicBrainz or host read starts after READ_DEADLINE_MS.
     this.deadlineAt = callStartMs + READ_DEADLINE_MS;
     this.cache.setDeadline(this.deadlineAt);
@@ -2195,7 +2224,7 @@ export class MusicCatalog {
         }
       };
       this.refreshPlaylists(bucket, Math.min(12_000, this.deadlineAt - this.env.now()), push);
-      this.sendStaged(FILL_BUDGET_MS, push);
+      this.sendStaged(bucket, FILL_BUDGET_MS, push);
       for (const it of this.drainStubBackfill(18_000 - (this.env.now() - sameStart))) {
         if (!seen.has(it.id)) upserts.push(it);
       }
@@ -2286,7 +2315,7 @@ export class MusicCatalog {
     // Charts always get a slice of the call: without the floor a slow curated refresh (cold
     // caches expire together) would leave them no time, bucket after bucket.
     this.refreshPlaylists(bucket, Math.min(Math.max(20_000 - (this.env.now() - startMs), 6_000), this.deadlineAt - this.env.now()), pushItem);
-    this.sendStaged(FILL_BUDGET_MS, pushItem);
+    this.sendStaged(bucket, FILL_BUDGET_MS, pushItem);
     this.recordArtlessArtists(upserts);
     // Drain any queued stub artists/albums from prior search()/expand() calls within remaining budget (no read after the deadline).
     const remainingBudget = Math.min(26_000 - (this.env.now() - startMs), this.deadlineAt - this.env.now());
@@ -3858,6 +3887,169 @@ export class MusicCatalog {
   }
 
   // ---------------------------------------------------------------------------------------------
+  // Chart tags: "Popular albums right now" and "Top songs" follow Deezer's worldwide track chart.
+
+  /** The record the chart tags follow (see ChartNowRec). Memoised per request; `fresh` re-reads it. */
+  private chartNowRec(fresh = false): ChartNowRec {
+    if (this.chartNowMemo && !fresh) return this.chartNowMemo;
+    const raw = this.cache.get<Partial<ChartNowRec>>(CHART_NOW_KEY, fresh ? { fresh: true } : undefined);
+    const rec: ChartNowRec = {
+      bucket: typeof raw?.bucket === "string" ? raw.bucket : "",
+      albums: raw?.albums && typeof raw.albums === "object" ? { ...raw.albums } : {},
+      tracks: raw?.tracks && typeof raw.tracks === "object" ? { ...raw.tracks } : {},
+      clear: Array.isArray(raw?.clear) ? raw!.clear!.map((c) => ({ ...c })) : [],
+      ...(raw?.failed && typeof raw.failed === "object" ? { failed: raw.failed } : {}),
+    };
+    this.chartNowMemo = rec;
+    return rec;
+  }
+
+  private saveChartNow(rec: ChartNowRec): boolean {
+    const ok = this.cache.set(CHART_NOW_KEY, rec, 3650 * DAY_MS);
+    if (ok) this.chartNowMemo = rec;
+    return ok;
+  }
+
+  /**
+   * Membership only: the chart's tracks and their albums carry "Charting" (emittedCuration and buildTrackItems
+   * read the record, so every builder agrees); what left the chart loses it. Nothing else changes: no rating,
+   * no other tag. The chart is read once per change bucket. Then, on every call until the host shows the wanted
+   * state, the entries are asked of the host:
+   * - an album or track the host holds, whose stored row has the wrong tag state, is re-sent from the plugin's
+   *   full copy (expired or not) through the same builders, under the parent the host row has, its album along
+   *   (a track never travels alone); at most CHART_NOW_SENDS times per bucket. No copy: nothing is loaded here.
+   * - a chart album or track the host does not hold goes to the fill queue, which creates it (tagged).
+   * Never a delete. A failed or short chart read changes nothing. The albums earlier builds tagged and no record
+   * names (charting-stale-seed.ts) are cleared the same way, once, unless they are on the chart.
+   */
+  private refreshChartNow(bucket: string): void {
+    const lookup = this.hostLookup();
+    let rec = this.chartNowRec(true);
+    if (!this.cache.get(CHARTING_CLEANED_KEY)) {
+      const queued = new Set(rec.clear.map((c) => `${c.kind}:${c.id}`));
+      const add = STALE_CHARTING_ALBUMS.filter(([id]) => !rec.albums[id] && !queued.has(`album:${id}`)).map(([id]) => ({ id, kind: "album" as const }));
+      const seeded = { ...rec, clear: [...rec.clear, ...add] };
+      if (this.saveChartNow(seeded)) {
+        rec = seeded;
+        this.cache.set(CHARTING_CLEANED_KEY, true, 3650 * DAY_MS);
+      }
+    }
+    if (rec.bucket !== bucket && !(rec.failed?.bucket === bucket && rec.failed.n >= 2) && !this.cache.pastDeadline() && this.dz.freeRateSlots() >= CHART_REFRESH_MIN_SLOTS) {
+      let chart: DeezerTrack[] = [];
+      try {
+        chart = this.dz.getGlobalChartTracks(CHART_NOW_TRACKS);
+      } catch (err) {
+        rethrowHostFault(err);
+        this.env.log("warn", `music: chart tags: read failed (${err instanceof Error ? err.message : String(err)})`);
+      }
+      chart = chart.filter((t) => t && t.id && t.album?.id).slice(0, CHART_NOW_TRACKS);
+      if (chart.length < 10) {
+        // A short list is a failed read, not a chart: nothing changes (only the failure is counted).
+        this.saveChartNow({ ...rec, failed: { bucket, n: rec.failed?.bucket === bucket ? rec.failed.n + 1 : 1 } });
+      } else {
+        const albums: ChartNowRec["albums"] = {};
+        const tracks: ChartNowRec["tracks"] = {};
+        for (const tr of chart) {
+          const albumId = albumExternalId(tr.album!.id);
+          tracks[trackExternalId(tr.id)] = { a: albumId };
+          albums[albumId] ||= {};
+        }
+        // What left the chart is cleared (sent or not: another path or an earlier build may have tagged it).
+        const clear = rec.clear.filter((c) => !(c.kind === "album" ? albums[c.id] : tracks[c.id])).map((c) => ({ id: c.id, kind: c.kind, ...(c.a ? { a: c.a } : {}) }));
+        const queued = new Set(clear.map((c) => `${c.kind}:${c.id}`));
+        for (const id of Object.keys(rec.albums)) if (!albums[id] && !queued.has(`album:${id}`)) clear.push({ id, kind: "album" });
+        for (const [id, v] of Object.entries(rec.tracks)) if (!tracks[id] && !queued.has(`track:${id}`)) clear.push({ id, kind: "track", a: v.a });
+        rec = { bucket, albums, tracks, clear };
+        // Nothing is sent unless the record that makes every builder agree was stored.
+        if (!this.saveChartNow(rec)) return;
+      }
+    }
+    // Clearing waits for a first chart read (a stale album may be on today's chart).
+    if (!rec.bucket || !lookup.usable) return;
+    type Group = { on: string[]; off: string[]; clearAlbum: boolean };
+    const groups = new Map<string, Group>();
+    const g = (albumId: string) => {
+      let x = groups.get(albumId);
+      if (!x) groups.set(albumId, (x = { on: [], off: [], clearAlbum: false }));
+      return x;
+    };
+    for (const [id, v] of Object.entries(rec.albums)) if (!v.done) g(id);
+    for (const [id, v] of Object.entries(rec.tracks)) if (!v.done && v.a) g(v.a).on.push(id);
+    for (const c of rec.clear) {
+      if (c.kind === "album") g(c.id).clearAlbum = true;
+      else if (c.a) g(c.a).off.push(c.id);
+    }
+    if (groups.size === 0) return;
+    lookup.ask([...groups.keys(), ...Array.from(groups.values()).flatMap((x) => [...x.on, ...x.off])]);
+    const parents = Array.from(groups.keys()).map((id) => lookup.row(id)?.parentId || "").filter(Boolean);
+    lookup.ask(parents);
+    if (lookup.failed) return;
+    const tagged = (r: HeldRow | null | undefined) => Array.isArray(r?.fields?.curation) && (r!.fields!.curation as unknown[]).includes("Charting");
+    const doneClear = new Set<string>();
+    const sends = new Map<string, number>();
+    for (const c of rec.clear) sends.set(`${c.kind}:${c.id}`, c.n || 0);
+    const markDone = (albumId: string, x: Group) => {
+      if (rec.albums[albumId]) rec.albums[albumId].done = true;
+      for (const id of x.on) rec.tracks[id].done = true;
+      if (x.clearAlbum) doneClear.add(`album:${albumId}`);
+      for (const id of x.off) doneClear.add(`track:${id}`);
+    };
+    for (const [albumId, x] of groups) {
+      const row = lookup.row(albumId);
+      if (row === undefined) continue;
+      const albumNum = parseNumericId(albumId, "al-");
+      const want = Boolean(rec.albums[albumId]);
+      if (row === null) {
+        // Not held: nothing to clear; a chart album is created by the fill queue (built from the record, so tagged).
+        if (want && albumNum) this.chartFill.push({ a: albumNum, t: x.on.map((id) => parseNumericId(id, "tr-")).filter((n): n is number => Boolean(n)) });
+        markDone(albumId, x);
+        continue;
+      }
+      const missingOn = x.on.filter((id) => lookup.row(id) === null);
+      if (missingOn.length > 0 && albumNum) this.chartFill.push({ a: albumNum, t: missingOn.map((id) => parseNumericId(id, "tr-")).filter((n): n is number => Boolean(n)) });
+      const albumWrong = tagged(row) !== want;
+      const tracksWrong = [...x.on, ...x.off].filter((id) => {
+        const tr = lookup.row(id);
+        return Boolean(tr) && tr!.parentId === albumId && tagged(tr) !== Boolean(rec.tracks[id]);
+      });
+      const unknown = [...x.on, ...x.off].some((id) => lookup.row(id) === undefined);
+      if (!albumWrong && tracksWrong.length === 0) {
+        if (!unknown) markDone(albumId, x);
+        continue;
+      }
+      const n = Math.max(rec.albums[albumId]?.n || 0, sends.get(`album:${albumId}`) || 0, ...tracksWrong.map((id) => rec.tracks[id]?.n || sends.get(`track:${id}`) || 0));
+      const copy = this.storedAlbum(albumId);
+      if (!copy || n >= CHART_NOW_SENDS || !row.parentId) {
+        // No full copy (nothing is loaded here) or the host keeps refusing: left for the next bucket.
+        markDone(albumId, x);
+        continue;
+      }
+      const item = this.buildAlbumItem(copy);
+      item.parentId = row.parentId;
+      this.chartTagRows.add(item);
+      this.staged.push(item);
+      const wanted = new Set(tracksWrong);
+      for (const t of this.buildTrackItems(copy)) {
+        if (!wanted.has(t.id)) continue;
+        this.chartTagRows.add(t);
+        this.staged.push(t);
+      }
+      if (rec.albums[albumId]) rec.albums[albumId].n = n + 1;
+      for (const id of tracksWrong) if (rec.tracks[id]) rec.tracks[id].n = n + 1;
+      for (const c of rec.clear) if ((c.kind === "album" && c.id === albumId) || (c.kind === "track" && wanted.has(c.id))) c.n = n + 1;
+    }
+    rec.clear = rec.clear.filter((c) => !doneClear.has(`${c.kind}:${c.id}`));
+    this.saveChartNow(rec);
+  }
+
+  /** A stored album copy with its tracks, expired or not (never loads). */
+  private storedAlbum(albumId: string): LoadedAlbum | null {
+    const key = `album_v2:${albumId}`;
+    const a = this.cache.get<LoadedAlbum>(key) || this.cache.getStale<LoadedAlbum>(key);
+    return a && !a.incomplete && Array.isArray(a.tracks) && a.tracks.length > 0 ? a : null;
+  }
+
+  // ---------------------------------------------------------------------------------------------
   // Fill queue: the albums playlist members need, created from full Deezer reads, asking the host first.
 
   /** The host lookup of this /changes call (created on first use; see src/host-holds.ts). */
@@ -3920,6 +4112,12 @@ export class MusicCatalog {
       state.pl[key] = { p: pl.pri, m: pl.pairs, h: keepHeld ? (prev.h || []).filter((t) => tracks.has(t)) : [], ha: keepHeld ? prev.ha : nowMs, at: nowMs };
     }
     for (const [key, pl] of Object.entries(state.pl)) if (!pl || nowMs - (pl.at || 0) > FILL_PLAYLIST_TTL_MS) delete state.pl[key];
+    // Chart albums the host lacks (from the chart tags): first in line, with their chart tracks.
+    for (const c of this.chartFill) {
+      const e = (state.al[String(c.a)] ||= { p: 0, t: [], since: nowMs });
+      e.p = 0;
+      for (const t of c.t) if (!e.t.includes(t)) e.t.push(t);
+    }
     for (const [t, at] of Object.entries(state.skip)) if (nowMs - at > FILL_GIVE_UP_MS) delete state.skip[t];
     const save = () => {
       const next = JSON.stringify(state);
@@ -4189,7 +4387,8 @@ export class MusicCatalog {
   }
 
   /** Runs this branch's senders (chart tags, then the fill queue) and adds what passes the output check to the page. */
-  private sendStaged(budgetMs: number, push: (it: KindItem) => void): void {
+  private sendStaged(bucket: string, budgetMs: number, push: (it: KindItem) => void): void {
+    this.refreshChartNow(bucket);
     this.fillQueue(budgetMs);
     const passed = this.checkStaged(this.staged);
     if (this.hostLookup().failed) {

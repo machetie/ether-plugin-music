@@ -43,7 +43,7 @@ export function fillHost(world: FillWorld, opts: { deezerMs?: number; hostMs?: n
   const store = new FakeHostStore(advance);
   store.latencyMs = opts.hostMs ?? 0;
   const logs: string[] = [];
-  const reads = { album: 0, artist: 0, playlist: 0, chart: 0 };
+  const reads = { album: 0, artist: 0, playlist: 0, chart: 0, albumIds: [] as number[] };
   const trackJson = (t: number) => {
     const a = world.trackAlbum.get(t)!;
     // A member whose album Deezer no longer has still appears in the playlist.
@@ -75,6 +75,7 @@ export function fillHost(world: FillWorld, opts: { deezerMs?: number; hostMs?: n
     if (m) {
       reads.album++;
       const id = Number(m[1]);
+      reads.albumIds.push(id);
       const al = world.albums.get(id);
       if (world.fail.album.has(id)) return { status: 500, body: "" };
       if (!al) return { status: 404, body: "" };
@@ -156,7 +157,8 @@ export function forbiddenOverwrites(store: FakeHostStore): Array<{ id: string; w
     const wasTrackless = o.before.hints?.hydrated === false || !(Number(o.before.leafCount) > 0);
     const curBefore = JSON.stringify(((o.before.fields || {}) as any).curation || []);
     const curAfter = JSON.stringify(((o.after.fields || {}) as any).curation || []);
-    const tagOnly = curBefore !== curAfter && (curBefore.includes("Charting") || curAfter.includes("Charting"));
+    // I1(b): a "Charting" add or remove on the album, or the album carrying such a change of one of its tracks.
+    const tagOnly = (curBefore !== curAfter && (curBefore.includes("Charting") || curAfter.includes("Charting"))) || Boolean(o.carrier);
     if (wasTrackless) {
       if (!(Number(o.after.leafCount) > 0)) out.push({ id: o.id, why: "summary replaced by a summary" });
       if (o.after.parentId !== o.before.parentId) out.push({ id: o.id, why: `summary moved ${o.before.parentId} -> ${o.after.parentId}` });

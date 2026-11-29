@@ -1543,13 +1543,13 @@ test("new release: a compilation never gets it, dated today or named by a seed",
 test("new release: a stored copy that carries the tag loses it on emit while the album is unreleased", () => {
   const h = releaseCatalog("2026-12-04");
   const album = h.catalog.loadCanonicalAlbum(77, { allowMusicBrainz: false })!;
-  const stored = { ...album, curation: ["Charting", "New Release"] };
+  const stored = { ...album, curation: ["Classic", "New Release"] };
   const before = h.catalog.buildAlbumItem(stored);
-  assert.deepEqual((before.fields as any).curation, ["Charting"]);
+  assert.deepEqual((before.fields as any).curation, ["Classic"]);
   assert.match(before.etag!, /^al4-77-1-1-/);
   h.setNow(Date.UTC(2026, 11, 5, 12, 0, 0));
   const after = h.catalog.buildAlbumItem(stored);
-  assert.deepEqual((after.fields as any).curation, ["Charting", "New Release"]);
+  assert.deepEqual((after.fields as any).curation, ["Classic", "New Release"]);
   assert.match(after.etag!, /^al4-77-1-2-/);
   assert.notEqual(before.etag, after.etag);
 });
@@ -1595,16 +1595,16 @@ test("new release: an unknown date never gets the tag, and a stored one loses it
 
 test("new release: a copy cached before its release gets the tag on emit once the date has passed", () => {
   const h = releaseCatalog("2026-12-04");
-  const stored = storedAlbum(8, "2026-12-04", ["Charting"]) as any;
+  const stored = storedAlbum(8, "2026-12-04", ["Classic"]) as any;
   const before = h.catalog.buildAlbumItem(stored);
-  assert.deepEqual(emittedCuration(before), ["Charting"]);
+  assert.deepEqual(emittedCuration(before), ["Classic"]);
   h.setNow(Date.UTC(2026, 11, 4, 12, 0, 0));
   const after = h.catalog.buildAlbumItem(stored);
-  assert.deepEqual(emittedCuration(after), ["Charting", "New Release"]);
+  assert.deepEqual(emittedCuration(after), ["Classic", "New Release"]);
   assert.match(after.etag!, /^al4-8-1-2-/);
   assert.match(before.etag!, /^al4-8-1-1-/);
   // The stored copy is not changed by emitting.
-  assert.deepEqual(stored.curation, ["Charting"]);
+  assert.deepEqual(stored.curation, ["Classic"]);
 });
 
 const seedOf = (chartAlbumIds: number[]) => ({
