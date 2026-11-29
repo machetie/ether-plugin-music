@@ -419,6 +419,21 @@ test("round 2 F2: a current item dated released lifts a stale held entry", () =>
   assert.equal(h.held()["al-6"], undefined);
 });
 
+test("round 2 R1: a lifted entry whose delete was already sent is re-dated and brought back, not dropped", () => {
+  const h = harness();
+  put(h, stored(7, "2026-11-01", [], 1));
+  h.cache.set("kv:unreleased_held:v1", { "al-7": { releaseSec: sec(2027, 3, 1), parentId: "ar-9", sent: 1 } }, 3650 * DAY);
+  const first = h.catalog.changes("v6-1.0");
+  assert.ok(!(first.deletes || []).includes("al-7"), "no further delete");
+  const back = [first, h.catalog.changes("v6-1.1")].flatMap((p) => p.upserts!).filter((u) => u.id === "al-7");
+  assert.ok(back.length >= 1, "brought back");
+  assert.equal(back[0].parentId, "ar-9");
+  const h2 = harness();
+  h2.cache.set("kv:unreleased_held:v1", { "al-8": { releaseSec: sec(2027, 3, 1), parentId: "ar-9", sent: 1 } }, 3650 * DAY);
+  h2.catalog.hideUnreleased([albumItem("al-8", sec(2026, 11, 1))]);
+  assert.equal(h2.held()["al-8"].releaseSec, sec(2026, 11, 1));
+});
+
 test("round 2 F3: the seeded flag is set only when the held map was stored", () => {
   const h = harness(offline, { seeded: false });
   h.failPut.add("kv:unreleased_held:v1");

@@ -625,10 +625,15 @@ export class MusicCatalog {
     // The latest date wins: an album whose current item or record says it is out is not hidden,
     // whatever an older held entry says.
     const outNow = new Set<string>();
+    const outDate = new Map<string, number>();
     for (const it of items) {
       if (!it || (it.level !== "album" && it.level !== "track")) continue;
       const d = dateOf(it);
-      if (d > 0 && !this.isUnreleased(d)) outNow.add(it.level === "album" ? it.id : it.parentId || "");
+      if (d > 0 && !this.isUnreleased(d)) {
+        const aid = it.level === "album" ? it.id : it.parentId || "";
+        outNow.add(aid);
+        outDate.set(aid, d);
+      }
     }
     const stillHeld = (id: string | undefined): boolean => {
       if (!id || outNow.has(id)) return false;
@@ -676,7 +681,13 @@ export class MusicCatalog {
     }
     if (sightings.size > 0 || lift.length > 0) {
       this.mutateHeld((held) => {
-        for (const id of lift) delete held[id];
+        // A delete may already have gone out: then the entry is re-dated to the newer date, so the
+        // release-day path brings the album back; with no delete sent it is simply dropped.
+        for (const id of lift) {
+          if (!held[id]) continue;
+          if ((held[id].sent || 0) > 0) held[id].releaseSec = outDate.get(id) || Math.floor(this.env.now() / 1000);
+          else delete held[id];
+        }
         for (const [id, sg] of sightings) {
           const cur = held[id];
           if (!cur) {
@@ -1945,7 +1956,8 @@ export class MusicCatalog {
         // and drops the stale entry (a seed or sweep date Deezer has since moved earlier).
         const known = this.knownAlbumInfo(id).sec;
         if (known > 0 && !this.isUnreleased(known)) {
-          delete held[id];
+          if ((held[id].sent || 0) > 0) held[id].releaseSec = known;
+          else delete held[id];
           continue;
         }
         held[id].sent = (held[id].sent || 0) + 1;
