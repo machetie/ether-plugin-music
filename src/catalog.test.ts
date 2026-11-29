@@ -455,6 +455,8 @@ test("search for 'Back In Black' surfaces AC/DC album + hydrated artist and supp
 
 test("video concerts: browse, changes v4 migration, search, getItem, and shelf coverage", () => {
   const kvMap = new Map<string, string>();
+  // The one-time unreleased-albums seed would add its own deletes to /changes.
+  kvMap.set("kv:unreleased_seeded:v1", JSON.stringify({ v: 1, exp: Number.MAX_SAFE_INTEGER }));
   const now = Date.UTC(2026, 10, 22, 12, 0, 0);
   const env: HostEnv = {
     now: () => now,
@@ -1619,38 +1621,43 @@ const seedOf = (chartAlbumIds: number[]) => ({
 test("new release: the 6-hour refresh re-emits stored albums whose tag is out of date, under the parent the host holds", () => {
   const h = releaseCatalog("2026-11-01", "album", true);
   const put = (a: any) => h.cache.set(`album_v2:${a.id}`, a, 7 * 86400_000);
-  put(storedAlbum(101, "2026-12-04", ["Charting", "New Release"]));   // unreleased, tagged: drops it
+  put(storedAlbum(101, "2026-12-04", ["Charting", "New Release"]));   // unreleased, tagged: held and deleted, never emitted
   put(storedAlbum(102, "2026-11-20", ["Charting"]));                  // out since, untagged: gains it
   put(storedAlbum(103, "2026-11-20", ["New Release"]));               // in step
   put(storedAlbum(104, "2026-12-04", ["Charting"]));                  // in step
   put(storedAlbum(105, "2020-01-01", ["Charting"]));                  // old, in step
   put(storedAlbum(106, "2026-10-01", ["New Release"], "compilation")); // compilation tagged: drops it
-  put(storedAlbum(107, "2026-12-04", ["New Release"]));               // drifted, no known parent: not emitted
-  put(storedAlbum(108, "2026-12-04", ["New Release"]));               // drifted, override says artist 55
+  put(storedAlbum(107, "2026-12-04", ["New Release"]));               // unreleased, no known parent: held, not emitted
+  put(storedAlbum(108, "2026-11-20", ["Charting"]));                  // out since, untagged, override says artist 55
   h.cache.set("exp:alb_parent:v1", { "108": 55 }, 7 * 86400_000);
   // The albums' canonical artist is ar-1; the seed artist that lists them is ar-900 (a collab credit).
   h.catalog.getCuratedSeed = () => seedOf([101, 102, 103, 104, 105, 106, 108]);
   const ids = (page: { upserts: KindItem[] }) => page.upserts.filter((u) => /^al-10\d$/.test(u.id)).map((u) => u.id).sort();
   const page = h.catalog.changes("v6-1.0");
-  assert.deepEqual(ids(page), ["al-101", "al-102", "al-106", "al-108"]);
+  // The unreleased ones (101, 107) are no longer emitted at all: Ether does not hold them until their day.
+  assert.deepEqual(ids(page), ["al-102", "al-106", "al-108"]);
   const by = (id: string) => page.upserts.find((u) => u.id === id)!;
-  assert.ok(!emittedCuration(by("al-101")).includes("New Release"));
   assert.ok(emittedCuration(by("al-102")).includes("New Release"));
   assert.ok(!emittedCuration(by("al-106")).includes("New Release"));
-  assert.equal(by("al-101").parentId, "ar-900");
+  assert.ok(emittedCuration(by("al-108")).includes("New Release"));
   assert.equal(by("al-102").parentId, "ar-900");
   assert.equal(by("al-106").parentId, "ar-900");
   assert.equal(by("al-108").parentId, "ar-55");
 });
 
-test("new release: a drifted album no parent is known for is not emitted; its stored copy is corrected", () => {
+// The cause of the stuck "New Release" tag on an unreleased album (confirmed on the base commit 1e048eb by
+// this test's earlier form): a stored copy carrying the tag, a future date, no override and no seed owner
+// made the sweep rewrite the stored copy and emit nothing, so the host's copy kept the tag for good.
+// Unreleased albums are now held and deleted instead (unreleased.test.ts). A released one is emitted under
+// its own artist when that is a seed artist; with no parent known at all nothing is emitted, and the stored
+// copy is left alone so a later pass tries again.
+test("new release: a drifted released album no parent is known for is not emitted and its stored copy is unchanged", () => {
   const h = releaseCatalog("2026-11-01", "album", true);
-  h.cache.set("album_v2:al-107", storedAlbum(107, "2026-12-04", ["Charting", "New Release"]), 7 * 86400_000);
+  h.cache.set("album_v2:al-107", storedAlbum(107, "2026-11-20", ["Charting"]), 7 * 86400_000);
   h.catalog.getCuratedSeed = () => seedOf([]);
   const page = h.catalog.changes("v6-1.0");
   assert.equal(page.upserts.filter((u) => u.id === "al-107").length, 0);
   assert.deepEqual(h.cache.get<any>("album_v2:al-107").curation, ["Charting"]);
-  // Found once only: a later call finds nothing to do and the stored copy stays corrected.
   const again = h.catalog.changes("v6-1.1");
   assert.equal(again.upserts.filter((u) => u.id === "al-107").length, 0);
   assert.deepEqual(h.cache.get<any>("album_v2:al-107").curation, ["Charting"]);
@@ -1661,7 +1668,7 @@ test("new release: the sweep stops at 50 upserts and carries on from there on th
   const ids: number[] = [];
   for (let i = 0; i < 60; i++) {
     ids.push(200 + i);
-    h.cache.set(`album_v2:al-${200 + i}`, storedAlbum(200 + i, "2026-12-04", ["New Release"]), 7 * 86400_000);
+    h.cache.set(`album_v2:al-${200 + i}`, storedAlbum(200 + i, "2026-11-20", ["Charting"]), 7 * 86400_000);
   }
   h.catalog.getCuratedSeed = () => seedOf(ids);
   // (The seed artist's own albums come through the main refresh too, hence counting the distinct ids.)

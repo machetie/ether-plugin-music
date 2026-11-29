@@ -69,6 +69,8 @@ test("the manifest default and the code default for chartCountries are the same 
 // the first 5, shared by all charts), each fetch costs 1 s of the injected clock.
 function chartHost(opts: { failing?: Set<number>; throwing?: Set<number>; forbidden?: Set<number>; editorialDown?: boolean; fetchMs?: number } = {}) {
   const kvMap = new Map<string, string>();
+  // The one-time unreleased-albums seed would add its own deletes to every /changes call here.
+  kvMap.set("kv:unreleased_seeded:v1", JSON.stringify({ v: 1, exp: Number.MAX_SAFE_INTEGER }));
   let now = Date.UTC(2026, 10, 22, 12, 0, 0);
   const fetched: number[] = [];
   const env: HostEnv = {

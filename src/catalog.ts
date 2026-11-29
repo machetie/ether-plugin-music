@@ -24,6 +24,7 @@ import {
   type DeezerTrack,
 } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
+import { UNRELEASED_SEED } from "./unreleased-seed.ts";
 import { DEFAULT_CHART_COUNTRIES, parseChartCountriesEx, type ChartCountry } from "./charts.ts";
 import { GENRE_CHARTS, GENRE_TO_DEEZER_ID, ICONIC_ARTISTS, DECADE_QUERIES } from "./curated.ts";
 import {
@@ -248,6 +249,32 @@ const chartMembersKey = (playlistId: number) => `dz:chartmem:${playlistId}`;
 const chartStageKey = (playlistId: number) => `dz:chartstage:${playlistId}`;
 /** Counter behind the cursor suffix: `v6-<bucket>.<seq>`. Small control key, never evicted. */
 const CHANGES_SEQ_KEY = "kv:changes_seq:v1";
+/** Albums hidden from Ether until their release date: { [albumId]: HeldAlbum }. Small control key, never evicted. */
+const UNRELEASED_HELD_KEY = "kv:unreleased_held:v1";
+/** Set once the production seed (unreleased-seed.ts) was merged into the held map. */
+const UNRELEASED_SEEDED_KEY = "kv:unreleased_seeded:v1";
+const HELD_MAX = 500;
+const STORED_ARTIST_ALBUMS_MAX = 60;
+/** An album dated further ahead than this is not kept (the date is a placeholder). */
+const HELD_MAX_AHEAD_SEC = 2 * 365 * 86400;
+/** A hidden album's delete is sent on this many /changes calls (one lost response must not lose it). */
+const HELD_DELETE_SENDS = 2;
+const CHANGES_MAX_DELETES = 50;
+/** Release day: albums brought back per /changes call, fetches per call, wall time of the fetches, and
+ * how long a failing one is retried before it is dropped. */
+const RELEASE_MAX_PER_CALL = 25;
+const RELEASE_MAX_FETCHES = 5;
+const RELEASE_FETCH_BUDGET_MS = 3_000;
+const RELEASE_GIVE_UP_MS = 14 * DAY_MS;
+
+/** An album kept out of Ether until `releaseSec`. `sent`: delete sends so far; `failSince`: the first failed release-day load. */
+export interface HeldAlbum {
+  releaseSec: number;
+  parentId: string;
+  sent?: number;
+  failSince?: number;
+}
+
 /** A pick refused with rate-limit semantics (403, 429, quota) on this many calls in a row is
  * skipped for the pass instead of holding it up. */
 const CHART_PICK_MAX_FAILS = 2;
@@ -313,6 +340,12 @@ const RELEASE_TYPE_LABEL: Record<ReleaseType, string> = {
   remix: "Remix",
   other: "Other",
 };
+
+/** `{ released }` for a Deezer release date, or nothing when the date is unknown. */
+function releasedOf(releaseDate?: string): { released?: number } {
+  const { unixSec } = parseReleaseDate(releaseDate);
+  return unixSec ? { released: unixSec } : {};
+}
 
 function discographyBaseKey(title: string): string {
   // Normalize title while stripping edition suffixes ("Expanded Edition", "Remastered", "(Live)")
@@ -432,7 +465,116 @@ export class MusicCatalog {
     // Releases within the last 365 days qualify for New Releases (with newest sorted first).
     // Not one that is still to come: Ether refuses to play a title before its release date,
     // and the shelf sorts newest first, so announced albums would fill its head unplayable.
-    return nowSec - unixSec <= 365 * 86400 && unixSec <= nowSec;
+    return nowSec - unixSec <= 365 * 86400 && !this.isUnreleased(unixSec);
+  }
+
+  /**
+   * The one rule for "not out yet": a release date after now. An unknown date (0) is out. This is
+   * Ether core's rule (core.Title.IsFutureRelease: released is non-zero and after now).
+   */
+  isUnreleased(unixSec: number | undefined): boolean {
+    if (!unixSec || unixSec <= 0) return false;
+    return unixSec > Math.floor(this.env.now() / 1000);
+  }
+
+  /** The held map (a copy: the cache hands out its stored object). */
+  private heldMap(): Record<string, HeldAlbum> {
+    const raw = this.cache.get<Record<string, HeldAlbum>>(UNRELEASED_HELD_KEY);
+    const out: Record<string, HeldAlbum> = {};
+    if (!raw || typeof raw !== "object") return out;
+    for (const [id, h] of Object.entries(raw)) if (h && typeof h === "object") out[id] = { ...h };
+    return out;
+  }
+
+  /** Stores the held map, bounded: nothing dated more than 2 years ahead, and at most HELD_MAX entries (the soonest to release stay). */
+  private saveHeld(held: Record<string, HeldAlbum>): void {
+    const nowSec = Math.floor(this.env.now() / 1000);
+    let ids = Object.keys(held).filter((id) => !(held[id].releaseSec > nowSec + HELD_MAX_AHEAD_SEC));
+    if (ids.length > HELD_MAX) {
+      ids = ids.sort((a, b) => held[a].releaseSec - held[b].releaseSec).slice(0, HELD_MAX);
+    }
+    const keep = new Set(ids);
+    const out: Record<string, HeldAlbum> = {};
+    for (const id of Object.keys(held)) if (keep.has(id)) out[id] = held[id];
+    this.cache.set(UNRELEASED_HELD_KEY, out, 3650 * DAY_MS);
+  }
+
+  /** Merge the production seed into the held map, once (versioned control key). */
+  private mergeUnreleasedSeed(): void {
+    if (this.cache.get<number>(UNRELEASED_SEEDED_KEY)) return;
+    const held = this.heldMap();
+    for (const s of UNRELEASED_SEED) {
+      if (!this.isUnreleased(s.releaseSec) || held[s.id]) continue;
+      held[s.id] = { releaseSec: s.releaseSec, parentId: s.parentId };
+    }
+    this.saveHeld(held);
+    this.cache.set(UNRELEASED_SEEDED_KEY, 1, 3650 * DAY_MS);
+  }
+
+  /**
+   * The choke point: drops every album or track Ether must not see yet, from any list of items
+   * this plugin returns. An album goes when its release date is in the future (or it is held and
+   * its date has not come); a track goes with its own future date or with its album. Playlist
+   * members lose the dropped tracks. Dropped albums are recorded in the held map (an entry already
+   * there keeps its delete count). Nothing is stored when nothing changed.
+   */
+  hideUnreleased(items: KindItem[]): KindItem[] {
+    return this.hideUnreleasedEx(items).items;
+  }
+
+  private hideUnreleasedEx(items: KindItem[]): { items: KindItem[]; droppedTracks: Set<string> } {
+    const droppedTracks = new Set<string>();
+    if (!Array.isArray(items) || items.length === 0) return { items: items || [], droppedTracks };
+    let held: Record<string, HeldAlbum> | null = null;
+    const heldNow = (): Record<string, HeldAlbum> => (held ||= this.heldMap());
+    const stillHeld = (id: string | undefined): boolean => {
+      if (!id) return false;
+      const h = heldNow()[id];
+      return Boolean(h) && this.isUnreleased(h.releaseSec);
+    };
+    const droppedAlbums = new Set<string>();
+    let changed = false;
+    for (const it of items) {
+      if (!it || it.level !== "album") continue;
+      const future = this.isUnreleased(it.released);
+      if (!future && !stillHeld(it.id)) continue;
+      droppedAlbums.add(it.id);
+      if (!future) continue;
+      const cur = heldNow()[it.id];
+      if (!cur) {
+        heldNow()[it.id] = { releaseSec: it.released as number, parentId: it.parentId || "" };
+        changed = true;
+      } else {
+        if (cur.releaseSec !== it.released) {
+          cur.releaseSec = it.released as number;
+          changed = true;
+        }
+        if (!cur.parentId && it.parentId) {
+          cur.parentId = it.parentId;
+          changed = true;
+        }
+      }
+    }
+    const out: KindItem[] = [];
+    for (const it of items) {
+      if (!it) continue;
+      if (it.level === "album" && droppedAlbums.has(it.id)) continue;
+      if (it.level === "track" && (this.isUnreleased(it.released) || (it.parentId && (droppedAlbums.has(it.parentId) || stillHeld(it.parentId))))) {
+        droppedTracks.add(it.id);
+        continue;
+      }
+      out.push(it);
+    }
+    if (changed && held) this.saveHeld(held);
+    if (droppedTracks.size === 0) return { items: out, droppedTracks };
+    return {
+      items: out.map((it) => {
+        if (!Array.isArray(it.members) || !it.members.some((m) => droppedTracks.has(m))) return it;
+        const members = it.members.filter((m) => !droppedTracks.has(m));
+        return { ...it, members, childCount: members.length, leafCount: members.length };
+      }),
+      droppedTracks,
+    };
   }
 
   /**
@@ -1004,8 +1146,7 @@ export class MusicCatalog {
    * never before the release date, never for a compilation, never for an unknown date.
    */
   private emittedCuration(album: CanonicalAlbum, unixSec: number): string[] {
-    const nowSec = Math.floor(this.env.now() / 1000);
-    if (unixSec > nowSec || album.releaseType === "compilation") {
+    if (this.isUnreleased(unixSec) || album.releaseType === "compilation") {
       return album.curation.filter((tag) => tag !== "New Release");
     }
     if (
@@ -1041,6 +1182,17 @@ export class MusicCatalog {
     const first = keys.findIndex((k) => k > after);
     const ordered = first <= 0 ? keys : [...keys.slice(first), ...keys.slice(0, first)];
     const parentMap = this.cache.get<Record<string, number>>("exp:alb_parent:v1") || {};
+    // Artists Ether is known to hold: the curated seed artists, which /browse emits.
+    const knownArtists = new Set(seedArtists.map((a) => a.deezerId));
+    const ownerOf = (album: CanonicalAlbum): string => {
+      const preferred = parentMap[String(album.deezerAlbumId)];
+      if (preferred && preferred > 0) return artistExternalId(preferred);
+      const owner = seedArtists.find(
+        (a) => a.chartAlbumIds.includes(album.deezerAlbumId) || a.newReleaseAlbumIds.includes(album.deezerAlbumId)
+      );
+      return owner ? artistExternalId(owner.deezerId) : "";
+    };
+    let held: Record<string, HeldAlbum> | null = null;
     let reads = 0;
     let last = after;
     for (const key of ordered) {
@@ -1050,29 +1202,30 @@ export class MusicCatalog {
       const album = this.cache.get<CanonicalAlbum>(key);
       if (!album || album.incomplete || !Array.isArray(album.curation) || !album.releaseDate || !album.tracks?.length) continue;
       const { unixSec } = parseReleaseDate(album.releaseDate);
+      if (this.isUnreleased(unixSec)) {
+        // Not out yet: Ether must not hold it. Held (and so deleted, then brought back on its day);
+        // never re-emitted here, and the stored copy is left as it is.
+        held ||= this.heldMap();
+        if (!held[album.id]) held[album.id] = { releaseSec: unixSec, parentId: ownerOf(album) || album.artistId || "" };
+        continue;
+      }
       const emitted = this.emittedCuration(album, unixSec);
       if (emitted.includes("New Release") === album.curation.includes("New Release")) continue;
-      // Store the corrected tags, so the copy is in step and not found (and re-emitted) again.
-      this.cache.set(key, { ...album, curation: emitted }, 7 * DAY_MS);
       // Emit under the parent the host most likely holds the album under: the override recorded by
       // browse/expand, else the seed artist that lists it as a chart/new-release album (where the
-      // refresh above places it). Any other parent is a guess that could move the album, so then
-      // only the stored copy is corrected and the next normal emit path sends it.
-      let parentId = "";
-      const preferred = parentMap[String(album.deezerAlbumId)];
-      if (preferred && preferred > 0) {
-        parentId = artistExternalId(preferred);
-      } else {
-        const owner = seedArtists.find(
-          (a) => a.chartAlbumIds.includes(album.deezerAlbumId) || a.newReleaseAlbumIds.includes(album.deezerAlbumId)
-        );
-        if (owner) parentId = artistExternalId(owner.deezerId);
-      }
+      // refresh above places it), else the album's own artist when that artist is a seed artist
+      // (/browse emitted it). Any other parent is a guess that could move the album, so then
+      // nothing is emitted and the stored copy is left unchanged, for a later pass to try again.
+      let parentId = ownerOf(album);
+      if (!parentId && album.deezerArtistId && knownArtists.has(album.deezerArtistId)) parentId = artistExternalId(album.deezerArtistId);
       if (!parentId) continue;
+      // Store the corrected tags, so the copy is in step and not found (and re-emitted) again.
+      this.cache.set(key, { ...album, curation: emitted }, 7 * DAY_MS);
       const item = this.buildAlbumItem({ ...album, curation: emitted });
       item.parentId = parentId;
       out.push(item);
     }
+    if (held) this.saveHeld(held);
     this.cache.set(NEW_RELEASE_SWEEP_KEY, last === ordered[ordered.length - 1] ? "" : last, 7 * DAY_MS);
     return out;
   }
@@ -1302,6 +1455,11 @@ export class MusicCatalog {
    * Walks artist -> album -> track and artist -> concert cleanly with cursor pagination.
    */
   browse(req: KindBrowseRequest): KindPage {
+    const page = this.browseRaw(req);
+    return { ...page, items: this.hideUnreleased(page.items) };
+  }
+
+  private browseRaw(req: KindBrowseRequest): KindPage {
     if (req.level === "playlist") return this.browsePlaylists(String(req.cursor || ""));
     const level = (req.level || "artist") as "artist" | "album" | "track" | "concert";
     const limit = Math.max(1, Math.min(200, Number(req.limit || 200)));
@@ -1613,6 +1771,120 @@ export class MusicCatalog {
    * expanded, saved, and played items are NEVER wiped out by a full rewalk diff.
    */
   changes(since: string): KindChangePage {
+    // The initial probe only records the baseline cursor: no work, no delete send.
+    if (!since) return this.changesRaw(since);
+    this.mergeUnreleasedSeed();
+    const page = this.changesRaw(since);
+    const hidden = this.hideUnreleased(page.upserts || []);
+    const upserts = [...hidden];
+    const ids = new Set(upserts.map((u) => u.id));
+    for (const it of this.releaseHeldAlbums(ids)) {
+      ids.add(it.id);
+      upserts.push(it);
+    }
+    const deletes = [...(page.deletes || [])];
+    for (const id of this.heldDeletes(ids)) if (!deletes.includes(id)) deletes.push(id);
+    return { ...page, upserts, deletes };
+  }
+
+  /**
+   * Ids of held albums to delete from Ether on this call: still unreleased, not upserted on this
+   * very page, sent fewer than HELD_DELETE_SENDS times (a lost response does not lose a delete;
+   * deleting an id the host no longer holds is a no-op). At most CHANGES_MAX_DELETES per call, the
+   * rest on later calls. The entry stays after its sends: release day needs it (releaseHeldAlbums).
+   */
+  private heldDeletes(upsertIds: Set<string>): string[] {
+    const held = this.heldMap();
+    const due = Object.keys(held)
+      .filter((id) => this.isUnreleased(held[id].releaseSec) && (held[id].sent || 0) < HELD_DELETE_SENDS && !upsertIds.has(id))
+      .sort((a, b) => (held[a].sent || 0) - (held[b].sent || 0) || held[a].releaseSec - held[b].releaseSec || (a < b ? -1 : 1))
+      .slice(0, CHANGES_MAX_DELETES);
+    if (due.length === 0) return [];
+    for (const id of due) held[id].sent = (held[id].sent || 0) + 1;
+    this.saveHeld(held);
+    return due;
+  }
+
+  /**
+   * Release day: held albums whose date has come go back to Ether, with their tracks, under the
+   * parent they were held with. A stored full copy is used; otherwise the album is loaded through
+   * the canonical loader (at most RELEASE_MAX_FETCHES loads and RELEASE_FETCH_BUDGET_MS per call).
+   * A failed or unfinished load keeps the entry for a later call; after RELEASE_GIVE_UP_MS of
+   * failing it is dropped. At most RELEASE_MAX_PER_CALL albums per call.
+   */
+  private releaseHeldAlbums(upsertIds: Set<string>): KindItem[] {
+    const held = this.heldMap();
+    const nowSec = Math.floor(this.env.now() / 1000);
+    const due = Object.keys(held)
+      .filter((id) => !this.isUnreleased(held[id].releaseSec) && held[id].releaseSec <= nowSec)
+      .sort((a, b) => held[a].releaseSec - held[b].releaseSec || (a < b ? -1 : 1));
+    if (due.length === 0) return [];
+    const out: KindItem[] = [];
+    const startMs = this.env.now();
+    let fetches = 0;
+    let rateLimited = false;
+    let changed = false;
+    let released = 0;
+    for (const id of due) {
+      if (released >= RELEASE_MAX_PER_CALL) break;
+      const entry = held[id];
+      const deezerId = parseNumericId(id, "al-");
+      if (!deezerId) {
+        delete held[id];
+        changed = true;
+        continue;
+      }
+      let album: LoadedAlbum | null = this.cache.get<LoadedAlbum>(`album_v2:${id}`);
+      if (!album || album.incomplete || !Array.isArray(album.tracks) || album.tracks.length === 0) {
+        album = null;
+        if (rateLimited || fetches >= RELEASE_MAX_FETCHES || this.env.now() - startMs >= RELEASE_FETCH_BUDGET_MS) continue;
+        fetches++;
+        let failed = false;
+        try {
+          const res = this.loadCanonicalAlbumResult(deezerId, {
+            allowMusicBrainz: false,
+            timeoutMs: Math.max(500, Math.min(2_000, RELEASE_FETCH_BUDGET_MS - (this.env.now() - startMs))),
+          });
+          if (res.album && !res.album.incomplete && res.album.tracks.length > 0) album = res.album;
+          else failed = true;
+        } catch (err) {
+          rethrowHostFault(err);
+          failed = true;
+          if (err instanceof RateLimitError) rateLimited = true;
+        }
+        if (failed || !album) {
+          if (!entry.failSince) {
+            entry.failSince = this.env.now();
+            changed = true;
+          } else if (this.env.now() - entry.failSince > RELEASE_GIVE_UP_MS) {
+            delete held[id];
+            changed = true;
+          }
+          continue;
+        }
+      }
+      const { unixSec } = parseReleaseDate(album.releaseDate);
+      if (this.isUnreleased(unixSec)) {
+        // The date moved: keep it hidden until the new one.
+        entry.releaseSec = unixSec;
+        delete entry.sent;
+        changed = true;
+        continue;
+      }
+      delete held[id];
+      changed = true;
+      released++;
+      if (upsertIds.has(id)) continue;
+      const item = this.buildAlbumItem(album);
+      if (entry.parentId) item.parentId = entry.parentId;
+      out.push(item);
+      for (const tr of this.buildTrackItems(album)) out.push(tr);
+    }
+    if (changed) this.saveHeld(held);
+    return out;
+  }
+
+  private changesRaw(since: string): KindChangePage {
     this.cache.sweepLegacyBloat(120);
     const bucket = this.currentBucket();
     // Initial probe after /browse walk: record baseline cursor without duplicating work.
@@ -1808,6 +2080,12 @@ export class MusicCatalog {
    * so matched albums are immediately playable.
    */
   search(query: string, limit = 40): KindPage {
+    const page = this.searchRaw(query, limit);
+    const items = this.hideUnreleased(page.items);
+    return items.length === page.items.length ? page : { ...page, items, total: items.length };
+  }
+
+  private searchRaw(query: string, limit = 40): KindPage {
     const q = String(query || "").trim();
     if (!q) return { items: [] };
 
@@ -2257,6 +2535,7 @@ export class MusicCatalog {
               level: "album",
               parentId: artistExternalId(tr.artist.id),
               index: fallbackIndex,
+              ...releasedOf(tr.album.release_date),
               title: tr.album.title,
               summary: tr.artist.name,
               rating: popularityToRating(tr.rank || 0),
@@ -2282,6 +2561,7 @@ export class MusicCatalog {
             parentId: extAlbId,
             // The track search carries no album position: no index rather than a false 1.
             ...(tr.track_position ? { index: tr.track_position } : {}),
+            ...releasedOf(tr.album.release_date),
             title: tr.title,
             summary: `${tr.artist.name} · ${tr.album.title} · ${formatDuration(tr.duration)}`,
             rating: tr.rank ? Math.round(Math.min(9.9, Math.max(5.5, 5.5 + (Math.min(tr.rank, 1_000_000) / 1_000_000) * 4.2)) * 10) / 10 : 5.5,
@@ -2434,8 +2714,18 @@ export class MusicCatalog {
 
     // Only a real name refreshes the stored artist: a placeholder would overwrite the name a
     // playlist, search or chart already stored when Deezer's artist lookup misses its budget.
-    const knownName = dzArtist?.name || seedEntry?.name || page.data.find((a) => a.artist?.name)?.artist?.name || "";
-    const artistName = knownName || `Artist ${deezerArtistId}`;
+    // Albums already stored for this artist by other paths (the new-release seed, charts, parent
+    // overrides): no network, at most STORED_ARTIST_ALBUMS_MAX reads.
+    const storedAlbums = this.storedAlbumsOfArtist(deezerArtistId, seedEntry);
+    const knownName =
+      dzArtist?.name ||
+      seedEntry?.name ||
+      page.data.find((a) => a.artist?.name)?.artist?.name ||
+      storedAlbums.find((a) => a.artistName)?.artistName ||
+      "";
+    // Never a made-up name ("Artist 123"): without a real one, no summary album is written below
+    // (a later expansion has the name), and nothing here carries a placeholder.
+    const artistName = knownName;
 
     // Infer canonical genres from seed + discography genre_ids.
     const inferredGenres: string[] = [...(seedEntry?.genres || [])];
@@ -2515,14 +2805,23 @@ export class MusicCatalog {
     }
 
     for (const al of deduped) {
-      priorKeys.add(discographyBaseKey(al.title));
       // Preserve full hydrated metadata if this album was already expanded earlier.
       const cachedFull = this.cache.get<CanonicalAlbum>(`album_v2:${albumExternalId(al.id)}`);
       if (cachedFull && cachedFull.tracks.length > 0) {
+        priorKeys.add(discographyBaseKey(al.title));
         const fullItem = this.buildAlbumItem(cachedFull, seedEntry?.chartBonus || 0);
         fullItem.parentId = artistExternalId(deezerArtistId);
         add(fullItem);
       } else {
+        if (!artistName) continue;
+        // The same album already stored with its tracks under another id (same title, same date):
+        // a track-less twin would only duplicate it.
+        const baseKey = discographyBaseKey(al.title);
+        const date = parseReleaseDate(al.release_date).unixSec;
+        if (storedAlbums.some((st) => st.id !== albumExternalId(al.id) && st.tracks.length > 0 && discographyBaseKey(st.title) === baseKey && parseReleaseDate(st.releaseDate).unixSec === date)) {
+          continue;
+        }
+        priorKeys.add(baseKey);
         add(
           this.buildAlbumSummaryItem(al, {
             deezerId: deezerArtistId,
@@ -2558,6 +2857,25 @@ export class MusicCatalog {
       items,
       cursor: hasMore ? String(nextOffset) : "",
     };
+  }
+
+  /**
+   * The stored albums (`album_v2:` copies) of one artist that the plugin can name without a scan:
+   * the albums the curated seed lists for it and the albums parent overrides place under it, whose
+   * own artist is this one. At most STORED_ARTIST_ALBUMS_MAX reads.
+   */
+  private storedAlbumsOfArtist(deezerArtistId: number, seedEntry?: ArtistSeedEntry): CanonicalAlbum[] {
+    const ids = new Set<number>([...(seedEntry?.chartAlbumIds || []), ...(seedEntry?.newReleaseAlbumIds || [])]);
+    const parentMap = this.cache.get<Record<string, number>>("exp:alb_parent:v1") || {};
+    for (const [albumId, artistId] of Object.entries(parentMap)) if (artistId === deezerArtistId) ids.add(Number(albumId));
+    const out: CanonicalAlbum[] = [];
+    let reads = 0;
+    for (const id of ids) {
+      if (reads++ >= STORED_ARTIST_ALBUMS_MAX) break;
+      const album = this.cache.get<CanonicalAlbum>(`album_v2:${albumExternalId(id)}`);
+      if (album && Array.isArray(album.tracks) && album.title && album.deezerArtistId === deezerArtistId) out.push(album);
+    }
+    return out;
   }
 
   private recordAlbumParentOverrides(pairs: Array<[number, number]>): void {
@@ -2618,6 +2936,11 @@ export class MusicCatalog {
    * 2. Facets (Genre, Era/Decade, Featured Artist)
    */
   expand(req: KindExpandRequest): KindExpandResponse {
+    const res = this.expandRaw(req);
+    return Array.isArray(res.items) ? { ...res, items: this.hideUnreleased(res.items) } : res;
+  }
+
+  private expandRaw(req: KindExpandRequest): KindExpandResponse {
     const parentId = String(req.parentId || "").trim();
     const level = String(req.level || "").trim();
     const cursor = req.cursor ? String(req.cursor).trim() : "";
@@ -2814,6 +3137,7 @@ export class MusicCatalog {
         id: albumExternalId(albumId),
         level: "album",
         parentId: artistExternalId(parentArtist),
+        ...releasedOf(tr.album?.release_date),
         title: tr.album?.title || tr.title,
         art,
         fields: { artistName: tr.artist?.name || "", albumTitle: tr.album?.title || "" },
@@ -2824,6 +3148,7 @@ export class MusicCatalog {
       id: trackExternalId(tr.id),
       level: "track",
       parentId: albumExternalId(albumId),
+      ...releasedOf(tr.album?.release_date),
       title: tr.title,
       playable: true,
       art: makeArt(tr.album?.cover_xl, tr.album?.cover_big),
@@ -3154,6 +3479,21 @@ export class MusicCatalog {
    * candidates. Tracks not reached within the time budget are left out (Ether asks again).
    */
   identify(req: { tracks?: ImportTrack[] }): { items: KindItem[]; matches: Array<{ index: number; id?: string; by?: string; candidates?: string[] }> } {
+    const res = this.identifyRaw(req);
+    const { items, droppedTracks } = this.hideUnreleasedEx(res.items);
+    if (droppedTracks.size === 0 && items.length === res.items.length) return res;
+    const matches = res.matches.map((m) => {
+      if (m.id && droppedTracks.has(m.id)) return { index: m.index };
+      if (m.candidates) {
+        const candidates = m.candidates.filter((c) => !droppedTracks.has(c));
+        return candidates.length === m.candidates.length ? m : candidates.length > 0 ? { ...m, candidates } : { index: m.index };
+      }
+      return m;
+    });
+    return { items, matches };
+  }
+
+  private identifyRaw(req: { tracks?: ImportTrack[] }): { items: KindItem[]; matches: Array<{ index: number; id?: string; by?: string; candidates?: string[] }> } {
     const tracks = Array.isArray(req.tracks) ? req.tracks.slice(0, 50) : [];
     const items: KindItem[] = [];
     const artists = new Set<number>();
@@ -3219,6 +3559,14 @@ export class MusicCatalog {
    * with the albums and artists they need, in radio order.
    */
   related(req: { item?: any; purpose?: string; limit?: number }): { label?: string; items: KindItem[]; order?: string[] } {
+    const res = this.relatedRaw(req);
+    const { items, droppedTracks } = this.hideUnreleasedEx(res.items);
+    return droppedTracks.size === 0 && items.length === res.items.length
+      ? res
+      : { ...res, items, ...(res.order ? { order: res.order.filter((id) => !droppedTracks.has(id)) } : {}) };
+  }
+
+  private relatedRaw(req: { item?: any; purpose?: string; limit?: number }): { label?: string; items: KindItem[]; order?: string[] } {
     const item = req.item || {};
     const artistId = this.seedArtistId(item);
     if (!artistId) return { items: [] };
@@ -3280,6 +3628,12 @@ export class MusicCatalog {
    * Directly fetches any artist, album, or track item by external ID.
    */
   getItem(externalId: string): KindItem | null {
+    const item = this.getItemRaw(externalId);
+    if (!item) return null;
+    return this.hideUnreleased([item])[0] || null;
+  }
+
+  private getItemRaw(externalId: string): KindItem | null {
     const arId = parseNumericId(externalId, "ar-");
     if (arId) {
       const ar = this.dz.getArtist(arId);
