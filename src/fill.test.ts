@@ -46,8 +46,10 @@ test("I1/I2 fill: new albums go out with all tracks and their artist only when t
   assert.equal(a103.length, 1);
   assert.equal(a103[0].parentId, "ar-77");
   assert.equal(a103[0].leafCount, 2);
-  // al-104: held in full -> nothing.
+  // al-104: held in full -> nothing; the queue itself ends the entry (the output check never has to step in).
   assert.ok(!ids("album").includes("al-104"));
+  assert.ok(JSON.parse(h.kvMap.get("kv:fill:v1")!).v.skip["1041"]);
+  assert.equal(h.logs.filter((l) => l.includes("output check held back")).length, 0);
   assert.deepEqual(forbiddenOverwrites(h.store), []);
   // Every member is now shown by the host, and the playlist always listed all four.
   assert.deepEqual(h.store.shown("pl-900"), ["tr-1011", "tr-1021", "tr-1031"]);
@@ -146,18 +148,25 @@ test("a member whose loaded album does not contain it, a missing album and an un
 
 test("I4: with every Deezer and host answer taking 2 s, a /changes call ends within 22 s and starts no read after 18 s", () => {
   const w = fillWorld();
-  for (let i = 0; i < 40; i++) w.addAlbum(300 + i, 30 + i, [3000 + i * 10, 3000 + i * 10 + 1]);
-  w.playlists.set(900, Array.from({ length: 40 }, (_, i) => 3000 + i * 10));
-  w.editorial = [900];
-  w.genreLists[METAL] = [900];
-  const h = fillHost(w, { deezerMs: 2_000, hostMs: 2_000 });
-  const durations = h.run(6).map((p) => p.ms);
-  assert.ok(durations.every((ms) => ms <= 22_000), `durations ${durations}`);
-  const fast = fillHost(w, { deezerMs: 2_000, hostMs: 0 });
-  const d2 = fast.run(6).map((p) => p.ms);
-  assert.ok(d2.every((ms) => ms <= 22_000), `durations ${d2}`);
-  // It still makes progress.
-  assert.ok(fast.store.rows.size > 0 && [...fast.store.rows.keys()].some((k) => k.startsWith("al-3")));
+  // Enough work for every step: 30 playlists to hand over, 60 albums to fill, new artists for all of them.
+  for (let i = 0; i < 60; i++) w.addAlbum(300 + i, 30 + i, [3000 + i * 10, 3000 + i * 10 + 1]);
+  const lists: number[] = [];
+  for (let p = 0; p < 30; p++) {
+    w.playlists.set(900 + p, Array.from({ length: 2 }, (_, i) => 3000 + ((p * 2 + i) % 60) * 10));
+    lists.push(900 + p);
+  }
+  w.editorial = lists.slice(0, 10);
+  w.genreLists[METAL] = lists.slice(10, 18);
+  w.genreLists[132] = lists.slice(18, 26);
+  for (const opts of [{ deezerMs: 2_000, hostMs: 2_000 }, { deezerMs: 2_000, hostMs: 0 }, { deezerMs: 2_000, hostMs: 0, fetchMany: true }]) {
+    const h = fillHost(w, opts);
+    const calls = h.run(8);
+    for (const c of calls) {
+      assert.ok(c.ms <= 22_000, `${JSON.stringify(opts)}: call took ${c.ms} ms`);
+      assert.ok(c.lastReadStart < 18_000, `${JSON.stringify(opts)}: a read started at ${c.lastReadStart} ms`);
+    }
+    if (!opts.hostMs) assert.ok([...h.store.rows.keys()].some((k) => k.startsWith("al-3")), "it still makes progress");
+  }
 });
 
 test("I3 probe (round 3 R3-1): a playlist never shrinks; members appear as their albums arrive", () => {
@@ -211,4 +220,63 @@ test("output check: a fill row that would violate I1 or I2 is held back and its 
   assert.ok(!res.upserts.some((u: KindItem) => u.id === "al-101"), "a held full album is not overwritten");
   assert.ok(!res.upserts.some((u: KindItem) => u.parentId === "al-101"), "nor its tracks sent without it");
   assert.ok(res.upserts.some((u: KindItem) => u.id === "al-102"));
+});
+
+test("fail closed mid-call: when the read-back fails after chart tags were staged, nothing staged goes out", () => {
+  const w = fillWorld();
+  for (let i = 1; i <= 12; i++) w.addAlbum(800 + i, 80 + i, [8000 + i * 10]);
+  w.chart = Array.from({ length: 12 }, (_, i) => 8000 + (i + 1) * 10);
+  w.addAlbum(899, 89, [8990]);
+  w.playlists.set(990, [8990]);
+  w.editorial = [990];
+  const h = fillHost(w);
+  const cat = h.make();
+  for (let i = 1; i <= 12; i++) {
+    const a = cat.loadCanonicalAlbum(800 + i, { allowMusicBrainz: false })!;
+    h.store.put({ id: `ar-${80 + i}`, level: "artist" });
+    h.store.put({ id: a.id, level: "album", parentId: `ar-${80 + i}`, leafCount: 1, fields: { curation: [] } });
+    h.store.put({ id: a.tracks[0].id, level: "track", parentId: a.id, fields: {} });
+  }
+  // The chart tags ask first (a few pages); the fill queue's later asks fail.
+  h.store.failWith = new Error("host_error: database is locked");
+  h.store.failFrom = 9;
+  const { res } = h.call();
+  assert.deepEqual(res.upserts.filter((u) => u.level !== "playlist").map((u) => u.id), []);
+  assert.equal(h.logs.filter((l) => l.includes("host read-back failed")).length, 1);
+  // Next call, the service works again: the tags and the fill go out.
+  h.store.failWith = null;
+  h.advance(15 * 60_000);
+  const next = h.call();
+  assert.ok(next.res.upserts.some((u) => u.id === "al-801"));
+  assert.ok(next.res.upserts.some((u) => u.id === "al-899"));
+});
+
+test("output check, directly: every row that breaks I1 or I2 is dropped, a valid page passes whole", () => {
+  const { h } = basic();
+  const cat = h.make() as any;
+  const look = cat.hostLookup();
+  look.ask(["ar-11", "ar-12", "ar-77", "al-101", "al-102", "al-103", "al-104", "ar-14", "ar-999", "al-105"]);
+  const album = (id: string, parent: string, n: number) => ({ id, level: "album", parentId: parent, leafCount: n, title: id } as KindItem);
+  const track = (id: string, parent: string) => ({ id, level: "track", parentId: parent, title: id } as KindItem);
+  const artist = (id: string) => ({ id, level: "artist", title: id } as KindItem);
+  const mark = (set: string, it: KindItem) => { cat[set].add(it); return it; };
+  // Valid: a new artist (lacking) + its new album with all tracks; a new album under a held artist; a held summary under its host parent.
+  const good = [
+    mark("fillArtistRows", artist("ar-11")), mark("fillNewAlbumRows", album("al-101", "ar-11", 2)), track("tr-1011", "al-101"), track("tr-1012", "al-101"),
+    mark("fillNewAlbumRows", album("al-102", "ar-12", 1)), track("tr-1021", "al-102"),
+    mark("fillExpandRows", album("al-103", "ar-77", 1)), track("tr-1031", "al-103"),
+  ];
+  assert.deepEqual(cat.checkStaged(good).map((r: KindItem) => r.id), good.map((r) => r.id));
+  const cases: Array<[string, KindItem[], string[]]> = [
+    ["an artist row for a held artist", [mark("fillArtistRows", artist("ar-12"))], []],
+    ["an artist row not built from a read", [artist("ar-11")], []],
+    ["a new album whose parent is neither held nor in the page", [mark("fillNewAlbumRows", album("al-105", "ar-999", 1)), track("tr-1051", "al-105")], []],
+    ["a new album without all its tracks", [mark("fillNewAlbumRows", album("al-102", "ar-12", 3)), track("tr-1021", "al-102")], []],
+    ["a held full album sent as if it were a summary", [mark("fillExpandRows", album("al-104", "ar-14", 1)), track("tr-1041", "al-104")], []],
+    ["a held summary moved to another parent", [mark("fillExpandRows", album("al-103", "ar-12", 1)), track("tr-1031", "al-103")], []],
+    ["a new-album row for an album the host holds", [mark("fillNewAlbumRows", album("al-104", "ar-14", 1)), track("tr-1041", "al-104")], []],
+    ["a track without its album", [track("tr-1011", "al-101")], []],
+    ["an album nobody asked the host about", [mark("fillNewAlbumRows", album("al-106", "ar-12", 1)), track("tr-1061", "al-106")], []],
+  ];
+  for (const [why, rows, want] of cases) assert.deepEqual(cat.checkStaged(rows).map((r: KindItem) => r.id), want, why);
 });

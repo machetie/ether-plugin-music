@@ -27,6 +27,10 @@ export class FakeHostStore {
   calls = 0;
   latencyMs = 0;
   failWith: Error | null = null;
+  /** Throw `failWith` only from this call number on (1-based; 0 = from the first). */
+  failFrom = 0;
+  /** Called at the start of every kinds.items call (the harness records when reads start). */
+  onCall: () => void = () => {};
   private sorted: string[] | null = null;
   private advance: (ms: number) => void;
 
@@ -46,8 +50,9 @@ export class FakeHostStore {
 
   items = (_kind: string, cursor: string, limit: number): { items: StoreRow[]; nextCursor?: string; total: number } => {
     this.calls++;
+    this.onCall();
     if (this.latencyMs) this.advance(this.latencyMs);
-    if (this.failWith) throw this.failWith;
+    if (this.failWith && this.calls >= this.failFrom) throw this.failWith;
     const keys = this.keys();
     // First key > cursor (binary search).
     let lo = 0;

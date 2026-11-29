@@ -50,7 +50,12 @@ export function fillHost(world: FillWorld, opts: { deezerMs?: number; hostMs?: n
     const al = world.albums.get(a) || { artist: a % 1000, tracks: [t], date: undefined as string | undefined };
     return { id: t, title: `Song ${t}`, duration: 200, track_position: al.tracks.indexOf(t) + 1, disk_number: 1, artist: { id: al.artist, name: `Artist ${al.artist}` }, album: { id: a, title: `Album ${a}`, release_date: al.date } };
   };
+  // When each Deezer and host read of the current call started (ms after the call began).
+  let callStart = now;
+  const readStarts: number[] = [];
+  store.onCall = () => { readStarts.push(now - callStart); };
   const fetch = (req: HttpFetchRequest): HttpFetchResponse => {
+    readStarts.push(now - callStart);
     now += opts.deezerMs ?? 50;
     let m = /\/playlist\/(\d+)$/.exec(req.url);
     if (m) {
@@ -126,6 +131,8 @@ export function fillHost(world: FillWorld, opts: { deezerMs?: number; hostMs?: n
   /** One /changes call. `lost`: the host never stores the response (its cursor stays). Returns the page and the call's duration. */
   const call = (o: { lost?: boolean } = {}) => {
     const t0 = now;
+    callStart = now;
+    readStarts.length = 0;
     const res = make().changes(`${bucket()}${seq}`);
     const ms = now - t0;
     responses.push(res);
@@ -133,11 +140,11 @@ export function fillHost(world: FillWorld, opts: { deezerMs?: number; hostMs?: n
       store.apply(res);
       seq = res.nextCursor.slice(res.nextCursor.indexOf("."));
     }
-    return { res, ms };
+    return { res, ms, lastReadStart: readStarts.length ? Math.max(...readStarts) : 0 };
   };
   /** n calls, 15 minutes apart. */
   const run = (n: number, o: { lost?: (i: number) => boolean } = {}) => {
-    const out: Array<{ res: KindChangePage; ms: number }> = [];
+    const out: Array<{ res: KindChangePage; ms: number; lastReadStart: number }> = [];
     for (let i = 0; i < n; i++) {
       out.push(call({ lost: o.lost?.(i) }));
       now += 15 * 60_000;
