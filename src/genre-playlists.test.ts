@@ -16,7 +16,7 @@ function genreHost(opts: { stubs?: boolean } = {}) {
   kvMap.set("kv:unreleased_seeded:v1", JSON.stringify({ v: 1, exp: Number.MAX_SAFE_INTEGER }));
   let now = Date.UTC(2026, 10, 22, 12, 0, 0);
   const lists: Record<number, number[] | "fail"> = {};
-  const state = { tracksPer: 3, albumCalls: [] as number[], editorial: [] as number[], editorialFail: false, playlistFail: new Set<number>() };
+  const state = { noGenres: false, artistFail: new Set<number>(), tracksPer: 3, albumCalls: [] as number[], editorial: [] as number[], editorialFail: false, playlistFail: new Set<number>() };
   const env = {
     now: () => now,
     log: () => {},
@@ -46,12 +46,13 @@ function genreHost(opts: { stubs?: boolean } = {}) {
           state.albumCalls.push(a);
           return { status: 200, body: JSON.stringify({
             id: a, title: `Album ${a}`, nb_tracks: 1, duration: 200, fans: 500, release_date: "1999-05-05", record_type: "album",
-            artist: { id: a + 4, name: `Artist ${a}` }, genres: { data: [{ id: 464, name: "Metal" }] },
+            artist: { id: a + 4, name: `Artist ${a}` }, genres: { data: state.noGenres ? [] : [{ id: 464, name: "Metal" }] },
             tracks: { data: [{ id: a - 3, title: `Song ${a - 3}`, duration: 200, track_position: 1, disk_number: 1, artist: { id: a + 4, name: `Artist ${a}` } }] },
           }) };
         }
         m = /\/artist\/(\d+)$/.exec(req.url);
         if (m) {
+          if (state.artistFail.has(Number(m[1]))) return { status: 404, body: "" };
           return { status: 200, body: JSON.stringify({ id: Number(m[1]), name: `Artist ${m[1]}`, nb_fan: 1234, nb_album: 3, picture_xl: "https://cdn.test/ar.jpg", picture_big: "https://cdn.test/ar-b.jpg" }) };
         }
         m = /\/chart\/(\d+)\/playlists/.exec(req.url);
@@ -342,4 +343,64 @@ test("R3) a playlist lists all 50 members from the first call; with 30 of them s
   for (let i = n + 1; i < n + 11; i++) { h.advance(7 * 3600_000); later.push(...h.make().changes(`v6-1.${i}`).upserts); }
   assert.ok(later.filter((u) => u.level === "track").length > 0);
   for (const p of later.filter((u) => u.id === "pl-5001")) assert.equal((p as any).members.length, 50);
+});
+
+// Runs `calls` /changes calls 7 h apart on a cold KV and returns, per response, what it sent.
+function fill(h: ReturnType<typeof genreHost>, calls: number) {
+  const responses: KindItem[][] = [];
+  for (let i = 1; i <= calls; i++) {
+    h.advance(7 * 3600_000);
+    responses.push(h.make().changes(`v6-1.${i}`).upserts);
+  }
+  return responses;
+}
+
+// An album is an orphan when no response up to and including its own carried its parent artist.
+function orphans(responses: KindItem[][]): string[] {
+  const artists = new Set<string>();
+  const bad: string[] = [];
+  for (const r of responses) {
+    for (const u of r) if (u.level === "artist") artists.add(u.id);
+    for (const u of r) if (u.level === "album" && /^al-/.test(u.id) && u.parentId && !artists.has(u.parentId)) bad.push(`${u.id}->${u.parentId}`);
+  }
+  return bad;
+}
+
+test("R4) cold KV, 110 distinct member albums with distinct artists: every album is sent with its artist in the same or an earlier response, none is left queued", () => {
+  const h = genreHost({ stubs: false });
+  h.state.tracksPer = 50;
+  h.lists[METAL] = [5001, 5002];
+  h.state.editorial = [777];
+  const responses = fill(h, 40);
+  const albums = responses.flat().filter((u) => u.level === "album" && /^al-/.test(u.id));
+  assert.equal(new Set(albums.map((a) => a.id)).size, 110, "every member album arrived");
+  assert.deepEqual(orphans(responses), []);
+  const artists = responses.flat().filter((u) => u.level === "artist");
+  assert.ok(artists.length >= 110);
+  for (const a of artists) assert.ok(a.art && a.art.length > 0 && ((a.fields as any).genres || []).length > 0, `${a.id} is a full row`);
+  const q = JSON.parse(h.kvMap.get("kv:album_queue:v1") || '{"v":{"q":[]}}').v.q;
+  assert.equal(q.length, 0, "nothing stays queued");
+  // The artists sent are recorded in one compact key.
+  assert.ok(h.kvMap.get("kv:artists_sent:v1")!.length > 0);
+  // Playlists were 50 members from the first emission.
+  for (const u of responses.flat().filter((x) => x.level === "playlist")) assert.equal((u as any).members.length, 50);
+});
+
+test("R4b) albums with no genres still bring their artist; an artist that cannot be read keeps its albums queued, never sent bare", () => {
+  const h = genreHost({ stubs: false });
+  h.state.tracksPer = 20;
+  h.state.noGenres = true;
+  h.lists[METAL] = [5001];
+  // Playlist 5001: tracks 50010..50029 on albums 50013..50032, by artists 50017..50036 (album + 4). Three artists are unreadable.
+  const dead = new Set([50017, 50020, 50030]);
+  h.state.artistFail = dead;
+  const responses = fill(h, 30);
+  const albums = new Set(responses.flat().filter((u) => u.level === "album" && /^al-/.test(u.id)).map((u) => u.id));
+  assert.equal(albums.size, 17, "the 17 albums whose artist can be read arrive");
+  for (const a of dead) assert.ok(!albums.has(`al-${a - 4}`), `al-${a - 4} is held back`);
+  assert.deepEqual(orphans(responses), []);
+  const q = JSON.parse(h.kvMap.get("kv:album_queue:v1")!).v.q as Array<{ id: number }>;
+  assert.deepEqual(q.map((e) => e.id).sort(), [...dead].map((a) => a - 4).sort());
+  // A cached Deezer artist record is a reason to send the artist, not to skip it: it was read for every artist sent.
+  for (const u of responses.flat().filter((x) => x.level === "artist")) assert.ok(((u.fields as any).genres || []).length > 0);
 });
