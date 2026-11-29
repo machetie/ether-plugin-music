@@ -289,3 +289,15 @@ test("output check, directly: every row that breaks I1 or I2 is dropped, a valid
   ];
   for (const [why, rows, want] of cases) assert.deepEqual(cat.checkStaged(rows).map((r: KindItem) => r.id), want, why);
 });
+
+test("F1 regression: a member that sorts after every stored id (an empty kinds.items page, items: null) does not block the fill", () => {
+  const w = fillWorld();
+  w.addAlbum(9999990, 99, [9999999]);
+  w.playlists.set(900, [9999999]);
+  w.editorial = [900];
+  const h = fillHost(w);
+  h.store.put({ id: "ar-1", level: "artist" });
+  h.run(3);
+  assert.equal(h.logs.filter((l) => l.includes("host read-back failed")).length, 0);
+  assert.ok(h.store.rows.has("tr-9999999") && h.store.rows.has("al-9999990") && h.store.rows.has("ar-99"));
+});

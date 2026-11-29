@@ -37,7 +37,7 @@ export interface HeldRow {
   hints?: Record<string, unknown>;
 }
 
-export type KindsItemsFn = (kind: string, cursor: string, limit: number) => { items?: HeldRow[]; nextCursor?: string } | null | undefined;
+export type KindsItemsFn = (kind: string, cursor: string, limit: number) => { items?: HeldRow[] | null; nextCursor?: string } | null | undefined;
 
 /** The cursor that sorts just below `id` with no valid external id in between (see the file comment). */
 export function cursorBelow(id: string): string {
@@ -102,14 +102,15 @@ export class HostLookup {
       }
       if (this.calls >= this.maxCalls || !this.canStart()) return true;
       this.calls++;
-      let page: { items?: HeldRow[]; nextCursor?: string } | null | undefined;
+      let page: { items?: HeldRow[] | null; nextCursor?: string } | null | undefined;
       try {
         page = this.items!(HOST_KIND, cursorBelow(todo[i]), HOST_LOOKUP_PAGE);
       } catch (err) {
         rethrowHostFault(err);
         return this.fail(err instanceof Error ? err.message : String(err));
       }
-      if (!page || typeof page !== "object" || (page.items !== undefined && !Array.isArray(page.items))) return this.fail("kinds.items answered without an item list");
+      // An empty page comes back as {"items": null} (the host's nil slice, store.go KindItems): no item after the cursor.
+      if (!page || typeof page !== "object" || (page.items != null && !Array.isArray(page.items))) return this.fail("kinds.items answered without an item list");
       const got = (page.items || []).filter((it) => it && typeof it.id === "string");
       // The page holds every stored id from the cursor up to its last item; with no next page, everything after it too.
       const end = page.nextCursor ? (got.length > 0 ? got[got.length - 1].id : "") : null;

@@ -48,7 +48,9 @@ export class FakeHostStore {
     return this.sorted;
   }
 
-  items = (_kind: string, cursor: string, limit: number): { items: StoreRow[]; nextCursor?: string; total: number } => {
+  /** Like the real host (a nil Go slice marshals to null), an empty page has `items: null`; false gives `[]`. */
+  nullEmpty = true;
+  items = (_kind: string, cursor: string, limit: number): { items: StoreRow[] | null; nextCursor?: string; total: number } => {
     this.calls++;
     this.onCall();
     if (this.latencyMs) this.advance(this.latencyMs);
@@ -65,6 +67,7 @@ export class FakeHostStore {
     const n = Math.max(1, limit);
     const slice = keys.slice(lo, lo + n + 1);
     const out = slice.slice(0, n).map((k) => JSON.parse(JSON.stringify(this.rows.get(k))) as StoreRow);
+    if (out.length === 0) return { items: this.nullEmpty ? null : [], total: keys.length };
     return { items: out, ...(slice.length > n ? { nextCursor: out[out.length - 1].id } : {}), total: keys.length };
   };
 

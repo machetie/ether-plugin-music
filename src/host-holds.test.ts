@@ -127,3 +127,26 @@ test("the deadline and the call cap leave the rest unknown", () => {
   assert.equal(capped.holds("ar-500"), undefined);
   assert.equal(capped.usable, true, "a cap is not a failure");
 });
+
+test("F1: an empty page is {items: null} on the real host: ids after every stored id are not held, nothing fails", () => {
+  const store = new FakeHostStore();
+  for (const id of ["al-1", "ar-1", "tr-500", "tr-900"]) store.put({ id, level: "track" });
+  assert.equal(store.items("music", "tr-950", 4).items, null, "the double answers like the host");
+  const look = lookup(store);
+  assert.ok(look.ask(["tr-950", "tr-9999", "zz-1"]));
+  assert.equal(look.usable, true);
+  assert.equal(look.holds("tr-950"), false);
+  assert.equal(look.holds("zz-1"), false);
+  // And the same when the host sends an empty array or leaves items out.
+  for (const page of [{ items: [] }, {}]) {
+    const l = new HostLookup({ kinds: { items: () => page } } as unknown as HostEnv, { canStart: () => true, maxCalls: 10 });
+    assert.ok(l.ask(["ar-1"]));
+    assert.equal(l.holds("ar-1"), false);
+  }
+  // Genuine errors still fail closed: a non-list items value, a missing page.
+  for (const page of [{ items: "x" }, { items: 5 }, null]) {
+    const l = new HostLookup({ kinds: { items: () => page } } as unknown as HostEnv, { canStart: () => true, maxCalls: 10 });
+    assert.equal(l.ask(["ar-1"]), false);
+    assert.equal(l.holds("ar-1"), undefined);
+  }
+});
