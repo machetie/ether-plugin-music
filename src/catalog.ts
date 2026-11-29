@@ -4184,7 +4184,21 @@ export class MusicCatalog {
           .filter(([k, e]) => lookup.holds(albumExternalId(Number(k))) !== undefined && e.t.some((t) => lookup.holds(trackExternalId(t)) === false))
           .slice(0, Math.max(0, loadsLeft))
           .map(([k]) => ({ ...this.dz.albumSpec(Number(k)), timeoutMs: FILL_READ_TIMEOUT_MS }));
-        if (specs.length > 1 && this.dz.freeRateSlots() >= specs.length + CHART_REFRESH_MIN_SLOTS) this.dz.prefetch(specs);
+        if (specs.length > 1 && this.dz.freeRateSlots() >= specs.length + CHART_REFRESH_MIN_SLOTS) {
+          this.dz.prefetch(specs);
+          // And the artist reads those albums will need: parents the host lacks, from the warmed album records.
+          const parents = next.map(([k]) => {
+            const held = lookup.row(albumExternalId(Number(k)));
+            const detail = this.dz.peek<DeezerAlbumDetail>(this.dz.albumSpec(Number(k)));
+            return held?.parentId || (detail?.artist?.id ? artistExternalId(detail.artist.id) : "");
+          }).filter(Boolean);
+          lookup.ask(parents);
+          const artistSpecs = parents
+            .filter((id) => lookup.holds(id) === false)
+            .map((id) => ({ ...this.dz.artistSpec(parseNumericId(id, "ar-") || 0), timeoutMs: FILL_READ_TIMEOUT_MS }))
+            .filter((sp) => !/\/artist\/0$/.test(sp.path));
+          if (artistSpecs.length > 1 && this.dz.freeRateSlots() >= artistSpecs.length + CHART_REFRESH_MIN_SLOTS) this.dz.prefetch(artistSpecs);
+        }
       }
       const [key, e] = order[i];
       const albumNum = Number(key);

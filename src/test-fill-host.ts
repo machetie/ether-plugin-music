@@ -34,7 +34,7 @@ export function fillWorld() {
 
 export type FillWorld = ReturnType<typeof fillWorld>;
 
-export function fillHost(world: FillWorld, opts: { deezerMs?: number; hostMs?: number; noKinds?: boolean } = {}) {
+export function fillHost(world: FillWorld, opts: { deezerMs?: number; hostMs?: number; noKinds?: boolean; fetchMany?: boolean } = {}) {
   const kvMap = new Map<string, string>();
   kvMap.set("kv:unreleased_seeded:v1", JSON.stringify({ v: 1, exp: Number.MAX_SAFE_INTEGER }));
   // Start at the beginning of a 6 h bucket.
@@ -107,7 +107,8 @@ export function fillHost(world: FillWorld, opts: { deezerMs?: number; hostMs?: n
       delete: (k: string) => { kvMap.delete(k); },
       list: (prefix = "") => Array.from(kvMap.keys()).filter((k: string) => k.startsWith(prefix)),
     },
-    http: { fetch },
+    // fetchMany (production hosts): the batch costs one answer's time.
+    http: { fetch, ...(opts.fetchMany ? { fetchMany: (reqs: HttpFetchRequest[]) => { const t0 = now; const out = reqs.map((r) => { const at = now; const res = fetch(r); now = at; return res; }); now = t0 + (opts.deezerMs ?? 50); return out; } } : {}) },
     ...(opts.noKinds ? {} : { kinds: { items: store.items } }),
     settings: { get: () => ({}) },
     sources: { resolve: () => ({ candidates: [] }) },
