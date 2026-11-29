@@ -88,7 +88,7 @@ test("hideUnreleased: future albums and their tracks go, released ones stay, pla
   assert.deepEqual(out.map((i) => i.id), ["al-2", "tr-21", "pl-1"]);
   assert.deepEqual(out[2].members, ["tr-21"]);
   assert.equal(out[2].childCount, 1);
-  assert.deepEqual(h.held(), { "al-1": { releaseSec: future, parentId: "ar-5" } });
+  assert.deepEqual(h.held(), { "al-1": { releaseSec: future, parentId: "ar-5", title: "al-1" } });
 });
 
 test("hideUnreleased: a held album stays hidden until its day even from an item without a date, and a counted delete survives a re-record", () => {
@@ -226,9 +226,13 @@ test("release day: a held album with a stored copy comes back with its tracks un
   assert.equal(got[0].parentId, "ar-9");
   assert.ok(((got[0].fields as any).curation as string[]).includes("New Release"));
   assert.deepEqual(page.deletes!.filter((d) => d === "al-401"), []);
+  assert.equal(h.held()["al-401"].relSent, 1, "kept for a second send");
+  // Sent on two consecutive calls, then forgotten.
+  const second = h.catalog.changes("v6-1.2");
+  assert.deepEqual(second.upserts!.filter((u) => u.id === "al-401" || u.parentId === "al-401").map((u) => u.id), ["al-401", "tr-4011"]);
   assert.equal(h.held()["al-401"], undefined);
-  const again = h.catalog.changes("v6-1.2");
-  assert.deepEqual(again.upserts!.filter((u) => u.id === "al-401"), []);
+  const third = h.catalog.changes("v6-1.3");
+  assert.deepEqual(third.upserts!.filter((u) => u.id === "al-401"), []);
 });
 
 test("release day: with no stored copy the album is fetched through the Deezer client", () => {
@@ -250,7 +254,7 @@ test("release day: with no stored copy the album is fetched through the Deezer c
   assert.ok(calls.some((u) => u.endsWith("/album/77")), calls.join(" "));
   assert.deepEqual(page.upserts!.filter((u) => u.id === "al-77" || u.parentId === "al-77").map((u) => u.id), ["al-77", "tr-701"]);
   assert.equal(page.upserts!.find((u) => u.id === "al-77")!.parentId, "ar-9");
-  assert.equal(h.held()["al-77"], undefined);
+  assert.equal(h.held()["al-77"].relSent, 1);
 });
 
 test("release day: a failed fetch keeps the entry, and it is dropped after 14 days of failing", () => {
@@ -286,8 +290,9 @@ test("release day: at most 5 fetches per call, the rest on the next", () => {
   const first = h.catalog.changes("v6-1.0").upserts!.filter((u) => u.level === "album" && /^al-60\d$/.test(u.id));
   assert.equal(first.length, 5);
   const second = h.catalog.changes("v6-1.1").upserts!.filter((u) => u.level === "album" && /^al-60\d$/.test(u.id));
-  assert.equal(second.length, 3);
+  assert.equal(second.length, 8, "the 5 sent again plus the 3 new ones");
   assert.equal(fetched, 8);
+  h.catalog.changes("v6-1.2");
   assert.deepEqual(h.held(), {});
 });
 
@@ -313,6 +318,68 @@ test("release day: with the call's time spent no album is fetched, and the entry
   assert.ok(!calls.some((u) => /\/album\/99/.test(u)), calls.join(" "));
   assert.ok(h.held()["al-99"]);
   assert.equal(h.held()["al-99"].failSince, undefined);
+});
+
+test("seed: the track-less twin al-1156373801 is deleted but only al-1150794351 comes back on release day", () => {
+  const calls: string[] = [];
+  const h = harness((req) => {
+    calls.push(req.url);
+    const m = /\/album\/(\d+)$/.exec(req.url);
+    if (!m) return offline(req);
+    const id = Number(m[1]);
+    return { status: 200, body: JSON.stringify({
+      id, title: "Family Affair Vol.6", nb_tracks: 1, duration: 200, fans: 10, release_date: "2026-12-18", record_type: "album",
+      artist: { id: 108420982, name: "Various Artists" }, genres: { data: [] },
+      tracks: { data: [{ id: id * 10, title: "T", duration: 200, track_position: 1, disk_number: 1, artist: { id: 1, name: "A" } }] },
+    }) };
+  }, { seeded: false });
+  put(h, stored(1150794351, "2026-12-18", [], 108420982, "Family Affair Vol.6"));
+  const sent: string[] = [];
+  for (let i = 0; i < 3; i++) sent.push(...(h.catalog.changes(`v6-1.${i}`).deletes || []));
+  assert.equal(sent.filter((d) => d === "al-1156373801").length, 2, "twin deleted");
+  assert.equal(h.held()["al-1156373801"].readd, false);
+  assert.equal(h.held()["al-1150794351"].readd, undefined);
+  h.setNow(Date.UTC(2026, 11, 18, 12, 0, 0));
+  const back = new Set<string>();
+  for (let i = 3; i < 25; i++) for (const u of h.catalog.changes(`v6-1.${i}`).upserts!) if (u.level === "album" && /^al-115/.test(u.id)) back.add(u.id);
+  assert.deepEqual([...back], ["al-1150794351"]);
+  assert.equal(h.held()["al-1156373801"], undefined);
+});
+
+test("twin rule: a held album with the same parent, title key and date as a stored hydrated one is delete-only", () => {
+  const h = harness();
+  put(h, stored(11, "2026-12-18", [], 1, "Twin Album (Deluxe Edition)"));
+  h.cache.set("kv:unreleased_held:v1", {
+    "al-11": { releaseSec: sec(2026, 12, 18), parentId: "ar-1", title: "Twin Album (Deluxe Edition)" },
+    "al-12": { releaseSec: sec(2026, 12, 18), parentId: "ar-1", title: "Twin Album" },
+    "al-13": { releaseSec: sec(2026, 12, 18), parentId: "ar-2", title: "Twin Album" },
+  }, 3650 * DAY);
+  h.catalog.changes("v6-1.0");
+  assert.equal(h.held()["al-12"].readd, false);
+  assert.equal(h.held()["al-11"].readd, undefined);
+  assert.equal(h.held()["al-13"].readd, undefined);
+});
+
+test("search, related and identify drops are deleted if need be but never brought back; a library path sighting makes them re-addable", () => {
+  const future = sec(2026, 12, 18);
+  const h = harness();
+  h.catalog.hideUnreleased([albumItem("al-21", future)], false);
+  assert.equal(h.held()["al-21"].readd, false);
+  const page = h.catalog.changes("v6-1.0");
+  assert.ok(page.deletes!.includes("al-21"), "still deleted");
+  h.catalog.hideUnreleased([albumItem("al-22", future)]);
+  assert.equal(h.held()["al-22"].readd, undefined);
+  // Later seen through a library path: re-addable.
+  h.catalog.hideUnreleased([albumItem("al-21", future)]);
+  assert.equal(h.held()["al-21"].readd, undefined);
+  // Release day: the search-only album is not added.
+  h.catalog.hideUnreleased([albumItem("al-23", future)], false);
+  put(h, stored(23, "2026-12-18", [], 1));
+  h.setNow(Date.UTC(2026, 11, 18, 12, 0, 0));
+  const ids = new Set<string>();
+  for (let i = 1; i < 4; i++) for (const u of h.catalog.changes(`v6-1.${i}`).upserts!) ids.add(u.id);
+  assert.ok(!ids.has("al-23"), "search-only album never added");
+  assert.equal(h.held()["al-23"], undefined, "forgotten");
 });
 
 // ---- step 5 ----
