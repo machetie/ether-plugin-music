@@ -277,6 +277,8 @@ export interface HeldAlbum {
   parentId: string;
   sent?: number;
   failSince?: number;
+  /** The last failed release-day load (ms): it is retried in a later 6 h bucket, not on every /changes call. */
+  failAt?: number;
   /** The album title (for the twin check). */
   title?: string;
   /** false: delete only, never brought back on release day (undefined = true). */
@@ -581,7 +583,7 @@ export class MusicCatalog {
   }
 
   private currentBucket(): string {
-    // 6-hour change bucket matching sync.refresh: "6h"
+    // 6-hour change bucket. sync.refresh polls every 15m; the work done once per bucket keeps its 6 h cadence.
     // v6: container expand on open (artist/album) + drop upstream nb_album childCount on artists.
     const sixHours = Math.floor(this.env.now() / (6 * HOUR_MS));
     return `v6-${sixHours}`;
@@ -2141,6 +2143,8 @@ export class MusicCatalog {
       if (!album || album.incomplete || !Array.isArray(album.tracks) || album.tracks.length === 0) {
         album = null;
         if (rateLimited || fetches >= RELEASE_MAX_FETCHES || this.env.now() - startMs >= fetchBudgetMs || fetchBudgetMs < 500) continue;
+        // A load that failed in this 6 h bucket waits for the next one (the refresh may poll every 15 minutes).
+        if (entry.failAt && Math.floor(entry.failAt / (6 * HOUR_MS)) === Math.floor(this.env.now() / (6 * HOUR_MS))) continue;
         fetches++;
         let failed = false;
         try {
@@ -2157,6 +2161,7 @@ export class MusicCatalog {
         }
         if (failed || !album) {
           const nowMs = this.env.now();
+          ops.push((h) => { if (h[id]) h[id].failAt = nowMs; });
           if (!entry.failSince) {
             ops.push((h) => { if (h[id] && !h[id].failSince) h[id].failSince = nowMs; });
           } else if (nowMs - entry.failSince > RELEASE_GIVE_UP_MS) {

@@ -806,7 +806,7 @@
           },
           "sync": {
             "mode": "pull",
-            "refresh": "6h"
+            "refresh": "15m"
           },
           "match": {
             "thresholdDefault": 0.72
