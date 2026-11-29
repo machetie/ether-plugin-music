@@ -103,6 +103,10 @@ export function defaultHostEnv(): HostEnv {
     sources: {
       resolve: (q) => g.sources.resolve(q) || { candidates: [] },
     },
+    // What the host stores for this plugin, read back by external id (src/host-holds.ts).
+    ...(typeof g.kinds?.items === "function"
+      ? { kinds: { items: (kind: string, cursor: string, limit: number) => g.kinds.items(kind, cursor, limit) } }
+      : {}),
   };
 }
 
