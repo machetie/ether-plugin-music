@@ -109,3 +109,39 @@ test("fix1: a job followed by a play on the same resolver does not carry the fil
   resolver.resolve({ item });
   for (const c of searches(calls)) assert.equal(c.skipIndexers, undefined);
 });
+
+// ---- fix 2: a Usenet candidate is offered beside the Soulseek one ----
+const RAR = {
+  title: "Some.Band-Some.Album-2020-FLAC-GRP",
+  nzbUrl: "https://indexer.example/nzb/rar-nomembers",
+  indexer: "NZBgeek",
+  size: 150_000_000,
+};
+const SLSK = {
+  title: "Some Band - Some Album (2020) [FLAC]",
+  indexer: "SlskSource",
+  size: 60_000_000,
+  pluginRelease: { plugin: "community.slsksource", id: "peer1" },
+};
+const slskFiles = ["01 - First Song.flac", "02 - Second Song.flac"].map((path, index) => ({ index, path, size: 30_000_000 }));
+
+function usenetAndSlsk(q: SourceQuery): unknown {
+  if (q.kind === "indexer_search") return { candidates: [RAR, SLSK] };
+  if (q.kind === "usenet_check") return { candidates: [{ nzbUrl: q.nzbUrl, usenetCheck: { available: true, checked: 3, missing: 0 } }] };
+  if (q.kind === "release_files") {
+    if (q.candidate?.pluginRelease) return { candidates: [{ ...q.candidate, files: slskFiles }] };
+    // Volumes without a member listing: the release cannot be judged file by file (an archive fallback).
+    return { candidates: [{ ...RAR, files: [{ index: 0, path: "sb.part01.rar", size: 75_000_000 }, { index: 1, path: "sb.part02.rar", size: 75_000_000 }] }] };
+  }
+  return { candidates: [] };
+}
+
+test("fix2: a Soulseek release that verifies never pushes out the Usenet archive candidate", () => {
+  const { resolver, item } = setup(usenetAndSlsk);
+  let res = resolver.resolve({ item });
+  for (let i = 0; i < 8 && res.pending; i++) res = resolver.resolve({ item });
+  const kinds = res.sources.map((s) => (s.release?.candidate?.pluginRelease ? "plugin" : s.release?.candidate?.nzbUrl ? "usenet" : "other"));
+  assert.ok(kinds.includes("plugin"), `Soulseek offered: ${kinds}`);
+  assert.ok(kinds.includes("usenet"), `Usenet offered beside it: ${kinds}`);
+  assert.ok(kinds.indexOf("usenet") < 2, "inside the host's failover window");
+});

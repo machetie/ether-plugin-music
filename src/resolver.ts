@@ -4013,6 +4013,12 @@ export class AlbumResolver {
       finalReleases = selectReleasesToKeep(stage.verified, wanted);
       // Nothing verified holds the wanted track: the unverified archive/debrid ones may.
       if (!stage.verified.some(servesWanted)) finalReleases = [...finalReleases, ...fallbacks()];
+      else if (finalReleases.some((v) => v.sourceKind === "plugin") && !finalReleases.some((v) => v.sourceKind === "usenet")) {
+        // A peer-to-peer release alone ends the play when its one peer fails. A Usenet archive the host
+        // may pick the file out of (unverified) goes beside it, so the host can fail over to it.
+        const usenetFallback = [...(stage.archiveFallbacks || [])].sort((a, b) => b.score - a.score).find((v) => v.sourceKind === "usenet");
+        if (usenetFallback) finalReleases = [...finalReleases, usenetFallback];
+      }
     } else {
       finalReleases = fallbacks();
     }
