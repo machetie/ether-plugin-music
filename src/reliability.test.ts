@@ -339,11 +339,13 @@ test("refused: the next foreground call searches for real and serves the source"
   const { resolver, calls, item } = setup(liveHost(state), clock);
   for (let i = 0; i < 10; i++) {
     assert.equal(resolver.resolve({ item }).pending, true);
-    clock.t += 500;
+    clock.t += 30_000;
   }
-  // The refusal learned which add-ons cannot answer: they, the Stremio add-on and Anime Tosho are left out.
-  const last = searches(calls).at(-1)!;
-  assert.deepEqual([...(last.skipIndexers || [])].sort(), ["alldebrid", "animetosho", "idx-n5o37w", "rusource"]);
+  // The refusals taught (twice or more, minutes apart) which add-ons cannot answer: the queue-time job
+  // leaves them out beside the Stremio add-on and Anime Tosho; a play leaves out only the latter two.
+  calls.length = 0;
+  resolver.runAlbumResolveJob({ item });
+  assert.deepEqual([...(searches(calls)[0].skipIndexers || [])].sort(), ["alldebrid", "animetosho", "idx-n5o37w", "rusource"]);
   state.attended = true;
   clock.t += 1000;
   calls.length = 0;
@@ -358,6 +360,7 @@ test("refused: the next foreground call searches for real and serves the source"
   assert.equal(album!.firstResults, true, "a search, not a cache read");
   assert.equal(album!.timeoutMs, 900, "sent afresh (a read of a running search would wait 500 ms)");
   for (const c of searches(calls)) {
+    assert.deepEqual([...(c.skipIndexers || [])].sort(), ["animetosho", "idx-n5o37w"], "a play applies no learned skip");
     assert.ok(!(c.skipIndexers || []).includes("slsk"), "SlskSource is never left out");
     assert.ok(!(c.skipIndexers || []).some((x) => x.startsWith("prowlarr-")), "Newznab is never left out");
   }
@@ -422,4 +425,95 @@ test("refused: the skip list keeps Newznab/Torznab (even an anime-only one) and 
   resolver.resolve({ item: { ...item, id: "tr-3", title: "Third Song" } as KindItem });
   assert.ok(searches(calls).length > 0);
   for (const c of searches(calls)) assert.ok(!(c.skipIndexers || []).includes("slsk"), "SlskSource answered before: never left out on the error alone");
+});
+
+test("refused (review R1): SlskSource answering category_unsupported (an add-on restart) is never learned away", () => {
+  const clock = { t: 1_760_000_000_000 };
+  const fleet = [
+    { indexerId: "nzb1", indexer: "NZBgeek", kind: "newznab" },
+    { indexerId: "slsk", indexer: "SlskSource", kind: "addon" },
+    { indexerId: "rusource", indexer: "RuSource", kind: "addon" },
+  ];
+  const state = { slskDown: true };
+  const { resolver, calls, item, kv } = setup((q) => {
+    if (q.kind === "indexers") return { candidates: [], indexers: fleet };
+    if (q.kind === "indexer_search") {
+      const slsk = state.slskDown
+        ? { indexerId: "slsk", indexer: "SlskSource", status: "error", error: "category_unsupported" }
+        : { indexerId: "slsk", indexer: "SlskSource", status: "answered", results: 1 };
+      const answer = [
+        { indexerId: "nzb1", indexer: "NZBgeek", status: "answered" },
+        slsk,
+        { indexerId: "rusource", indexer: "RuSource", status: "error", error: "category_unsupported" },
+      ];
+      const cands = !state.slskDown && /Some Album/.test(String(q.query)) ? [SLSK] : [];
+      return { candidates: cands, indexers: answer };
+    }
+    if (q.kind === "release_files" && q.candidate?.pluginRelease) return { candidates: [{ ...q.candidate, files: slskFiles }] };
+    return { candidates: [] };
+  }, clock);
+  // SlskSource restarting: it answers category_unsupported to a play's search and to two jobs minutes apart.
+  resolver.resolve({ item: { ...item, id: "tr-x", parentId: "al-x" } as KindItem });
+  for (let i = 0; i < 2; i++) {
+    clock.t += 120_000;
+    resolver.runAlbumResolveJob({ item: { ...item, id: "tr-y", parentId: "al-y" } as KindItem });
+  }
+  assert.ok(searches(calls).length > 0);
+  // Back up a minute later: the job and the play of a Soulseek-only album both ask it.
+  state.slskDown = false;
+  clock.t += 60_000;
+  calls.length = 0;
+  resolver.runAlbumResolveJob({ item: { ...item, id: "tr-z", parentId: "al-z" } as KindItem });
+  for (const c of searches(calls)) assert.ok(!(c.skipIndexers || []).includes("slsk"), "the job never leaves SlskSource out");
+  calls.length = 0;
+  let res = resolver.resolve({ item });
+  for (let i = 0; i < 20 && res.sources.length === 0; i++) {
+    clock.t += 400;
+    res = resolver.resolve({ item });
+  }
+  for (const c of searches(calls)) assert.ok(!(c.skipIndexers || []).includes("slsk"), "the play never leaves SlskSource out");
+  assert.ok(res.sources.some((x) => x.release?.candidate?.pluginRelease), `served the Soulseek source: ${JSON.stringify(res).slice(0, 160)}`);
+  const rec = kv.get("alb_rel_v20:al-9");
+  assert.ok(!rec || !/"negative":true/.test(rec), "no miss stored for the album");
+});
+
+test("refused: one category_unsupported answer teaches nothing; two a minute apart do (job only), and any answer wipes them", () => {
+  const clock = { t: 1_760_000_000_000 };
+  const fleet = [
+    { indexerId: "nzb1", indexer: "NZBgeek", kind: "newznab" },
+    { indexerId: "ru", indexer: "RuSource", kind: "addon" },
+  ];
+  const state = { ruAnswers: false };
+  const { resolver, calls, item } = setup((q) => {
+    if (q.kind === "indexers") return { candidates: [], indexers: fleet };
+    if (q.kind === "indexer_search") {
+      return {
+        candidates: [],
+        indexers: [
+          { indexerId: "nzb1", status: "answered" },
+          state.ruAnswers ? { indexerId: "ru", status: "answered" } : { indexerId: "ru", status: "error", error: "category_unsupported" },
+        ],
+      };
+    }
+    return { candidates: [] };
+  }, clock);
+  const jobSkip = (n: string) => {
+    calls.length = 0;
+    resolver.runAlbumResolveJob({ item: { ...item, id: `tr-${n}`, parentId: `al-${n}` } as KindItem });
+    return searches(calls)[0]?.skipIndexers || [];
+  };
+  assert.deepEqual(jobSkip("a"), [], "nothing learned yet");
+  clock.t += 10_000;
+  assert.deepEqual(jobSkip("b"), [], "two answers ten seconds apart are not enough");
+  clock.t += 70_000;
+  jobSkip("c");
+  assert.deepEqual(jobSkip("d"), ["ru"], "learned after answers a minute apart");
+  calls.length = 0;
+  resolver.resolve({ item });
+  for (const c of searches(calls)) assert.deepEqual(c.skipIndexers || [], [], "a play applies no learned skip");
+  // It answers once (a play's search) and is asked again by the job.
+  state.ruAnswers = true;
+  clock.t += 1000;
+  resolver.resolve({ item: { ...item, id: "tr-e", parentId: "al-e" } as KindItem });
+  assert.deepEqual(jobSkip("f"), [], "an answer wipes what was learned");
 });

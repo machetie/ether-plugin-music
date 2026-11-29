@@ -566,11 +566,21 @@ const INCONCLUSIVE_RETRY_MS = 500;
  */
 const REFUSED_RETRY_MS = 1000;
 /**
- * Sources that answered a music (or concert) search with category_unsupported, per category string.
- * Kept briefly: the host gives the same error for an add-on it cannot reach for a moment (a restart).
+ * Sources that answered a music (or concert) search with category_unsupported, per category string:
+ * how often, first and last time, name. Kept briefly: the host gives the same error for an add-on it
+ * cannot reach for a moment (a restart, an update, a re-enable), so one answer teaches nothing.
  */
-const NO_CATEGORY_KEY = "src_nocat_v1:";
+const NO_CATEGORY_KEY = "src_nocat_v2:";
 const NO_CATEGORY_TTL_MS = 30 * 60 * 1000;
+/** A source is learned as unable to answer only after this many such answers, this far apart, none answered in between. */
+const NO_CATEGORY_MIN_ANSWERS = 2;
+const NO_CATEGORY_MIN_SPAN_MS = 60 * 1000;
+type NoCategoryEntry = { n: number; first: number; last: number; name?: string };
+
+/** Soulseek sources: the one source many albums have; never learned away, whatever it answers. */
+export function isSoulseekSourceName(name: string | undefined): boolean {
+  return /slsk|soulseek/i.test(String(name || ""));
+}
 /** Sources that answered a search in a category string: never left out for it on a category_unsupported. */
 const CATEGORY_OK_KEY = "src_catok_v1:";
 const CATEGORY_OK_TTL_MS = 30 * 24 * HOUR_MS;
@@ -3600,15 +3610,17 @@ export class AlbumResolver {
    * The sources a search in `category` leaves out: those that cannot answer a category search. Ether
    * 0.3.25 lets an unattended search reach at most two sources and refuses every source after a recent
    * miss on any one; a source that can only refuse must not take one of those places or record a miss.
-   * Left out: Stremio add-ons (the host never sends them a category search), add-ons that answered a
-   * search in these categories with category_unsupported and never answered one (learned, kept 30 min,
-   * see noteCategorySupport), and anime-only add-ons (the host's own name rule: it never searches one for
-   * anything else). Newznab and Torznab indexers and add-ons that answer (SlskSource) always stay. A failed or empty listing gives the
+   * Left out: Stremio add-ons (the host never sends them a category search), anime-only add-ons (the
+   * host's own name rule: it never searches one for anything else) and, in the queue-time job or a call
+   * already seen refused only, add-ons learned to answer category_unsupported (twice or more, a minute
+   * apart, nothing answered in between, never one that has answered; see noteCategorySupport). Newznab
+   * and Torznab indexers and Soulseek sources always stay. A failed or empty listing gives the
    * learned add-ons only; a list that would leave out every listed source is not used.
    */
   skipIndexersFor(category: string): string[] {
     const cat = String(category || "");
-    const memo = this.skipByCategory[cat];
+    const memoKey = `${cat}|${this.backgroundJob || this.searchRefused ? 1 : 0}`;
+    const memo = this.skipByCategory[memoKey];
     if (memo) return memo;
     let listing = this.cache.get<Array<{ indexerId: string; indexer: string; kind: string }>>(INDEXER_LISTING_KEY);
     if (!Array.isArray(listing)) {
@@ -3626,56 +3638,65 @@ export class AlbumResolver {
         this.env.log("debug", `indexers listing failed, searching without the listing's filter: ${String(err).slice(0, 120)}`);
       }
     }
-    const mapOf = (key: string) => {
-      const v = this.cache.get<Record<string, number>>(key);
-      return v && typeof v === "object" && !Array.isArray(v) ? v : {};
-    };
-    // A source that has answered a search in these categories is never left out on the error alone.
-    const answeredBefore = mapOf(CATEGORY_OK_KEY + cat);
-    const noCategory = new Set(Object.keys(mapOf(NO_CATEGORY_KEY + cat)).filter((id) => !answeredBefore[id]));
+    // Learned skips apply only where the host's two unattended slots are at stake: the queue-time job and
+    // a call already seen refused. A play has no such limit: there a learned skip would only cost sources.
+    const useLearned = this.backgroundJob || this.searchRefused;
+    const noCategory = new Set<string>();
+    if (useLearned) {
+      const okRaw = this.cache.get<Record<string, number>>(CATEGORY_OK_KEY + cat);
+      // A source that has answered a search in these categories is never left out on the error alone.
+      const answeredBefore = okRaw && typeof okRaw === "object" && !Array.isArray(okRaw) ? okRaw : {};
+      for (const [id, e] of Object.entries(this.noCategoryMap(cat))) {
+        if (answeredBefore[id] || isSoulseekSourceName(e.name) || isSoulseekSourceName(id)) continue;
+        if (e.n >= NO_CATEGORY_MIN_ANSWERS && e.last - e.first >= NO_CATEGORY_MIN_SPAN_MS) noCategory.add(id);
+      }
+    }
     const keepAlways = (k: string) => k === "newznab" || k === "torznab";
     const skip: string[] = [];
     for (const x of listing) {
-      if (keepAlways(x.kind)) continue;
+      if (keepAlways(x.kind) || isSoulseekSourceName(x.indexer)) continue;
       if (x.kind === "stremio" || isAnimeOnlySourceName(x.indexer) || noCategory.has(x.indexerId)) skip.push(x.indexerId);
     }
     // Learned add-ons the listing did not name (no listing): left out by id.
     for (const id of noCategory) if (!listing.some((x) => x.indexerId === id)) skip.push(id);
     const usable = listing.length === 0 || skip.filter((id) => listing!.some((x) => x.indexerId === id)).length < listing.length;
-    this.skipByCategory[cat] = usable ? skip.slice(0, 256) : [];
-    return this.skipByCategory[cat];
+    const out = usable ? skip.slice(0, 256) : [];
+    // Worked out once per call; once the call is seen refused, again with the learned ones.
+    this.skipByCategory[memoKey] = out;
+    return out;
+  }
+
+  private noCategoryMap(cat: string): Record<string, NoCategoryEntry> {
+    const v = this.cache.get<Record<string, NoCategoryEntry>>(NO_CATEGORY_KEY + cat);
+    if (!v || typeof v !== "object" || Array.isArray(v)) return {};
+    const out: Record<string, NoCategoryEntry> = {};
+    for (const [id, e] of Object.entries(v)) {
+      if (e && typeof e === "object" && typeof e.n === "number" && typeof e.first === "number" && typeof e.last === "number") out[id] = e;
+    }
+    return out;
   }
 
   /**
-   * Learns from an answer which sources cannot answer a search in `category` (error
-   * category_unsupported, kept NO_CATEGORY_TTL_MS) and which have answered one (kept for good:
-   * such a source is never left out on the error alone, see skipIndexersFor).
+   * Learns from an answer which sources cannot answer a search in `category`: one answering
+   * category_unsupported is counted (the count is kept NO_CATEGORY_TTL_MS from its last such answer);
+   * any answer from it wipes the count. A source that has answered a search in the category is
+   * remembered for good (CATEGORY_OK_KEY), and a Soulseek source or a Newznab/Torznab indexer is never
+   * counted, whatever it answers. See skipIndexersFor for when a count leaves a source out.
    */
-  private noteCategorySupport(category: string, statuses: Array<{ indexerId?: string; status?: string; error?: string }>): void {
+  private noteCategorySupport(category: string, statuses: Array<{ indexerId?: string; indexer?: string; status?: string; error?: string }>): void {
     const cat = String(category || "");
     const now = this.env.now();
-    const load = (key: string): Record<string, number> => {
-      const v = this.cache.get<Record<string, number>>(key);
-      return v && typeof v === "object" && !Array.isArray(v) ? { ...v } : {};
-    };
-    const save = (key: string, map: Record<string, number>, ttlMs: number) => {
-      for (const id of Object.keys(map)) if (now - map[id] > ttlMs) delete map[id];
-      if (Object.keys(map).length === 0) this.cache.delete(key);
-      else this.cache.set(key, map, ttlMs);
-    };
-    const no = load(NO_CATEGORY_KEY + cat);
-    const ok = load(CATEGORY_OK_KEY + cat);
+    const listing = this.cache.get<Array<{ indexerId: string; kind: string }>>(INDEXER_LISTING_KEY);
+    const kindOf = (id: string) => (Array.isArray(listing) ? listing.find((x) => x.indexerId === id)?.kind || "" : "");
+    const no = { ...this.noCategoryMap(cat) };
+    const okRaw = this.cache.get<Record<string, number>>(CATEGORY_OK_KEY + cat);
+    const ok: Record<string, number> = okRaw && typeof okRaw === "object" && !Array.isArray(okRaw) ? { ...okRaw } : {};
     let noChanged = false;
     let okChanged = false;
     for (const st of statuses) {
       const id = String(st.indexerId || "");
       if (!id) continue;
-      if (st.error === "category_unsupported") {
-        if (!ok[id] && !(now - (no[id] || 0) < 5 * 60 * 1000)) {
-          no[id] = now;
-          noChanged = true;
-        }
-      } else if (st.status === "answered") {
+      if (st.status === "answered") {
         if (no[id]) {
           delete no[id];
           noChanged = true;
@@ -3684,10 +3705,25 @@ export class AlbumResolver {
           ok[id] = now;
           okChanged = true;
         }
+      } else if (st.error === "category_unsupported") {
+        const kind = kindOf(id);
+        if (ok[id] || kind === "newznab" || kind === "torznab" || isSoulseekSourceName(st.indexer) || isSoulseekSourceName(id)) continue;
+        const e = no[id];
+        // Answers of one moment (the same search read again) count once.
+        if (e && now - e.last < 5_000) continue;
+        no[id] = e ? { ...e, n: e.n + 1, last: now } : { n: 1, first: now, last: now, ...(st.indexer ? { name: String(st.indexer).slice(0, 60) } : {}) };
+        noChanged = true;
       }
     }
-    if (noChanged) save(NO_CATEGORY_KEY + cat, no, NO_CATEGORY_TTL_MS);
-    if (okChanged) save(CATEGORY_OK_KEY + cat, ok, CATEGORY_OK_TTL_MS);
+    if (noChanged) {
+      for (const id of Object.keys(no)) if (now - no[id].last > NO_CATEGORY_TTL_MS) delete no[id];
+      if (Object.keys(no).length === 0) this.cache.delete(NO_CATEGORY_KEY + cat);
+      else this.cache.set(NO_CATEGORY_KEY + cat, no, NO_CATEGORY_TTL_MS);
+    }
+    if (okChanged) {
+      for (const id of Object.keys(ok)) if (now - ok[id] > CATEGORY_OK_TTL_MS) delete ok[id];
+      this.cache.set(CATEGORY_OK_KEY + cat, ok, CATEGORY_OK_TTL_MS);
+    }
   }
 
   private runMemoizedIndexerSearch(
