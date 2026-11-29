@@ -25,6 +25,7 @@ import {
 } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
 import { UNRELEASED_SEED } from "./unreleased-seed.ts";
+import { HostLookup, type HeldRow } from "./host-holds.ts";
 import { DEFAULT_CHART_COUNTRIES, parseChartCountriesEx, type ChartCountry } from "./charts.ts";
 import { GENRE_CHARTS, GENRE_TO_DEEZER_ID, ICONIC_ARTISTS, DECADE_QUERIES } from "./curated.ts";
 import {
@@ -333,6 +334,40 @@ export interface PlaylistPick {
   orphan?: boolean;
 }
 
+/** No Deezer, MusicBrainz or host read starts later than this into a /changes call (one call-level deadline). */
+const READ_DEADLINE_MS = 18_000;
+/** Host read-back pages (kinds.items) per /changes call. */
+const HOST_LOOKUP_MAX_CALLS = 1_500;
+/** The fill queue: { pl: per playlist { p: priority, m: [trackId, albumId][], h: track ids the host holds, ha: when h was
+ * started, at: last handed over }, al: per candidate album { p, t: member track ids the host lacks, since, sent?,
+ * failSince? }, skip: track ids that cannot be filled, with when }. Control key, never evicted. */
+const FILL_KEY = "kv:fill:v1";
+interface FillState {
+  pl: Record<string, { p: number; m: Array<[number, number]>; h: number[]; ha: number; at: number }>;
+  al: Record<string, { p: number; t: number[]; since: number; sent?: number; failSince?: number }>;
+  skip: Record<string, number>;
+}
+/** Members asked about per call, candidate albums asked about and warmed together, and per-call caps. */
+const FILL_ASK_MAX = 600;
+const FILL_BATCH = 6;
+const FILL_MAX_LOADS = 40;
+const FILL_MAX_SENDS_PER_CALL = 60;
+/** An album is re-sent at most this many times while the host does not show its tracks (a lost response). */
+const FILL_MAX_SENDS = 3;
+/** Each fill read waits at most this long, and none starts with less than FILL_READ_ROOM_MS to the deadline. */
+const FILL_READ_TIMEOUT_MS = 2_000;
+const FILL_READ_ROOM_MS = 2_500;
+/** A candidate whose reads keep failing is dropped unsent after this long; a skipped track is asked again after it. */
+const FILL_GIVE_UP_MS = 14 * DAY_MS;
+/** Positive host answers are trusted this long per playlist, then asked again. */
+const FILL_HELD_RECHECK_MS = 7 * DAY_MS;
+/** A playlist not handed over for this long leaves the queue (it is no longer offered). */
+const FILL_PLAYLIST_TTL_MS = 3 * DAY_MS;
+const FILL_QUEUE_MAX = 6_000;
+/** The fill queue's share of a call, and of the response (the host takes up to 8 MiB). */
+const FILL_BUDGET_MS = 10_000;
+const FILL_BYTES_MAX = 2_500_000;
+
 /** A pick refused with rate-limit semantics (403, 429, quota) on this many calls in a row is
  * skipped for the pass instead of holding it up. */
 const CHART_PICK_MAX_FAILS = 2;
@@ -499,6 +534,16 @@ export class MusicCatalog {
   private genreMemo: { lists: Record<string, number[]>; unknown: Set<string>; pending: boolean } | null = null;
   /** Playlists handed over in this /changes call, with their members (track and album ids), for the fill queue. */
   private fillIntake: Array<{ id: number; pri: number; pairs: Array<[number, number]> }> = [];
+  /** This /changes call: its read deadline (ms), its host answers, and the rows this branch's senders staged. */
+  private deadlineAt = Number.POSITIVE_INFINITY;
+  private lookupMemo: HostLookup | null = null;
+  private staged: KindItem[] = [];
+  private stagedFill = new Map<string, string>();
+  /** Where a staged row came from (the output check admits a row only for what its sender may send). */
+  private fillArtistRows = new WeakSet<KindItem>();
+  private fillNewAlbumRows = new WeakSet<KindItem>();
+  private fillExpandRows = new WeakSet<KindItem>();
+  private chartTagRows = new WeakSet<KindItem>();
   /** The response number the host sent back as `since`, and the one this /changes call returns. */
   private sinceSeq = 0;
   /** False for a plain cursor (the browse probe, an older version): it proves nothing either way. */
@@ -1971,20 +2016,31 @@ export class MusicCatalog {
     const callStartMs = this.env.now();
     this.genreMemo = null;
     this.fillIntake = [];
-    this.mergeUnreleasedSeed();
-    const page = this.changesRaw(since);
-    const hidden = this.hideUnreleased(page.upserts || []);
-    const upserts = [...hidden];
-    const ids = new Set(upserts.map((u) => u.id));
-    // The call as a whole stays inside the 26 s the refresh above budgets for: the release-day loads get what is left, at most RELEASE_FETCH_BUDGET_MS.
-    const fetchBudgetMs = Math.min(RELEASE_FETCH_BUDGET_MS, 26_000 - (this.env.now() - callStartMs));
-    for (const it of this.releaseHeldAlbums(ids, fetchBudgetMs)) {
-      ids.add(it.id);
-      upserts.push(it);
+    this.lookupMemo = null;
+    this.staged = [];
+    this.stagedFill = new Map();
+    // One deadline for the whole call: no Deezer, MusicBrainz or host read starts after READ_DEADLINE_MS.
+    this.deadlineAt = callStartMs + READ_DEADLINE_MS;
+    this.cache.setDeadline(this.deadlineAt);
+    try {
+      this.mergeUnreleasedSeed();
+      const page = this.changesRaw(since);
+      const hidden = this.hideUnreleased(page.upserts || []);
+      const upserts = [...hidden];
+      const ids = new Set(upserts.map((u) => u.id));
+      // The release-day loads get what is left before the read deadline, at most RELEASE_FETCH_BUDGET_MS.
+      const fetchBudgetMs = Math.min(RELEASE_FETCH_BUDGET_MS, READ_DEADLINE_MS - (this.env.now() - callStartMs));
+      for (const it of this.releaseHeldAlbums(ids, fetchBudgetMs)) {
+        ids.add(it.id);
+        upserts.push(it);
+      }
+      const deletes = [...(page.deletes || [])];
+      for (const id of this.heldDeletes(ids)) if (!deletes.includes(id)) deletes.push(id);
+      return { ...page, upserts, deletes };
+    } finally {
+      this.cache.setDeadline(0);
+      this.deadlineAt = Number.POSITIVE_INFINITY;
     }
-    const deletes = [...(page.deletes || [])];
-    for (const id of this.heldDeletes(ids)) if (!deletes.includes(id)) deletes.push(id);
-    return { ...page, upserts, deletes };
   }
 
   /**
@@ -2132,12 +2188,14 @@ export class MusicCatalog {
       const upserts: KindItem[] = [];
       const seen = new Set<string>();
       const removed = this.removedCharts();
-      this.refreshPlaylists(bucket, 12_000, (it) => {
+      const push = (it: KindItem) => {
         if (it?.id && !seen.has(it.id)) {
           seen.add(it.id);
           upserts.push(it);
         }
-      });
+      };
+      this.refreshPlaylists(bucket, Math.min(12_000, this.deadlineAt - this.env.now()), push);
+      this.sendStaged(FILL_BUDGET_MS, push);
       for (const it of this.drainStubBackfill(18_000 - (this.env.now() - sameStart))) {
         if (!seen.has(it.id)) upserts.push(it);
       }
@@ -2227,10 +2285,11 @@ export class MusicCatalog {
     const removed = this.removedCharts();
     // Charts always get a slice of the call: without the floor a slow curated refresh (cold
     // caches expire together) would leave them no time, bucket after bucket.
-    this.refreshPlaylists(bucket, Math.max(20_000 - (this.env.now() - startMs), 6_000), pushItem);
+    this.refreshPlaylists(bucket, Math.min(Math.max(20_000 - (this.env.now() - startMs), 6_000), this.deadlineAt - this.env.now()), pushItem);
+    this.sendStaged(FILL_BUDGET_MS, pushItem);
     this.recordArtlessArtists(upserts);
-    // Drain any queued stub artists/albums from prior search()/expand() calls within remaining budget.
-    const remainingBudget = 26_000 - (this.env.now() - startMs);
+    // Drain any queued stub artists/albums from prior search()/expand() calls within remaining budget (no read after the deadline).
+    const remainingBudget = Math.min(26_000 - (this.env.now() - startMs), this.deadlineAt - this.env.now());
     for (const bf of this.drainStubBackfill(remainingBudget)) {
       pushItem(bf);
     }
@@ -3796,6 +3855,350 @@ export class MusicCatalog {
     }
     // A pass that left a genre with no list unread does not close the bucket: the next call reads it.
     if (complete && !this.genreMemo?.pending) this.cache.set(PLAYLISTS_BUCKET_KEY, { bucket, seq: this.callSeq }, 12 * HOUR_MS);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Fill queue: the albums playlist members need, created from full Deezer reads, asking the host first.
+
+  /** The host lookup of this /changes call (created on first use; see src/host-holds.ts). */
+  private hostLookup(): HostLookup {
+    if (!this.lookupMemo) {
+      this.lookupMemo = new HostLookup(this.env, {
+        canStart: () => !this.cache.pastDeadline(),
+        maxCalls: HOST_LOOKUP_MAX_CALLS,
+        log: (msg) => this.env.log("warn", `music: fill: host read-back failed (${msg}); fill and chart tags send nothing this call`),
+      });
+    }
+    return this.lookupMemo;
+  }
+
+  /** A held album row that is a track-less summary (an artist expansion's, or a member stub of an older build). */
+  private static tracklessRow(r: HeldRow | null | undefined): boolean {
+    if (!r || r.level !== "album") return false;
+    return r.hints?.hydrated === false || !(Number(r.leafCount) > 0);
+  }
+
+  private fillState(): FillState {
+    const raw = this.cache.get<Partial<FillState>>(FILL_KEY, { fresh: true });
+    return {
+      pl: raw?.pl && typeof raw.pl === "object" ? raw.pl : {},
+      al: raw?.al && typeof raw.al === "object" ? raw.al : {},
+      skip: raw?.skip && typeof raw.skip === "object" ? raw.skip : {},
+    };
+  }
+
+  /**
+   * One /changes call of the fill queue. Rows are staged (this.staged), never pushed here: changesRaw checks
+   * them (checkStaged) and adds them to the page after the pre-existing senders.
+   *
+   * 1. Intake: the playlists handed over in this call record their members; positive host answers are kept
+   *    per playlist (re-checked after FILL_HELD_RECHECK_MS), so a held member is not asked again.
+   * 2. Ask: members not known held are asked (HostLookup, at most FILL_ASK_MAX per call, best playlist
+   *    first: charts, editorial picks, Metal, the other genres). Not held: its album becomes a candidate.
+   * 3. Work, best first: the candidate's tracks and album are asked again at send time; tracks now held end
+   *    the entry. Then one full Deezer album load:
+   *    - album not held: album + all its tracks, under its own artist;
+   *    - album held as a track-less summary: the rows the album /expand sends, under the parent the host row has;
+   *    - album held in full: nothing (the entry ends).
+   *    The parent artist is asked: held, no artist row; not held, one Deezer artist read and a new artist row
+   *    (or the curated seed entry). A failed read keeps the entry; it is dropped after FILL_GIVE_UP_MS.
+   *    A sent entry stays until the host shows the tracks; it is re-sent at most FILL_MAX_SENDS times.
+   * Unknown answers (host unavailable, no time) send nothing.
+   */
+  private fillQueue(budgetMs: number): void {
+    const lookup = this.hostLookup();
+    const nowMs = this.env.now();
+    const startMs = nowMs;
+    const state = this.fillState();
+    const before = JSON.stringify(state);
+    // 1. Intake.
+    for (const pl of this.fillIntake) {
+      const key = String(pl.id);
+      const prev = state.pl[key];
+      const tracks = new Set(pl.pairs.map(([t]) => t));
+      const keepHeld = prev && nowMs - (prev.ha || 0) < FILL_HELD_RECHECK_MS;
+      state.pl[key] = { p: pl.pri, m: pl.pairs, h: keepHeld ? (prev.h || []).filter((t) => tracks.has(t)) : [], ha: keepHeld ? prev.ha : nowMs, at: nowMs };
+    }
+    for (const [key, pl] of Object.entries(state.pl)) if (!pl || nowMs - (pl.at || 0) > FILL_PLAYLIST_TTL_MS) delete state.pl[key];
+    for (const [t, at] of Object.entries(state.skip)) if (nowMs - at > FILL_GIVE_UP_MS) delete state.skip[t];
+    const save = () => {
+      const next = JSON.stringify(state);
+      if (next !== before) this.cache.set(FILL_KEY, state, 3650 * DAY_MS);
+    };
+    if (!lookup.usable || budgetMs < 500) {
+      save();
+      return;
+    }
+    // 2. Ask about members no answer is known for.
+    const queued = new Set<number>();
+    for (const e of Object.values(state.al)) for (const t of e.t || []) queued.add(t);
+    const playlists = Object.entries(state.pl).sort((a, b) => a[1].p - b[1].p || a[1].at - b[1].at);
+    const ask: Array<{ t: number; a: number; p: number }> = [];
+    for (const [, pl] of playlists) {
+      const held = new Set(pl.h || []);
+      for (const [t, a] of pl.m) {
+        if (ask.length >= FILL_ASK_MAX) break;
+        if (held.has(t) || queued.has(t) || state.skip[String(t)]) continue;
+        ask.push({ t, a, p: pl.p });
+        queued.add(t);
+      }
+    }
+    if (ask.length > 0) lookup.ask(ask.map((x) => trackExternalId(x.t)));
+    const confirmed = new Set<number>();
+    for (const x of ask) {
+      const h = lookup.holds(trackExternalId(x.t));
+      if (h === true) confirmed.add(x.t);
+      else if (h === false) {
+        const e = (state.al[String(x.a)] ||= { p: x.p, t: [], since: nowMs });
+        e.p = Math.min(e.p, x.p);
+        if (!e.t.includes(x.t)) e.t.push(x.t);
+      }
+    }
+    // 3. Work.
+    const order = Object.entries(state.al).sort((a, b) => a[1].p - b[1].p || a[1].since - b[1].since);
+    let loads = 0;
+    let artistReads = 0;
+    let sentAlbums = 0;
+    let newArtists = 0;
+    let rateLimited = false;
+    const drop = (key: string, tracks: number[]) => {
+      delete state.al[key];
+      for (const t of tracks) state.skip[String(t)] = nowMs;
+    };
+    const timeLeft = () => Math.min(budgetMs - (this.env.now() - startMs), this.deadlineAt - this.env.now());
+    const pageArtists = new Set<string>();
+    let bytes = 0;
+    for (let i = 0; i < order.length; i++) {
+      if (rateLimited || sentAlbums >= FILL_MAX_SENDS_PER_CALL || bytes > FILL_BYTES_MAX || lookup.failed || timeLeft() < FILL_READ_ROOM_MS) break;
+      // Ask the host about the next few entries at once (their tracks and albums).
+      if (i % FILL_BATCH === 0) {
+        const next = order.slice(i, i + FILL_BATCH);
+        lookup.ask(next.flatMap(([k, e]) => [albumExternalId(Number(k)), ...e.t.map((t) => trackExternalId(t))]));
+        if (lookup.failed) break;
+        // Warm the album reads of the batch in one concurrent request (hosts with fetchMany).
+        const loadsLeft = FILL_MAX_LOADS - loads;
+        const specs = next
+          .filter(([k, e]) => lookup.holds(albumExternalId(Number(k))) !== undefined && e.t.some((t) => lookup.holds(trackExternalId(t)) === false))
+          .slice(0, Math.max(0, loadsLeft))
+          .map(([k]) => ({ ...this.dz.albumSpec(Number(k)), timeoutMs: FILL_READ_TIMEOUT_MS }));
+        if (specs.length > 1 && this.dz.freeRateSlots() >= specs.length + CHART_REFRESH_MIN_SLOTS) this.dz.prefetch(specs);
+      }
+      const [key, e] = order[i];
+      const albumNum = Number(key);
+      const albumId = albumExternalId(albumNum);
+      const answers = e.t.map((t) => lookup.holds(trackExternalId(t)));
+      if (answers.some((h) => h === undefined)) continue;
+      for (let k = 0; k < e.t.length; k++) if (answers[k]) confirmed.add(e.t[k]);
+      const missing = e.t.filter((_, k) => !answers[k]);
+      if (missing.length === 0) {
+        delete state.al[key];
+        continue;
+      }
+      if ((e.sent || 0) >= FILL_MAX_SENDS) {
+        drop(key, missing);
+        continue;
+      }
+      const hostAlbum = lookup.row(albumId);
+      if (hostAlbum === undefined) continue;
+      if (hostAlbum && !MusicCatalog.tracklessRow(hostAlbum)) {
+        // Held in full: its rows are the host's, not this queue's to replace.
+        drop(key, missing);
+        continue;
+      }
+      if (loads >= FILL_MAX_LOADS || this.dz.freeRateSlots() < CHART_REFRESH_MIN_SLOTS) continue;
+      loads++;
+      let res: AlbumLoadResult;
+      try {
+        res = this.loadCanonicalAlbumResult(albumNum, { allowMusicBrainz: false, timeoutMs: Math.max(500, Math.min(FILL_READ_TIMEOUT_MS, timeLeft() - 500)) });
+      } catch (err) {
+        rethrowHostFault(err);
+        if (err instanceof RateLimitError) {
+          rateLimited = true;
+          continue;
+        }
+        res = { album: null, status: "failed" };
+      }
+      if (res.status === "not_found") {
+        drop(key, missing);
+        continue;
+      }
+      const album = res.album;
+      if (!album || album.incomplete || !Array.isArray(album.tracks) || album.tracks.length === 0) {
+        e.failSince ||= nowMs;
+        if (nowMs - e.failSince > FILL_GIVE_UP_MS) drop(key, missing);
+        continue;
+      }
+      if (this.isUnreleased(parseReleaseDate(album.releaseDate).unixSec)) {
+        drop(key, missing);
+        continue;
+      }
+      const have = new Set(album.tracks.map((t) => t.id));
+      const fillable = missing.filter((t) => have.has(trackExternalId(t)));
+      for (const t of missing) if (!have.has(trackExternalId(t))) state.skip[String(t)] = nowMs;
+      e.t = e.t.filter((t) => have.has(trackExternalId(t)));
+      if (fillable.length === 0) {
+        delete state.al[key];
+        continue;
+      }
+      const albumItem = this.buildAlbumItem(album);
+      // A held summary keeps the parent the host gave it; a new album goes under its own artist.
+      if (hostAlbum && hostAlbum.parentId) albumItem.parentId = hostAlbum.parentId;
+      const parentId = albumItem.parentId || "";
+      lookup.ask([parentId]);
+      const parentHeld = lookup.holds(parentId);
+      if (parentHeld === undefined) continue;
+      const rows: KindItem[] = [];
+      if (!parentHeld && !pageArtists.has(parentId)) {
+        const artistNum = parseNumericId(parentId, "ar-");
+        if (!artistNum) {
+          drop(key, fillable);
+          continue;
+        }
+        const curated = this.getCuratedSeed(false).artists.find((a) => a.deezerId === artistNum);
+        let artistItem: KindItem | null = curated ? this.buildArtistItem(curated) : null;
+        if (!artistItem) {
+          if (artistReads >= FILL_MAX_LOADS || timeLeft() < FILL_READ_ROOM_MS || this.dz.freeRateSlots() < CHART_REFRESH_MIN_SLOTS) continue;
+          artistReads++;
+          let a: DeezerArtist | null = null;
+          try {
+            a = this.dz.getArtist(artistNum, Math.max(500, Math.min(FILL_READ_TIMEOUT_MS, timeLeft() - 500)));
+          } catch (err) {
+            rethrowHostFault(err);
+            if (err instanceof RateLimitError) {
+              rateLimited = true;
+              continue;
+            }
+          }
+          if (a && a.name) artistItem = this.artistFromRead(a, album);
+        }
+        if (!artistItem) {
+          // Kept queued without its artist; dropped unsent after FILL_GIVE_UP_MS.
+          e.failSince ||= nowMs;
+          if (nowMs - e.failSince > FILL_GIVE_UP_MS) drop(key, fillable);
+          continue;
+        }
+        this.fillArtistRows.add(artistItem);
+        rows.push(artistItem);
+        pageArtists.add(parentId);
+        newArtists++;
+      }
+      (hostAlbum ? this.fillExpandRows : this.fillNewAlbumRows).add(albumItem);
+      rows.push(albumItem, ...this.buildTrackItems(album));
+      for (const r of rows) {
+        bytes += JSON.stringify(r).length;
+        this.staged.push(r);
+      }
+      this.stagedFill.set(albumId, key);
+      delete e.failSince;
+      sentAlbums++;
+    }
+    // Every playlist that lists a member the host now shows remembers it.
+    if (confirmed.size > 0) {
+      for (const pl of Object.values(state.pl)) {
+        const held = new Set(pl.h || []);
+        for (const [t] of pl.m) if (confirmed.has(t)) held.add(t);
+        pl.h = Array.from(held);
+      }
+    }
+    // Bound the queue: the worst entries go first.
+    const keys = Object.keys(state.al);
+    if (keys.length > FILL_QUEUE_MAX) {
+      keys.sort((a, b) => state.al[a].p - state.al[b].p || state.al[a].since - state.al[b].since);
+      for (const k of keys.slice(FILL_QUEUE_MAX)) delete state.al[k];
+    }
+    save();
+    if (ask.length > 0 || sentAlbums > 0) {
+      this.env.log("info", `music: fill: asked ${ask.length} members, staged ${sentAlbums} albums (${newArtists} new artists, ${loads} album reads), ${Object.keys(state.al).length} albums waiting`);
+    }
+  }
+
+  /** After the output check: entries whose rows went out count a send; the rest stay as they were. */
+  private fillSent(passed: Set<string>): void {
+    if (this.stagedFill.size === 0) return;
+    const state = this.fillState();
+    for (const [albumId, key] of this.stagedFill) {
+      const e = state.al[key];
+      if (!e) continue;
+      if (passed.has(albumId)) e.sent = (e.sent || 0) + 1;
+    }
+    this.cache.set(FILL_KEY, state, 3650 * DAY_MS);
+  }
+
+  /** A new artist row from a Deezer artist read, with the album's genres (as an artist expansion fills them). */
+  private artistFromRead(a: DeezerArtist, album: CanonicalAlbum): KindItem {
+    const { year, unixSec } = parseReleaseDate(album.releaseDate);
+    return this.buildArtistItem({
+      deezerId: a.id, name: a.name, pictureXL: a.picture_xl || "", pictureBig: a.picture_big || a.picture_medium || "",
+      fans: a.nb_fan || 0, nbAlbum: a.nb_album || 0, genres: album.genres.slice(0, 3), curation: [], chartAlbumIds: [], newReleaseAlbumIds: [],
+      classic: false, era: decadeOfYear(album.year || year), chartBonus: 0, latestReleaseSec: unixSec, latestYear: album.year || year,
+    });
+  }
+
+  /**
+   * The output check for the rows this branch's senders stage (fill queue, chart tags), against the host answers
+   * of this call. Pre-existing senders never pass through it. Returns the rows that may go out:
+   * - artist: only a row built here from a Deezer read or the curated seed, for an id the host provably lacks;
+   * - album, new: only one built here from a full load, for an id the host provably lacks, with all its tracks
+   *   in the staged rows, and its parent held by the host or a passing artist row;
+   * - album, held: only a fill re-send of a track-less summary under the parent the host row has, or a chart-tag
+   *   re-send under that parent;
+   * - track: only with its album passing (a chart-tag track also needs the host to hold it under that album).
+   * Everything else is dropped; a dropped fill album stays queued (its send is not counted).
+   */
+  private checkStaged(rows: KindItem[]): KindItem[] {
+    const lookup = this.hostLookup();
+    if (rows.length === 0) return [];
+    if (lookup.failed || !lookup.usable) return [];
+    const artists = new Set<string>();
+    for (const r of rows) {
+      if (r.level === "artist" && this.fillArtistRows.has(r) && lookup.holds(r.id) === false) artists.add(r.id);
+    }
+    const tracksOf = new Map<string, number>();
+    for (const r of rows) if (r.level === "track" && r.parentId) tracksOf.set(r.parentId, (tracksOf.get(r.parentId) || 0) + 1);
+    const albums = new Set<string>();
+    for (const r of rows) {
+      if (r.level !== "album") continue;
+      const held = lookup.row(r.id);
+      const parent = r.parentId || "";
+      const parentOk = lookup.holds(parent) === true || artists.has(parent);
+      if (held === undefined || !parentOk) continue;
+      if (held === null) {
+        const all = Number(r.leafCount) || 0;
+        if (this.fillNewAlbumRows.has(r) && all > 0 && tracksOf.get(r.id) === all) albums.add(r.id);
+        continue;
+      }
+      if (held.parentId !== parent) continue;
+      if (this.fillExpandRows.has(r) && MusicCatalog.tracklessRow(held) && tracksOf.get(r.id) === (Number(r.leafCount) || 0)) albums.add(r.id);
+      else if (this.chartTagRows.has(r)) albums.add(r.id);
+    }
+    const out: KindItem[] = [];
+    for (const r of rows) {
+      if (r.level === "artist") {
+        if (artists.has(r.id)) out.push(r);
+      } else if (r.level === "album") {
+        if (albums.has(r.id)) out.push(r);
+      } else if (r.level === "track") {
+        if (!r.parentId || !albums.has(r.parentId)) continue;
+        if (this.chartTagRows.has(r) && lookup.row(r.id)?.parentId !== r.parentId) continue;
+        out.push(r);
+      }
+    }
+    const dropped = rows.filter((r) => r.level === "album" && !albums.has(r.id)).length;
+    if (dropped > 0) this.env.log("warn", `music: fill: output check held back ${dropped} album rows`);
+    return out;
+  }
+
+  /** Runs this branch's senders (chart tags, then the fill queue) and adds what passes the output check to the page. */
+  private sendStaged(budgetMs: number, push: (it: KindItem) => void): void {
+    this.fillQueue(budgetMs);
+    const passed = this.checkStaged(this.staged);
+    if (this.hostLookup().failed) {
+      this.staged = [];
+      return;
+    }
+    for (const it of passed) push(it);
+    this.fillSent(new Set(passed.filter((r) => r.level === "album").map((r) => r.id)));
+    this.staged = [];
   }
 
   /**

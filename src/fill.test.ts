@@ -1,0 +1,214 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import type { KindItem } from "./types.ts";
+import { fillWorld, fillHost, forbiddenOverwrites, upsertsOf, byLevel } from "./test-fill-host.ts";
+
+const METAL = 464;
+
+// One editorial playlist (900) listing one track of each of 4 albums:
+// al-101 (artist 11) new, al-102 (artist 12, held) new, al-103 held as a summary under ar-13, al-104 held in full.
+function basic() {
+  const w = fillWorld();
+  w.addAlbum(101, 11, [1011, 1012]);
+  w.addAlbum(102, 12, [1021, 1022, 1023]);
+  w.addAlbum(103, 13, [1031, 1032]);
+  w.addAlbum(104, 14, [1041]);
+  w.playlists.set(900, [1011, 1021, 1031, 1041]);
+  w.editorial = [900];
+  const h = fillHost(w);
+  h.store.put({ id: "ar-12", level: "artist", fields: { genres: ["Metal", "Rock"] } });
+  h.store.put({ id: "ar-13", level: "artist" });
+  h.store.put({ id: "ar-77", level: "artist" });
+  h.store.put({ id: "ar-14", level: "artist" });
+  // A summary from an artist expansion of ar-77 (a compilation listed there): no tracks, hydrated false.
+  h.store.put({ id: "al-103", level: "album", parentId: "ar-77", hints: { hydrated: false } });
+  h.store.put({ id: "al-104", level: "album", parentId: "ar-14", leafCount: 1, fields: { genres: ["Metal"], curation: ["Classic"] } });
+  h.store.put({ id: "tr-9999", level: "track", parentId: "al-104" });
+  return { w, h };
+}
+
+test("I1/I2 fill: new albums go out with all tracks and their artist only when the host lacks it; held summaries get the album rows under their host parent; full albums are left alone", () => {
+  const { h } = basic();
+  const pages = h.run(4);
+  const ups = upsertsOf(pages);
+  const ids = (lvl: string) => byLevel(ups, lvl).map((i) => i.id);
+  // al-101: new, with both tracks, and its new artist ar-11 from a Deezer read (portrait, fans).
+  assert.ok(ids("album").includes("al-101"));
+  assert.ok(ids("track").includes("tr-1011") && ids("track").includes("tr-1012"));
+  const ar11 = ups.find((i) => i.id === "ar-11")!;
+  assert.ok(ar11 && (ar11.art || []).length > 0 && Number((ar11.fields as any).popularity) > 0);
+  // al-102: new album, artist held: no artist row.
+  assert.ok(ids("album").includes("al-102"));
+  assert.ok(!ids("artist").includes("ar-12"));
+  assert.equal(byLevel(ups, "track").filter((t) => t.parentId === "al-102").length, 3);
+  // al-103: held summary -> album + tracks under ar-77 (the host's parent), never under ar-13.
+  const a103 = ups.filter((i) => i.id === "al-103");
+  assert.equal(a103.length, 1);
+  assert.equal(a103[0].parentId, "ar-77");
+  assert.equal(a103[0].leafCount, 2);
+  // al-104: held in full -> nothing.
+  assert.ok(!ids("album").includes("al-104"));
+  assert.deepEqual(forbiddenOverwrites(h.store), []);
+  // Every member is now shown by the host, and the playlist always listed all four.
+  assert.deepEqual(h.store.shown("pl-900"), ["tr-1011", "tr-1021", "tr-1031"]);
+  for (const p of pages) for (const pl of byLevel(p.res.upserts, "playlist")) assert.equal((pl as any).members.length, 4);
+  // Once filled, nothing is sent again.
+  const later = upsertsOf(h.run(3)).filter((i) => i.level !== "playlist");
+  assert.deepEqual(later, []);
+});
+
+test("I1 probe (round 1 A1, round 5 fullArtistItem): no artist or album row ever replaces one the host holds in full", () => {
+  const { h } = basic();
+  // The plugin holds stored copies of everything (as after expands), which earlier rounds trusted.
+  const cat = h.make();
+  for (const id of [101, 102, 103, 104]) cat.loadCanonicalAlbum(id);
+  h.run(6);
+  assert.deepEqual(forbiddenOverwrites(h.store), []);
+  assert.equal(h.store.overwrites.filter((o) => o.level === "artist").length, 0);
+  assert.equal(h.store.overwrites.filter((o) => o.id === "al-104").length, 0);
+});
+
+test("I2 probe (round 4 orphans, R5-1): an album whose new artist cannot be read stays queued, unsent; it goes out with its artist once the read works; dropped after 14 days", () => {
+  const { w, h } = basic();
+  w.fail.artist.add(11);
+  h.run(3);
+  assert.equal(h.store.rows.has("al-101"), false, "never sent without its artist");
+  assert.equal(h.store.rows.has("ar-11"), false);
+  for (const r of h.responses) for (const it of r.upserts) if (it.level === "album") assert.ok(h.store.rows.has(it.parentId!) || r.upserts.some((u) => u.id === it.parentId), `${it.id} parent ${it.parentId}`);
+  w.fail.artist.delete(11);
+  h.run(1);
+  assert.ok(h.store.rows.has("al-101") && h.store.rows.has("ar-11"));
+  // Another album whose artist never answers: dropped after 14 days, never sent.
+  w.addAlbum(105, 15, [1051]);
+  w.playlists.set(900, [1011, 1021, 1031, 1041, 1051]);
+  w.fail.artist.add(15);
+  h.advance(6 * 3600_000); // the playlist change is seen in the next 6 h bucket
+  h.run(2);
+  const q = () => JSON.parse(h.kvMap.get("kv:fill:v1")!).v.al;
+  assert.ok(q()["105"], "queued");
+  h.advance(15 * 86400_000);
+  h.run(1);
+  assert.equal(q()["105"], undefined, "dropped unsent");
+  assert.equal(h.store.rows.has("al-105"), false);
+});
+
+test("fail closed: without kinds.items, or when it errors, no fill row goes out; the playlists still do", () => {
+  const w = fillWorld();
+  w.addAlbum(101, 11, [1011]);
+  w.playlists.set(900, [1011]);
+  w.editorial = [900];
+  const none = fillHost(w, { noKinds: true });
+  const ups = upsertsOf(none.run(3));
+  assert.deepEqual(ups.filter((i) => i.level !== "playlist"), []);
+  assert.ok(byLevel(ups, "playlist").length >= 1);
+  assert.ok(byLevel(ups, "playlist").every((p) => (p as any).members.length === 1));
+  const broken = fillHost(w);
+  broken.store.failWith = new Error("unavailable: kind music is not declared");
+  const bad = upsertsOf(broken.run(3));
+  assert.deepEqual(bad.filter((i) => i.level !== "playlist"), []);
+  assert.ok(byLevel(bad, "playlist").length >= 1);
+  assert.equal(broken.logs.filter((l) => l.includes("host read-back failed")).length, 3, "one line per call");
+});
+
+test("lost-response safety: a lost page is re-sent on the next call; a stored one is never re-sent (no overwrite of what it created)", () => {
+  const { h } = basic();
+  // The first call hands the playlist over and fills; it is lost.
+  const first = h.call({ lost: true });
+  const firstAlbums = byLevel(first.res.upserts, "album").map((a) => a.id);
+  h.advance(15 * 60_000);
+  const second = h.call();
+  for (const id of firstAlbums) assert.ok(second.res.upserts.some((u) => u.id === id), `${id} re-sent after the loss`);
+  h.advance(15 * 60_000);
+  h.run(3);
+  assert.deepEqual(forbiddenOverwrites(h.store), []);
+  assert.equal(h.store.overwrites.filter((o) => o.id === "al-101" || o.id === "ar-11").length, 0);
+});
+
+test("a member whose loaded album does not contain it, a missing album and an unreleased album end their entries", () => {
+  const w = fillWorld();
+  w.addAlbum(201, 21, [2011]);
+  w.addAlbum(202, 22, [2021], "2099-01-01");
+  w.addAlbum(204, 24, [2041]);
+  // 2031: its album 203 does not exist on Deezer (404). 2042: listed on album 204, which does not contain it.
+  w.trackAlbum.set(2031, 203);
+  w.trackAlbum.set(2042, 204);
+  w.playlists.set(900, [2011, 2021, 2031, 2042]);
+  w.editorial = [900];
+  const h = fillHost(w);
+  h.run(5);
+  const q = JSON.parse(h.kvMap.get("kv:fill:v1")!).v;
+  assert.deepEqual(Object.keys(q.al), [], JSON.stringify(q.al));
+  assert.equal(h.store.rows.has("al-202"), false, "unreleased never sent");
+  assert.ok(h.store.rows.has("al-201"));
+  assert.equal(h.store.rows.has("al-204"), false, "an album without the member is not created");
+  assert.ok(q.skip["2031"] && q.skip["2042"], "unfillable members are not asked again for 14 days");
+});
+
+test("I4: with every Deezer and host answer taking 2 s, a /changes call ends within 22 s and starts no read after 18 s", () => {
+  const w = fillWorld();
+  for (let i = 0; i < 40; i++) w.addAlbum(300 + i, 30 + i, [3000 + i * 10, 3000 + i * 10 + 1]);
+  w.playlists.set(900, Array.from({ length: 40 }, (_, i) => 3000 + i * 10));
+  w.editorial = [900];
+  w.genreLists[METAL] = [900];
+  const h = fillHost(w, { deezerMs: 2_000, hostMs: 2_000 });
+  const durations = h.run(6).map((p) => p.ms);
+  assert.ok(durations.every((ms) => ms <= 22_000), `durations ${durations}`);
+  const fast = fillHost(w, { deezerMs: 2_000, hostMs: 0 });
+  const d2 = fast.run(6).map((p) => p.ms);
+  assert.ok(d2.every((ms) => ms <= 22_000), `durations ${d2}`);
+  // It still makes progress.
+  assert.ok(fast.store.rows.size > 0 && [...fast.store.rows.keys()].some((k) => k.startsWith("al-3")));
+});
+
+test("I3 probe (round 3 R3-1): a playlist never shrinks; members appear as their albums arrive", () => {
+  const w = fillWorld();
+  for (let i = 0; i < 50; i++) w.addAlbum(400 + i, 40 + i, [4000 + i]);
+  w.playlists.set(901, Array.from({ length: 50 }, (_, i) => 4000 + i));
+  w.genreLists[METAL] = [901];
+  const h = fillHost(w);
+  const shown: number[] = [];
+  for (const p of h.run(8)) {
+    for (const pl of byLevel(p.res.upserts, "playlist")) assert.equal((pl as any).members.length, 50);
+    shown.push(h.store.shown("pl-901").length);
+  }
+  assert.ok(shown.every((n, i) => i === 0 || n >= shown[i - 1]), `${shown}`);
+  assert.equal(shown[shown.length - 1], 50);
+});
+
+test("the queue order: charts and editorial picks first, then Metal, then the other genres", () => {
+  const w = fillWorld();
+  w.addAlbum(501, 51, [5011]);
+  w.addAlbum(502, 52, [5021]);
+  w.addAlbum(503, 53, [5031]);
+  w.playlists.set(951, [5011]); // Pop
+  w.playlists.set(952, [5021]); // Metal
+  w.playlists.set(953, [5031]); // editorial
+  w.genreLists[132] = [951];
+  w.genreLists[METAL] = [952];
+  w.editorial = [953];
+  const h = fillHost(w);
+  const cat = h.make();
+  (cat as any).changes(`v6-${Math.floor(h.now() / (6 * 3600_000))}`);
+  const q = JSON.parse(h.kvMap.get("kv:fill:v1")!).v.al;
+  assert.ok(q["503"] === undefined || q["503"].p < q["502"].p);
+  const pri = (id: string) => (JSON.parse(h.kvMap.get("kv:fill:v1")!).v.pl[id] || {}).p;
+  assert.ok(pri("953") < pri("952") && pri("952") < pri("951"), `${pri("953")} ${pri("952")} ${pri("951")}`);
+});
+
+test("output check: a fill row that would violate I1 or I2 is held back and its album stays queued", () => {
+  const { h } = basic();
+  const cat = h.make() as any;
+  const bucket = `v6-${Math.floor(h.now() / (6 * 3600_000))}`;
+  // Between the queue's question and the send, the host gains al-101 in full (another path stored it).
+  const realFill = cat.fillQueue.bind(cat);
+  cat.fillQueue = (b: number) => {
+    realFill(b);
+    h.store.put({ id: "al-101", level: "album", parentId: "ar-11", leafCount: 2 });
+    cat.lookupMemo = null;
+    cat.hostLookup().ask(["al-101", "ar-11", "ar-12", "al-102", "ar-77", "al-103"]);
+  };
+  const res = cat.changes(bucket);
+  assert.ok(!res.upserts.some((u: KindItem) => u.id === "al-101"), "a held full album is not overwritten");
+  assert.ok(!res.upserts.some((u: KindItem) => u.parentId === "al-101"), "nor its tracks sent without it");
+  assert.ok(res.upserts.some((u: KindItem) => u.id === "al-102"));
+});
