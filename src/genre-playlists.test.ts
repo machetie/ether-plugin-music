@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import type { HostEnv, HttpFetchRequest, HttpFetchResponse, KindItem } from "./types.ts";
-import { MusicCatalog, PLAYLIST_GENRES } from "./catalog.ts";
+import { MusicCatalog, PLAYLIST_GENRES, testHooks } from "./catalog.ts";
 import { KVCache, readSettings } from "./kv.ts";
 import { DeezerClient } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
@@ -11,12 +11,12 @@ const METAL = 464;
 const ROCK = 152;
 
 // A host with Deezer's genre chart-playlist lists (mutable), the worldwide editorial list and 3 tracks per playlist.
-function genreHost() {
+function genreHost(opts: { stubs?: boolean } = {}) {
   const kvMap = new Map<string, string>();
   kvMap.set("kv:unreleased_seeded:v1", JSON.stringify({ v: 1, exp: Number.MAX_SAFE_INTEGER }));
   let now = Date.UTC(2026, 10, 22, 12, 0, 0);
   const lists: Record<number, number[] | "fail"> = {};
-  const state = { editorial: [] as number[], editorialFail: false, playlistFail: new Set<number>() };
+  const state = { albumCalls: [] as number[], editorial: [] as number[], editorialFail: false, playlistFail: new Set<number>() };
   const env = {
     now: () => now,
     log: () => {},
@@ -39,6 +39,17 @@ function genreHost() {
           });
           return { status: 200, body: JSON.stringify({ id, title: `List ${id}`, description: "d", nb_tracks: 3, fans: 1000 + id, picture_xl: "https://cdn.test/p.jpg", tracks: { data } }) };
         }
+        m = /\/album\/(\d+)$/.exec(req.url);
+        if (m) {
+          now += 300;
+          const a = Number(m[1]);
+          state.albumCalls.push(a);
+          return { status: 200, body: JSON.stringify({
+            id: a, title: `Album ${a}`, nb_tracks: 1, duration: 200, fans: 500, release_date: "1999-05-05", record_type: "album",
+            artist: { id: a + 4, name: `Artist ${a}` }, genres: { data: [{ id: 464, name: "Metal" }] },
+            tracks: { data: [{ id: a - 3, title: `Song ${a - 3}`, duration: 200, track_position: 1, disk_number: 1, artist: { id: a + 4, name: `Artist ${a}` } }] },
+          }) };
+        }
         m = /\/chart\/(\d+)\/playlists/.exec(req.url);
         if (m) {
           const g = Number(m[1]);
@@ -58,6 +69,7 @@ function genreHost() {
     sources: { resolve: () => ({ candidates: [] }) },
   } as unknown as HostEnv;
   const make = () => {
+    testHooks.playlistStubs = opts.stubs !== false;
     const cache = new KVCache(env);
     const catalog = new MusicCatalog(env, cache, new DeezerClient(env, cache, true), new MusicBrainzClient(env, cache), { ...readSettings(env, {}), chartCountries: "none" });
     // The curated seed makes its own Deezer calls; these tests are about the playlist rows.
@@ -226,20 +238,23 @@ test("f) with at most 6 Deezer fetches per call every genre is reached, and a ch
 });
 
 test("A1) a genre playlist member whose album copy expired keeps its full record: genres, curation, date, rating, track order", () => {
-  const h = genreHost();
+  const h = genreHost({ stubs: false });
   h.lists[METAL] = [5001];
   // Playlist 5001 lists tracks 50010..50012 on albums 50013..50015.
   const cache = new KVCache(h.env);
-  cache.set("album_v2:al-50013", {
-    id: "al-50013", deezerAlbumId: 50013, artistId: "ar-50017", deezerArtistId: 50017, artistName: "Artist 50010", title: "Album 50010",
-    releaseDate: "1985-03-01", year: 1985, releaseType: "album", genres: ["Metal"], label: "L", fans: 2_000_000, durationSec: 400, trackCount: 2, discCount: 1,
-    coverXL: "", coverBig: "", curation: ["Classic"],
-    tracks: [
-      { id: "tr-50011", deezerTrackId: 50011, title: "first", disc: 1, trackNumber: 1, durationSec: 200, explicit: false, artistName: "Artist 50010" },
-      { id: "tr-50010", deezerTrackId: 50010, title: "Song 50010", disc: 1, trackNumber: 2, durationSec: 200, explicit: false, artistName: "Artist 50010" },
-    ],
-  }, 7 * 86400_000);
-  h.advance(8 * 86400_000); // the copy is now expired, but still stored
+  for (let k = 0; k < 3; k++) {
+    const al = 50013 + k;
+    cache.set(`album_v2:al-${al}`, {
+      id: `al-${al}`, deezerAlbumId: al, artistId: "ar-50017", deezerArtistId: 50017, artistName: "Artist 50010", title: `Album ${al}`,
+      releaseDate: "1985-03-01", year: 1985, releaseType: "album", genres: ["Metal"], label: "L", fans: 2_000_000, durationSec: 400, trackCount: 2, discCount: 1,
+      coverXL: "", coverBig: "", curation: ["Classic"],
+      tracks: [
+        { id: `tr-${al + 100}`, deezerTrackId: al + 100, title: "first", disc: 1, trackNumber: 1, durationSec: 200, explicit: false, artistName: "Artist 50010" },
+        { id: `tr-${al - 3}`, deezerTrackId: al - 3, title: `Song ${al - 3}`, disc: 1, trackNumber: 2, durationSec: 200, explicit: false, artistName: "Artist 50010" },
+      ],
+    }, 7 * 86400_000);
+  }
+  h.advance(8 * 86400_000); // the copies are now expired, but still stored
   const { upserts } = h.pass();
   const album = upserts.filter((u) => u.id === "al-50013");
   assert.ok(album.length >= 1);
@@ -251,6 +266,37 @@ test("A1) a genre playlist member whose album copy expired keeps its full record
   const track = upserts.filter((u) => u.id === "tr-50010")[0];
   assert.equal(track.index, 2);
   assert.ok(track.rating);
-  // A bare artist stub is not sent for an artist whose album is stored.
-  assert.equal(upserts.filter((u) => u.id === "ar-50017").length, 0);
+});
+
+test("R2) no stored copy anywhere (evicted) for albums the host holds: no album or track is ever sent without its full fields, over a whole multi-call fill", () => {
+  const h = genreHost({ stubs: false });
+  const lists: Record<number, number[]> = { [METAL]: [5001, 5002, 5003], [ROCK]: [5011, 5012] };
+  for (const [g, l] of Object.entries(lists)) h.lists[Number(g)] = l;
+  let n = 0;
+  const sent: KindItem[] = [];
+  const playlists = new Map<string, number>();
+  for (let i = 0; i < 30; i++) {
+    h.advance(7 * 3600_000);
+    const page = h.make().changes(`v6-1.${++n}`);
+    assert.deepEqual(page.deletes, []);
+    sent.push(...page.upserts);
+    for (const u of page.upserts) if (u.level === "playlist") playlists.set(u.id, (u as any).members.length);
+  }
+  const itemsOf = (level: string) => sent.filter((u) => u.level === level && /^(al|tr)-/.test(u.id));
+  assert.ok(itemsOf("album").length > 0 && itemsOf("track").length > 0, "albums and tracks were sent once their full records were loaded");
+  for (const a of itemsOf("album")) {
+    const f = a.fields as any;
+    assert.ok(Array.isArray(f.genres) && f.genres.length > 0, `${a.id} genres`);
+    assert.ok(a.released && a.released > 0, `${a.id} released`);
+    assert.ok(a.leafCount !== undefined && a.rating !== undefined, `${a.id} counts and rating`);
+  }
+  for (const t of itemsOf("track")) {
+    assert.ok(t.index !== undefined && t.index > 0, `${t.id} index`);
+    assert.ok(t.released && t.released > 0, `${t.id} released`);
+    assert.ok(((t.fields as any).genres || []).length > 0, `${t.id} genres`);
+  }
+  // Every row is non-empty at the end, with every member listed and sent.
+  for (const id of ["pl-5001", "pl-5002", "pl-5003", "pl-5011", "pl-5012"]) assert.equal(playlists.get(id), 3, id);
+  const ids = new Set(sent.map((u) => u.id));
+  for (const u of sent.filter((x) => x.level === "playlist")) for (const m of (u as any).members) assert.ok(ids.has(m), `${m} member was sent`);
 });

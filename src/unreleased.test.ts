@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { HostEnv, HttpFetchRequest, HttpFetchResponse, KindItem } from "./types.ts";
-import { MusicCatalog } from "./catalog.ts";
+import { MusicCatalog, testHooks } from "./catalog.ts";
 import { KVCache } from "./kv.ts";
 import { DeezerClient } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
@@ -15,7 +15,8 @@ const SEEDED = JSON.stringify({ v: 1, exp: Number.MAX_SAFE_INTEGER });
 type Http = (req: HttpFetchRequest) => HttpFetchResponse;
 const offline: Http = () => ({ status: 404, body: "" });
 
-function harness(http: Http = offline, opts: { seeded?: boolean } = {}) {
+function harness(http: Http = offline, opts: { seeded?: boolean; playlistStubs?: boolean } = {}) {
+  testHooks.playlistStubs = Boolean(opts.playlistStubs);
   const kv = new Map<string, string>();
   if (opts.seeded !== false) kv.set("kv:unreleased_seeded:v1", SEEDED);
   let now = NOW;
@@ -471,7 +472,7 @@ test("round 2 F5: a chart refresh keeps hidden tracks out of the playlist member
       return { status: 200, body: JSON.stringify({ id: 5, title: "Chart", nb_tracks: 2, fans: 1, tracks: { data: [trk(901, 41), trk(902, 42)] } }) };
     }
     return offline(req);
-  });
+  }, { playlistStubs: true });
   put(h, stored(41, "2026-12-18", [], 1));
   h.catalog.getCuratedSeed = () => h.seedOf();
   const items = (h.catalog as any).playlistItems({ id: 5, chart: { name: "Testland" } }, true) as KindItem[];

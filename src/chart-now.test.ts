@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import type { HostEnv, HttpFetchRequest, HttpFetchResponse, KindItem } from "./types.ts";
-import { MusicCatalog } from "./catalog.ts";
+import { MusicCatalog, testHooks } from "./catalog.ts";
 import { KVCache } from "./kv.ts";
 import { DeezerClient } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
@@ -60,6 +60,7 @@ function chartHost() {
     },
   } as unknown as HostEnv;
   const make = () => {
+    testHooks.playlistStubs = false;
     const cache = new KVCache(env);
     const catalog = new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), { enrichMusicBrainz: false, qualityPreference: "flac_preferred" } as any);
     (catalog as any).getCuratedSeed = () => ({ builtAt: 0, bucket: "x", artists: [] });
@@ -270,6 +271,27 @@ test("g2) with every album load failing nothing is sent for entries without a st
   const page = h.call(h.make().catalog);
   assert.equal(page.upserts.filter((u) => u.level === "album" || u.level === "track").length, 0);
   assert.equal(h.rec().albums["al-2001"].d, undefined);
+});
+
+test("R2-1) the stale Charting albums of earlier builds are cleared once: from the stored copy, else after a load, under their parent, never as stubs", () => {
+  const h = chartHost();
+  h.state.chart = range(1, 20);
+  const { catalog, cache } = h.make();
+  cache.set("album_v2:al-9410086", { ...fullCopy(1, ["Charting", "Classic"]), id: "al-9410086", deezerAlbumId: 9410086, title: "Highway to Hell", artistId: "ar-115", deezerArtistId: 115 }, 7 * DAY);
+  const first = h.call(catalog);
+  const seen = [...first.upserts, ...h.call(h.make().catalog, true).upserts];
+  const hw = byId(seen, "al-9410086");
+  assert.ok(hw.length >= 1);
+  for (const it of hw) { assert.deepEqual(cur(it), ["Classic"]); assert.equal(it.parentId, "ar-115"); assert.ok(it.leafCount !== undefined); }
+  // No copy at all (evicted) and the album loads: still sent in full, without the tag, under its own artist.
+  const autumn = byId(seen, "al-1074853542");
+  assert.ok(autumn.length >= 1, "loaded, then sent");
+  for (const it of autumn) { assert.ok(!cur(it).includes("Charting")); assert.ok(it.leafCount !== undefined); }
+  assert.equal(h.kv.has("kv:charting_cleaned:v1"), true);
+  // Once: a later bucket queues nothing more.
+  h.advance(6 * HOUR);
+  const later = h.call(h.make().catalog);
+  assert.equal(byId(later.upserts, "al-9410086").length, 0);
 });
 
 test("the manifest points Popular albums right now and Top songs at Charting; no plugin field is sorted on", () => {
