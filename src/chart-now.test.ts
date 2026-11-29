@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import type { HostEnv, HttpFetchRequest, HttpFetchResponse, KindItem } from "./types.ts";
-import { MusicCatalog, chartRating } from "./catalog.ts";
+import { MusicCatalog } from "./catalog.ts";
 import { KVCache } from "./kv.ts";
 import { DeezerClient } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
@@ -22,7 +22,7 @@ function chartHost() {
   const kv = new Map<string, string>();
   kv.set("kv:unreleased_seeded:v1", SEEDED);
   let now = Date.UTC(2026, 10, 30, 12, 0, 0);
-  const state = { chart: [] as number[], fail: false, albumCalls: [] as number[] };
+  const state = { chart: [] as number[], fail: false, albumFail: false, albumCalls: [] as number[] };
   const env: HostEnv = {
     now: () => now,
     log: () => {},
@@ -45,6 +45,8 @@ function chartHost() {
         m = /\/album\/(\d+)$/.exec(req.url);
         if (m) {
           const id = Number(m[1]);
+          now += 300;
+          if (state.albumFail) return { status: 500, body: "" };
           state.albumCalls.push(id);
           const n = id - 2000;
           return { status: 200, body: JSON.stringify({
@@ -71,34 +73,35 @@ function chartHost() {
   return { kv, state, make, call, rec, bucket, advance: (ms: number) => { now += ms; } };
 }
 
+const fullCopy = (n: number, curation: string[] = []) => ({
+  id: `al-${2000 + n}`, deezerAlbumId: 2000 + n, artistId: `ar-${3000 + n}`, deezerArtistId: 3000 + n, artistName: `Artist ${n}`, title: `Album ${n}`,
+  releaseDate: "2020-01-01", year: 2020, releaseType: "album", genres: ["Pop"], label: "", fans: 100, durationSec: 200, trackCount: 1, discCount: 1,
+  coverXL: "", coverBig: "", curation,
+  tracks: [{ id: `tr-${1000 + n}`, deezerTrackId: 1000 + n, title: "t", disc: 1, trackNumber: 1, durationSec: 200, explicit: false, artistName: `Artist ${n}` }],
+});
 const range = (a: number, b: number) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
 const byId = (items: KindItem[], id: string) => items.filter((i) => i.id === id);
 const cur = (it: KindItem): string[] => ((it.fields as any)?.curation as string[]) || [];
 
-test("chartRating: 8.0 to 9.9, strictly higher for a better place", () => {
-  assert.ok(chartRating(100) <= 9.9 && chartRating(1) > 8);
-  for (let s = 1; s < 100; s++) assert.ok(chartRating(s + 1) > chartRating(s));
-});
-
-test("b) the chart's rank order is reflected in chartScore and rating, on tracks and their albums", () => {
+test("b) membership only: the chart's tracks and albums get Charting and nothing else changes, rating included", () => {
   const h = chartHost();
   h.state.chart = range(1, 20);
-  const { catalog } = h.make();
+  const { catalog, cache } = h.make();
+  // Album 1 is stored in full with a rating of its own.
+  const copy = fullCopy(1, ["Classic"]);
+  cache.set("album_v2:al-2001", copy, 7 * DAY);
+  const plain = h.make().catalog.buildAlbumItem({ ...copy, curation: ["Classic"] });
   const page = h.call(catalog);
-  const t1 = byId(page.upserts, "tr-1001")[0];
-  const t2 = byId(page.upserts, "tr-1002")[0];
-  const t20 = byId(page.upserts, "tr-1020")[0];
-  assert.equal((t1.fields as any).chartScore, 100);
-  assert.equal((t2.fields as any).chartScore, 99);
-  assert.equal((t20.fields as any).chartScore, 81);
-  assert.ok(t1.rating! > t2.rating! && t2.rating! > t20.rating!);
-  assert.ok(cur(t1).includes("Charting"));
   const a1 = byId(page.upserts, "al-2001")[0];
-  assert.equal((a1.fields as any).chartScore, 100);
-  assert.ok(cur(a1).includes("Charting"));
-  assert.ok(a1.rating! > byId(page.upserts, "al-2020")[0].rating!);
-  // The first song's album is the first album (best place wins when an album has several chart songs).
-  assert.equal(h.rec().albums["al-2001"].s, 100);
+  assert.deepEqual(cur(a1).sort(), ["Charting", "Classic"]);
+  assert.equal(a1.rating, plain.rating);
+  assert.equal((a1.fields as any).chartScore, undefined);
+  assert.deepEqual((a1.fields as any).genres, ["Pop"]);
+  const t1 = byId(page.upserts, "tr-1001")[0];
+  assert.ok(cur(t1).includes("Charting"));
+  assert.equal((t1.fields as any).chartScore, undefined);
+  // Every chart album that went out is a full record, never a stub.
+  for (const a of page.upserts.filter((u) => u.level === "album" && /^al-20\d\d$/.test(u.id))) assert.ok(a.leafCount !== undefined, a.id);
 });
 
 test("a) stale Charting albums: one refresh with a stubbed chart removes their tag and score and adds the current ones", () => {
@@ -123,7 +126,7 @@ test("a) stale Charting albums: one refresh with a stubbed chart removes their t
   // New entries are added.
   for (const n of [21, 22, 23, 24]) {
     assert.ok(cur(byId(seen, `al-${2000 + n}`)[0]).includes("Charting"), `album ${n}`);
-    assert.equal((byId(seen, `tr-${1000 + n}`)[0].fields as any).chartScore, 101 - (n - 4));
+    assert.ok(cur(byId(seen, `tr-${1000 + n}`)[0]).includes("Charting"), `track ${n}`);
   }
   // Dropped ones are re-sent without the tag and the score, never deleted.
   for (const n of [1, 2, 3, 4]) {
@@ -131,11 +134,10 @@ test("a) stale Charting albums: one refresh with a stubbed chart removes their t
     assert.ok(a.length >= 1, `album ${n} re-sent`);
     for (const it of a) {
       assert.ok(!cur(it).includes("Charting"), `album ${n} tag`);
-      assert.equal((it.fields as any).chartScore, undefined);
     }
     const t = byId(seen, `tr-${1000 + n}`);
     assert.ok(t.length >= 1, `track ${n} re-sent`);
-    for (const it of t) assert.equal((it.fields as any).chartScore, undefined);
+    for (const it of t) assert.ok(!cur(it).includes("Charting"));
     assert.equal(h.rec().albums[`al-${2000 + n}`], undefined);
   }
   assert.deepEqual(page.deletes, []);
@@ -158,7 +160,7 @@ test("c) a failed chart read changes nothing", () => {
   // Deezer's own stored copy of the chart is gone too (otherwise the last copy would serve, and the set would stay as it was).
   for (const k of [...h.kv.keys()]) if (k.startsWith("dz:chart:")) h.kv.delete(k);
   const page = h.call(h.make().catalog);
-  assert.equal(page.upserts.filter((u) => (u.fields as any)?.chartScore !== undefined).length, 0);
+  assert.equal(page.upserts.filter((u) => cur(u).includes("Charting")).length, 0);
   assert.deepEqual(page.deletes, []);
   assert.equal(JSON.stringify({ ...h.rec(), failed: undefined }), before);
   // A short answer is no chart either.
@@ -222,35 +224,67 @@ test("e) the stale seed tags: a stored copy with Charting that is not on the cha
   for (const c of chosen) assert.ok(!c.extraCuration.includes("Charting"));
 });
 
-test("g) an entry sent before is never re-sent as a bare stub: only stored or freshly loaded full records go out", () => {
+test("g) a full reshuffle converges: every entering album and track tagged, every leaving one cleared, within 10 calls, and no stub is ever sent", () => {
   const h = chartHost();
-  h.state.chart = range(1, 20);
-  const first = h.call(h.make().catalog);
-  // First time: 5 entries had a full record loaded, the rest went as the chart describes them (stubs).
-  const albumsOf = (items: KindItem[]) => items.filter((i) => i.level === "album" && /^al-20\d\d$/.test(i.id));
-  assert.equal(albumsOf(first.upserts).length, 20);
-  assert.ok(albumsOf(first.upserts).some((a) => a.leafCount === undefined), "first-time stubs");
-  assert.equal(h.rec().tracks["tr-1001"].d, 1);
-  // Same bucket, the second send: nothing already sent goes out as a stub.
-  const second = h.call(h.make().catalog, true);
-  const albums = albumsOf(second.upserts);
-  assert.ok(albums.length >= 1 && albums.length <= 10, `${albums.length} albums`);
-  for (const a of albums) assert.ok(a.leafCount !== undefined, `${a.id} is a full record`);
-  for (const t of second.upserts.filter((i) => i.level === "track" && /^tr-10\d\d$/.test(i.id))) assert.ok(cur(t).includes("Charting"));
-  // The entries left out keep what the first send gave them (the record still has them).
-  assert.equal(Object.keys(h.rec().albums).length, 20);
+  h.state.chart = range(1, 100);
+  let cat = h.make().catalog;
+  const tagged = new Map<string, boolean>(); // the host's view of each id's Charting tag
+  const sendAll = (items: KindItem[]) => {
+    for (const u of items) {
+      if (u.level === "album" || u.level === "track") tagged.set(u.id, cur(u).includes("Charting"));
+      if (u.level === "album" && /^al-2\d\d\d$/.test(u.id)) assert.ok(u.leafCount !== undefined, `${u.id} is a full record`);
+    }
+  };
+  let calls = 0;
+  const run = (n: number) => {
+    for (let i = 0; i < n; i++) {
+      h.advance(6 * HOUR);
+      cat = h.make().catalog;
+      calls++;
+      const page = h.call(cat);
+      assert.deepEqual(page.deletes, []);
+      sendAll(page.upserts);
+    }
+  };
+  run(11);
+  for (let n = 1; n <= 100; n++) {
+    assert.equal(tagged.get(`al-${2000 + n}`), true, `album ${n}`);
+    assert.equal(tagged.get(`tr-${1000 + n}`), true, `track ${n}`);
+  }
+  // The whole chart changes: 101-200 in, 1-100 out. N = 10 calls with no stored copy at all (loads are the limit: 12 per call).
+  for (const k of [...h.kv.keys()]) if (k.startsWith("album_v2:")) h.kv.delete(k);
+  h.state.chart = range(101, 200);
+  run(10);
+  for (let n = 101; n <= 200; n++) assert.equal(tagged.get(`al-${2000 + n}`), true, `entering album ${n}`);
+  for (let n = 101; n <= 200; n++) assert.equal(tagged.get(`tr-${1000 + n}`), true, `entering track ${n}`);
+  for (let n = 1; n <= 100; n++) {
+    assert.equal(tagged.get(`al-${2000 + n}`), false, `leaving album ${n}`);
+    assert.equal(tagged.get(`tr-${1000 + n}`), false, `leaving track ${n}`);
+  }
 });
 
-test("the manifest points Popular albums right now and Top songs at the chart, and declares chartScore", () => {
+test("g2) with every album load failing nothing is sent for entries without a stored copy, and nothing is stubbed", () => {
+  const h = chartHost();
+  h.state.chart = range(1, 20);
+  h.state.albumFail = true;
+  const page = h.call(h.make().catalog);
+  assert.equal(page.upserts.filter((u) => u.level === "album" || u.level === "track").length, 0);
+  assert.equal(h.rec().albums["al-2001"].d, undefined);
+});
+
+test("the manifest points Popular albums right now and Top songs at Charting; no plugin field is sorted on", () => {
   const manifest = JSON.parse(fs.readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
   const kind = manifest.ether.contributes.mediaKinds[0];
   const shelf = (k: string) => kind.library.shelves.find((s: any) => s.key === k);
   assert.equal(shelf("popular-charts").label, "Popular albums right now");
+  assert.equal(shelf("popular-charts").level, "album");
   assert.equal(shelf("popular-charts").value, "Charting");
   assert.equal(shelf("popular-charts").sort, "rating");
   assert.equal(shelf("top-songs").level, "track");
   assert.equal(shelf("top-songs").facet, "curation");
   assert.equal(shelf("top-songs").value, "Charting");
-  const f = kind.fields.find((x: any) => x.key === "chartScore");
-  assert.ok(f && f.type === "float" && f.indexed === true);
+  assert.equal(shelf("top-songs").sort, "rating");
+  assert.ok(!kind.fields.some((x: any) => x.key === "chartScore"));
+  // Tracks carry `curation` (a declared, indexed field shared by every level).
+  assert.ok(kind.fields.find((x: any) => x.key === "curation")?.indexed);
 });
