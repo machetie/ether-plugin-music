@@ -233,3 +233,41 @@ test("15m refresh: in a 6 h bucket each list and playlist is read once, each pla
   assert.ok(steady.sent.slice(2).every((n) => n === 0), `${steady.sent}`);
   assert.ok(steady.genreList <= 14 && steady.playlist === 29 && steady.editorial <= 1, JSON.stringify(steady));
 });
+
+test("e) the manifest shelves validate: count, keys, declared indexed fields, allowed sorts, Home order", () => {
+  const fs = require("node:fs");
+  const manifest = JSON.parse(fs.readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
+  const kind = manifest.ether.contributes.mediaKinds[0];
+  const shelves: any[] = kind.library.shelves;
+  assert.ok(shelves.length <= 40, `${shelves.length} shelves`);
+  const keys = shelves.map((s) => s.key);
+  assert.equal(new Set(keys).size, keys.length);
+  const levels = new Set(kind.levels.map((l: any) => l.key));
+  const indexed = new Set(kind.fields.filter((f: any) => f.indexed).map((f: any) => f.key));
+  const sorts = new Set(["title", "added", "released", "year", "rating", "index", "lastViewed"]);
+  for (const s of shelves) {
+    assert.match(s.key, /^[a-z][a-z0-9-]{0,39}$/);
+    assert.ok(s.label.length <= 60);
+    if (s.level) assert.ok(levels.has(s.level), `${s.key} level`);
+    if (s.sort) assert.ok(sorts.has(s.sort) && kind.browse.sorts.includes(s.sort), `${s.key} sort ${s.sort}`);
+    if (s.facet) assert.ok(indexed.has(s.facet), `${s.key} facet`);
+    if (s.filters && !Array.isArray(s.filters)) for (const f of Object.keys(s.filters)) assert.ok(indexed.has(f), `${s.key} filter ${f}`);
+  }
+  assert.deepEqual(keys.slice(0, 9), ["jump-back-in", "recently-played", "your-artists", "new-releases", "charts", "top-songs", "popular-playlists", "popular-charts", "trending-artists"]);
+  assert.deepEqual(keys.slice(-2), ["classic-albums", "liked-songs"]);
+  for (const k of ["pop-charts", "rock-charts", "metal-charts", "hip-hop-charts", "electronic-charts", "indie-alternative", "rnb-soul", "jazz-charts"]) assert.ok(!keys.includes(k), `${k} removed`);
+  const genreRows = shelves.filter((s) => /-playlists$/.test(s.key) && s.key !== "popular-playlists");
+  assert.deepEqual(genreRows.map((s) => s.filters.genres[0]), PLAYLIST_GENRES.map((g) => g.label), "one row per genre, in Home order, with the label the code tags");
+  for (const s of genreRows) {
+    assert.equal(s.level, "playlist");
+    assert.deepEqual(s.filters.curation, ["Genre Playlist"]);
+    assert.equal(s.sort, "index");
+  }
+  assert.equal(shelves.find((s) => s.key === "metal-playlists").label, "Metal playlists");
+  const popular = shelves.find((s) => s.key === "popular-charts");
+  assert.deepEqual([popular.label, popular.level, popular.facet, popular.value], ["Popular albums right now", "album", "curation", "Charting"]);
+  const top = shelves.find((s) => s.key === "top-songs");
+  assert.deepEqual([top.level, top.facet, top.value], ["track", "curation", "Charting"]);
+  assert.equal(shelves.find((s) => s.key === "popular-playlists").value, "Editorial Playlist");
+  assert.deepEqual([shelves.find((s) => s.key === "charts").value, shelves.find((s) => s.key === "charts").sort], ["Chart", "index"]);
+});
