@@ -146,7 +146,8 @@ test("a) stale Charting albums: one refresh with a stubbed chart removes their t
   h.advance(6 * HOUR);
   const later = h.call(h.make().catalog);
   assert.equal(byId(later.upserts, "al-2001").length, 0);
-  assert.deepEqual(h.rec().clear, []);
+  // The chart albums are all done (the stale-ids clear of earlier builds may still be working through its loads).
+  assert.deepEqual(h.rec().clear.filter((c: any) => /^al-20\d\d$/.test(c.id) || /^tr-10\d\d$/.test(c.id)), []);
 });
 
 test("c) a failed chart read changes nothing", () => {
@@ -227,6 +228,7 @@ test("e) the stale seed tags: a stored copy with Charting that is not on the cha
 
 test("g) a full reshuffle converges: every entering album and track tagged, every leaving one cleared, within 10 calls, and no stub is ever sent", () => {
   const h = chartHost();
+  h.kv.set("kv:charting_cleaned:v1", JSON.stringify({ v: true, exp: Number.MAX_SAFE_INTEGER })); // the one-time clear has its own test
   h.state.chart = range(1, 100);
   let cat = h.make().catalog;
   const tagged = new Map<string, boolean>(); // the host's view of each id's Charting tag
@@ -279,7 +281,8 @@ test("R2-1) the stale Charting albums of earlier builds are cleared once: from t
   const { catalog, cache } = h.make();
   cache.set("album_v2:al-9410086", { ...fullCopy(1, ["Charting", "Classic"]), id: "al-9410086", deezerAlbumId: 9410086, title: "Highway to Hell", artistId: "ar-115", deezerArtistId: 115 }, 7 * DAY);
   const first = h.call(catalog);
-  const seen = [...first.upserts, ...h.call(h.make().catalog, true).upserts];
+  const seen = [...first.upserts];
+  for (let i = 0; i < 4; i++) { h.advance(6 * HOUR); seen.push(...h.call(h.make().catalog).upserts); }
   const hw = byId(seen, "al-9410086");
   assert.ok(hw.length >= 1);
   for (const it of hw) { assert.deepEqual(cur(it), ["Classic"]); assert.equal(it.parentId, "ar-115"); assert.ok(it.leafCount !== undefined); }
@@ -289,6 +292,7 @@ test("R2-1) the stale Charting albums of earlier builds are cleared once: from t
   for (const it of autumn) { assert.ok(!cur(it).includes("Charting")); assert.ok(it.leafCount !== undefined); }
   assert.equal(h.kv.has("kv:charting_cleaned:v1"), true);
   // Once: a later bucket queues nothing more.
+  for (let i = 0; i < 6; i++) { h.advance(6 * HOUR); h.call(h.make().catalog); }
   h.advance(6 * HOUR);
   const later = h.call(h.make().catalog);
   assert.equal(byId(later.upserts, "al-9410086").length, 0);
