@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import type { HostEnv, HttpFetchRequest, HttpFetchResponse, KindItem } from "./types.ts";
 import { CHART_COUNTRIES, DEFAULT_CHART_COUNTRIES, parseChartCountries, parseChartCountriesEx } from "./charts.ts";
-import { MusicCatalog, CHART_MEMBERS } from "./catalog.ts";
+import { MusicCatalog, CHART_MEMBERS, testHooks } from "./catalog.ts";
 import { KVCache, readSettings, kvKeyClass as kvClass } from "./kv.ts";
 import { DeezerClient } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
@@ -111,6 +111,7 @@ function chartHost(opts: { failing?: Set<number>; throwing?: Set<number>; forbid
   const logs: string[] = [];
   // strict = the client index.ts builds for /changes and /browse (throws RateLimitError at the gate).
   const make = (chartCountries: string, strict = false) => {
+    testHooks.playlistStubs = true; // these tests are about the pass, not about stored albums
     const cache = new KVCache(env);
     const settings = { ...readSettings(env, {}), chartCountries };
     return new MusicCatalog(env, cache, new DeezerClient(env, cache, strict), new MusicBrainzClient(env, cache), settings);

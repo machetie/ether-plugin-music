@@ -10,6 +10,7 @@ import {
   MAX_BACKFILL_QUEUE,
   MAX_BACKFILL_TRIED,
   MusicCatalog,
+  testHooks,
   type StubBackfillEntry,
 } from "./catalog.ts";
 import { KVCache } from "./kv.ts";
@@ -24,6 +25,7 @@ function makeMockCatalogHost(): {
 } {
   const kvMap = new Map<string, string>();
   const httpCalls: string[] = [];
+  testHooks.playlistStubs = false;
   let now = 1_760_000_000_000; // ~2025-10-09
 
   const fakeHttp = (req: HttpFetchRequest): HttpFetchResponse => {
@@ -1068,6 +1070,7 @@ test("related: similar artists and a radio continuation that brings its albums",
 
 test("playlist level: an editorial playlist with its members and the albums and artists they need", () => {
   const { env } = makeMockCatalogHost();
+  testHooks.playlistStubs = true;
   const handle = createHandler(env);
   // Discovery is canonical in the cache once its album has been read.
   handle({ method: "POST", path: "/ether/v1/kinds/music/browse", body: { level: "track", parentId: "al-302127", limit: 50 } });
@@ -1088,6 +1091,7 @@ test("playlist level: an editorial playlist with its members and the albums and 
 
 test("changes brings in chart playlists once per bucket, even mid-bucket after an upgrade", () => {
   const { env } = makeMockCatalogHost();
+  testHooks.playlistStubs = true;
   const handle = createHandler(env);
   const probe = handle({ method: "POST", path: "/ether/v1/kinds/music/changes", body: { since: "" } });
   const bucket = (probe.body as { nextCursor: string }).nextCursor;
