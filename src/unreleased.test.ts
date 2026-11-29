@@ -6,6 +6,7 @@ import { KVCache } from "./kv.ts";
 import { DeezerClient } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
 import { UNRELEASED_SEED } from "./unreleased-seed.ts";
+import { markArtistsSent, range as idRange } from "./test-artists.ts";
 
 const DAY = 86400_000;
 const NOW = Date.UTC(2026, 10, 29, 12, 0, 0);
@@ -19,6 +20,8 @@ function harness(http: Http = offline, opts: { seeded?: boolean; playlistStubs?:
   testHooks.playlistStubs = Boolean(opts.playlistStubs);
   const kv = new Map<string, string>();
   if (opts.seeded !== false) kv.set("kv:unreleased_seeded:v1", SEEDED);
+  // The artists these tests use were sent by earlier syncs (the output gate keeps an album only with its parent).
+  markArtistsSent(kv, [...idRange(1, 1000), 108420982]);
   let now = NOW;
   const failPut = new Set<string>();
   const env: HostEnv = {

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import type { HostEnv, HttpFetchRequest, HttpFetchResponse, KindItem } from "./types.ts";
 import { MusicCatalog, testHooks } from "./catalog.ts";
+import { markArtistsSent, range as idRange } from "./test-artists.ts";
 import { KVCache } from "./kv.ts";
 import { DeezerClient } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
@@ -18,9 +19,11 @@ const chartTrack = (n: number) => ({
   album: { id: 2000 + n, title: `Album ${n}`, cover_xl: "https://cdn.test/a.jpg" },
 });
 
-function chartHost() {
+function chartHost(known = true) {
   const kv = new Map<string, string>();
   kv.set("kv:unreleased_seeded:v1", SEEDED);
+  // Earlier syncs sent these artists (the output gate keeps an album only with its parent).
+  if (known) markArtistsSent(kv, [...idRange(1, 4000), 9, 27, 115, 4762, 12246]);
   let now = Date.UTC(2026, 10, 30, 12, 0, 0);
   const state = { chart: [] as number[], fail: false, albumFail: false, albumCalls: [] as number[] };
   const env: HostEnv = {
@@ -40,6 +43,8 @@ function chartHost() {
           if (state.fail) return { status: 500, body: "" };
           return { status: 200, body: JSON.stringify({ data: state.chart.map(chartTrack) }) };
         }
+        const ar = /\/artist\/(\d+)$/.exec(req.url);
+        if (ar) return { status: 200, body: JSON.stringify({ id: Number(ar[1]), name: `Artist ${ar[1]}`, nb_fan: 900, nb_album: 2, picture_xl: "https://cdn.test/ar.jpg" }) };
         let m = /\/album\/(\d+)\/tracks/.exec(req.url);
         if (m) return { status: 404, body: "" };
         m = /\/album\/(\d+)$/.exec(req.url);
@@ -120,10 +125,10 @@ test("a) stale Charting albums: one refresh with a stubbed chart removes their t
     coverXL: "", coverBig: "", curation: ["Charting"],
     tracks: [{ id: "tr-1001", deezerTrackId: 1001, title: "t", disc: 1, trackNumber: 1, durationSec: 200, explicit: false, artistName: "Artist 1" }],
   }, 7 * DAY);
-  const { catalog: next } = h.make();
-  const page = h.call(next);
+  // Albums without a stored copy are loaded and sent by the general retry queue, 12 per call here: a few calls.
+  const page = h.call(h.make().catalog);
   const seen = [...page.upserts];
-  seen.push(...h.call(next, true).upserts);
+  for (let i = 0; i < 16; i++) { h.advance(6 * HOUR); seen.push(...h.call(h.make().catalog).upserts); }
   // New entries are added.
   for (const n of [21, 22, 23, 24]) {
     assert.ok(cur(byId(seen, `al-${2000 + n}`)[0]).includes("Charting"), `album ${n}`);
@@ -162,7 +167,8 @@ test("c) a failed chart read changes nothing", () => {
   // Deezer's own stored copy of the chart is gone too (otherwise the last copy would serve, and the set would stay as it was).
   for (const k of [...h.kv.keys()]) if (k.startsWith("dz:chart:")) h.kv.delete(k);
   const page = h.call(h.make().catalog);
-  assert.equal(page.upserts.filter((u) => cur(u).includes("Charting")).length, 0);
+  // Nothing new is tagged: the albums the retry queue still sends carry the old record's tags only.
+  assert.equal(page.upserts.filter((u) => cur(u).includes("Charting") && Number(u.id.slice(3)) >= 2030).length, 0);
   assert.deepEqual(page.deletes, []);
   assert.equal(JSON.stringify({ ...h.rec(), failed: undefined }), before);
   // A short answer is no chart either.
@@ -226,7 +232,7 @@ test("e) the stale seed tags: a stored copy with Charting that is not on the cha
   for (const c of chosen) assert.ok(!c.extraCuration.includes("Charting"));
 });
 
-test("g) a full reshuffle converges: every entering album and track tagged, every leaving one cleared, within 10 calls, and no stub is ever sent", () => {
+test("g) a full reshuffle converges: every entering album and track tagged, every leaving one cleared, within 18 calls (the retry queue loads about 12 albums per call), and no stub is ever sent", () => {
   const h = chartHost();
   h.kv.set("kv:charting_cleaned:v1", JSON.stringify({ v: true, exp: Number.MAX_SAFE_INTEGER })); // the one-time clear has its own test
   h.state.chart = range(1, 100);
@@ -249,15 +255,15 @@ test("g) a full reshuffle converges: every entering album and track tagged, ever
       sendAll(page.upserts);
     }
   };
-  run(11);
+  run(18);
   for (let n = 1; n <= 100; n++) {
     assert.equal(tagged.get(`al-${2000 + n}`), true, `album ${n}`);
     assert.equal(tagged.get(`tr-${1000 + n}`), true, `track ${n}`);
   }
-  // The whole chart changes: 101-200 in, 1-100 out. N = 10 calls with no stored copy at all (loads are the limit: 12 per call).
+  // The whole chart changes: 101-200 in, 1-100 out. N = 18 calls with no stored copy at all (the retry queue loads about 12 albums and sends each twice).
   for (const k of [...h.kv.keys()]) if (k.startsWith("album_v2:")) h.kv.delete(k);
   h.state.chart = range(101, 200);
-  run(10);
+  run(18);
   for (let n = 101; n <= 200; n++) assert.equal(tagged.get(`al-${2000 + n}`), true, `entering album ${n}`);
   for (let n = 101; n <= 200; n++) assert.equal(tagged.get(`tr-${1000 + n}`), true, `entering track ${n}`);
   for (let n = 1; n <= 100; n++) {
@@ -272,7 +278,9 @@ test("g2) with every album load failing nothing is sent for entries without a st
   h.state.albumFail = true;
   const page = h.call(h.make().catalog);
   assert.equal(page.upserts.filter((u) => u.level === "album" || u.level === "track").length, 0);
-  assert.equal(h.rec().albums["al-2001"].d, undefined);
+  // Chart-now itself loads nothing: the entries wait in the general retry queue.
+  const q = JSON.parse(h.kv.get("kv:album_queue:v1")!).v.q as Array<{ id: number }>;
+  assert.ok(q.some((e) => e.id === 2001));
 });
 
 test("R2-1) the stale Charting albums of earlier builds are cleared once: from the stored copy, else after a load, under their parent, never as stubs", () => {
@@ -282,7 +290,7 @@ test("R2-1) the stale Charting albums of earlier builds are cleared once: from t
   cache.set("album_v2:al-9410086", { ...fullCopy(1, ["Charting", "Classic"]), id: "al-9410086", deezerAlbumId: 9410086, title: "Highway to Hell", artistId: "ar-115", deezerArtistId: 115 }, 7 * DAY);
   const first = h.call(catalog);
   const seen = [...first.upserts];
-  for (let i = 0; i < 4; i++) { h.advance(6 * HOUR); seen.push(...h.call(h.make().catalog).upserts); }
+  for (let i = 0; i < 16; i++) { h.advance(6 * HOUR); seen.push(...h.call(h.make().catalog).upserts); }
   const hw = byId(seen, "al-9410086");
   assert.ok(hw.length >= 1);
   for (const it of hw) { assert.deepEqual(cur(it), ["Classic"]); assert.equal(it.parentId, "ar-115"); assert.ok(it.leafCount !== undefined); }
@@ -296,6 +304,33 @@ test("R2-1) the stale Charting albums of earlier builds are cleared once: from t
   h.advance(6 * HOUR);
   const later = h.call(h.make().catalog);
   assert.equal(byId(later.upserts, "al-9410086").length, 0);
+});
+
+test("R5-2) a cold chart (no album copy, no artist known): every album chart-now brings arrives with its artist, none is ever sent without", () => {
+  const h = chartHost(false);
+  h.state.chart = range(1, 40);
+  const artistsSeen = new Set<string>();
+  const albums = new Set<string>();
+  const orphans: string[] = [];
+  const stubs: string[] = [];
+  for (let i = 0; i < 24; i++) {
+    h.advance(6 * HOUR);
+    const page = h.call(h.make().catalog);
+    for (const u of page.upserts) if (u.level === "artist") {
+      artistsSeen.add(u.id);
+      if (!(u.art && u.art.length > 0)) stubs.push(u.id);
+    }
+    for (const u of page.upserts) if (u.level === "album" && /^al-20\d\d$/.test(u.id)) {
+      albums.add(u.id);
+      if (!artistsSeen.has(u.parentId || "")) orphans.push(u.id);
+      if (u.leafCount === undefined) stubs.push(u.id);
+    }
+  }
+  assert.deepEqual(orphans, []);
+  assert.deepEqual(stubs, []);
+  assert.equal(albums.size, 40, "every chart album arrived, with its artist");
+  const q = JSON.parse(h.kv.get("kv:album_queue:v1") || '{"v":{"q":[]}}').v.q;
+  assert.equal(q.length, 0);
 });
 
 test("the manifest points Popular albums right now and Top songs at Charting; no plugin field is sorted on", () => {

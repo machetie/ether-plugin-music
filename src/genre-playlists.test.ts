@@ -380,6 +380,9 @@ test("R4) cold KV, 110 distinct member albums with distinct artists: every album
   for (const a of artists) assert.ok(a.art && a.art.length > 0 && ((a.fields as any).genres || []).length > 0, `${a.id} is a full row`);
   const q = JSON.parse(h.kvMap.get("kv:album_queue:v1") || '{"v":{"q":[]}}').v.q;
   assert.equal(q.length, 0, "nothing stays queued");
+  // No stub anywhere: every album, track and artist row carries its full fields.
+  for (const u of responses.flat().filter((x) => x.level === "album")) assert.ok(u.leafCount !== undefined && u.released && ((u.fields as any).genres || []).length > 0, u.id);
+  for (const u of responses.flat().filter((x) => x.level === "track")) assert.ok(u.index !== undefined && u.released, u.id);
   // The artists sent are recorded in one compact key.
   assert.ok(h.kvMap.get("kv:artists_sent:v1")!.length > 0);
   // Playlists were 50 members from the first emission.
@@ -403,4 +406,71 @@ test("R4b) albums with no genres still bring their artist; an artist that cannot
   assert.deepEqual(q.map((e) => e.id).sort(), [...dead].map((a) => a - 4).sort());
   // A cached Deezer artist record is a reason to send the artist, not to skip it: it was read for every artist sent.
   for (const u of responses.flat().filter((x) => x.level === "artist")) assert.ok(((u.fields as any).genres || []).length > 0);
+});
+
+// ---- the output gate ----
+const stubArtist = (id: string): KindItem => ({ id, level: "artist", title: "Bare", fields: { genres: ["Pop"] } } as KindItem);
+const fullArtist = (id: string): KindItem => ({ id, level: "artist", title: "Full", art: [{ url: "https://cdn.test/a.jpg" }], fields: { genres: ["Metal"], popularity: 10 } } as unknown as KindItem);
+const albumOf = (id: string, parentId: string): KindItem => ({ id, level: "album", parentId, title: id, leafCount: 1, fields: { genres: ["Metal"] } } as KindItem);
+const trackOf = (id: string, parentId: string): KindItem => ({ id, level: "track", parentId, title: id, playable: true, index: 1 } as KindItem);
+
+test("gate) an orphan album and its track, a stub artist and a track without its album are dropped; full artists, their albums, tracks and playlists stay", () => {
+  const h = genreHost({ stubs: false });
+  const cat = h.make() as any;
+  const page: KindItem[] = [
+    fullArtist("ar-10"), albumOf("al-1", "ar-10"), trackOf("tr-1", "al-1"),          // complete
+    albumOf("al-2", "ar-20"), trackOf("tr-2", "al-2"),                               // orphan album (its artist is nowhere)
+    stubArtist("ar-30"), albumOf("al-3", "ar-30"), trackOf("tr-3", "al-3"),           // a stub artist is dropped, so its album is an orphan
+    trackOf("tr-4", "al-9"),                                                         // a track without its album
+    { id: "pl-1", level: "playlist", title: "P", members: ["tr-1", "tr-2", "tr-9"] } as KindItem,
+  ];
+  const kept = cat.gateOutput(page) as KindItem[];
+  assert.deepEqual(kept.map((i) => i.id), ["ar-10", "al-1", "tr-1", "pl-1"]);
+  assert.deepEqual((kept[3] as any).members, ["tr-1", "tr-2", "tr-9"], "a playlist keeps its full member list");
+  // The dropped albums wait in the retry queue; the artist was recorded once (pending), not yet as sent.
+  const q = JSON.parse(h.kvMap.get("kv:album_queue:v1")!).v.q.map((e: any) => e.id).sort();
+  assert.deepEqual(q, [2, 3, 9]);
+  assert.ok(!h.kvMap.has("kv:artists_sent:v1"));
+  assert.ok(h.kvMap.has("kv:artists_pending:v1"));
+  // On a second page the artist counts as sent, and then an album of it may travel alone.
+  cat.gateOutput([fullArtist("ar-10")]);
+  const again = cat.gateOutput([albumOf("al-5", "ar-10"), trackOf("tr-5", "al-5")]) as KindItem[];
+  assert.deepEqual(again.map((i) => i.id), ["al-5", "tr-5"]);
+  // A browse page names its requested parent as held.
+  const browse = cat.gateOutput([albumOf("al-6", "ar-77"), trackOf("tr-6", "al-6")], new Set(["ar-77"])) as KindItem[];
+  assert.equal(browse.length, 2);
+});
+
+test("R5-1) stored albums whose artist cannot be read are never sent without it, on a playlist pass or a /browse walk", () => {
+  const h = genreHost({ stubs: false });
+  h.state.tracksPer = 10;
+  h.state.editorial = [777];
+  // Playlist 777: tracks 7770..7779 on albums 7773..7782 by artists 7777..7786; three artists cannot be read.
+  const dead = new Set([7777, 7778, 7779]);
+  h.state.artistFail = dead;
+  const cache = new KVCache(h.env);
+  for (let k = 0; k < 10; k++) {
+    const al = 7773 + k;
+    cache.set(`album_v2:al-${al}`, {
+      id: `al-${al}`, deezerAlbumId: al, artistId: `ar-${al + 4}`, deezerArtistId: al + 4, artistName: `Artist ${al}`, title: `Album ${al}`,
+      releaseDate: "1999-05-05", year: 1999, releaseType: "album", genres: ["Metal"], label: "", fans: 5, durationSec: 200, trackCount: 1, discCount: 1,
+      coverXL: "", coverBig: "", curation: [],
+      tracks: [{ id: `tr-${al - 3}`, deezerTrackId: al - 3, title: "t", disc: 1, trackNumber: 1, durationSec: 200, explicit: false, artistName: `Artist ${al}` }],
+    }, 365 * 86400_000);
+  }
+  const responses = fill(h, 12);
+  assert.deepEqual(orphans(responses), []);
+  const sentAlbums = new Set(responses.flat().filter((u) => u.level === "album").map((u) => u.id));
+  for (const a of dead) assert.ok(!sentAlbums.has(`al-${a - 4}`), `al-${a - 4} is held back`);
+  assert.equal(sentAlbums.size, 7);
+  // A browse walk of the playlist level (non-incremental) obeys the same gate.
+  const walk: KindItem[][] = [];
+  let cursor: string | undefined = "";
+  for (let i = 0; i < 5 && cursor !== undefined; i++) {
+    const page = h.make().browse({ level: "playlist", cursor: cursor || undefined, limit: 200 } as any);
+    walk.push(page.items);
+    cursor = page.nextCursor;
+  }
+  assert.deepEqual(orphans([...responses, ...walk]), []);
+  for (const a of dead) assert.ok(!walk.flat().some((u) => u.id === `al-${a - 4}`));
 });
