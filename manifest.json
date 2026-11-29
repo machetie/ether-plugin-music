@@ -316,6 +316,37 @@
             ],
             "shelves": [
               {
+                "key": "jump-back-in",
+                "label": "Jump back in",
+                "level": "album",
+                "sort": "lastViewed",
+                "direction": "desc",
+                "purpose": "recentContexts"
+              },
+              {
+                "key": "recently-played",
+                "label": "Recently played",
+                "level": "track",
+                "sort": "lastViewed",
+                "direction": "desc",
+                "layout": "tracks"
+              },
+              {
+                "key": "your-artists",
+                "label": "Your artists",
+                "level": "artist",
+                "sort": "lastViewed",
+                "direction": "desc",
+                "filters": [
+                  {
+                    "field": "viewer",
+                    "value": {
+                      "history": true
+                    }
+                  }
+                ]
+              },
+              {
                 "key": "new-releases",
                 "label": "New releases",
                 "level": "album",
@@ -325,20 +356,13 @@
                 "value": "New Release"
               },
               {
-                "key": "popular-playlists",
-                "label": "Popular playlists",
+                "key": "charts",
+                "label": "Charts",
                 "level": "playlist",
-                "sort": "rating",
-                "direction": "desc"
-              },
-              {
-                "key": "popular-charts",
-                "label": "Popular & charts",
-                "level": "album",
                 "sort": "rating",
                 "direction": "desc",
                 "facet": "curation",
-                "value": "Charting"
+                "value": "Chart"
               },
               {
                 "key": "top-songs",
@@ -347,6 +371,15 @@
                 "sort": "rating",
                 "direction": "desc",
                 "layout": "tracks"
+              },
+              {
+                "key": "popular-playlists",
+                "label": "Popular playlists",
+                "level": "playlist",
+                "sort": "rating",
+                "direction": "desc",
+                "facet": "curation",
+                "value": "Editorial Playlist"
               },
               {
                 "key": "trending-artists",
@@ -374,6 +407,15 @@
                 "direction": "desc",
                 "facet": "genres",
                 "value": "Rock"
+              },
+              {
+                "key": "metal-charts",
+                "label": "Metal",
+                "level": "album",
+                "sort": "rating",
+                "direction": "desc",
+                "facet": "genres",
+                "value": "Metal"
               },
               {
                 "key": "hip-hop-charts",
@@ -430,28 +472,19 @@
                 "value": "Classic"
               },
               {
-                "key": "jump-back-in",
-                "label": "Jump back in",
-                "level": "album",
-                "sort": "lastViewed",
-                "direction": "desc",
-                "purpose": "recentContexts"
-              },
-              {
-                "key": "recently-played",
-                "label": "Recently played",
-                "level": "track",
-                "sort": "lastViewed",
-                "direction": "desc",
-                "layout": "tracks"
-              },
-              {
                 "key": "liked-songs",
                 "label": "Liked songs",
                 "level": "track",
                 "sort": "added",
                 "direction": "desc",
-                "filters": [{ "field": "viewer", "value": { "favorite": true } }],
+                "filters": [
+                  {
+                    "field": "viewer",
+                    "value": {
+                      "favorite": true
+                    }
+                  }
+                ],
                 "purpose": "liked"
               }
             ]
