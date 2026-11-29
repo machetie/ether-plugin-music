@@ -77,12 +77,15 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
         let torrentCount = 0;
         let cachedCount = 0;
         try {
+          // Sources that cannot answer a category search are left out, as on every music search.
+          const skipIndexers = resolver.skipIndexersFor(settings.newznabCategories);
           const sr = host.sources.resolve({
             kind: "indexer_search",
             query: "Daft Punk Discovery",
             category: settings.newznabCategories,
             firstResults: true,
             settleMs: 300,
+            ...(skipIndexers.length > 0 ? { skipIndexers } : {}),
             timeoutMs: 2500,
           });
           const cands = Array.isArray(sr?.candidates) ? sr.candidates : [];

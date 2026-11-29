@@ -559,6 +559,46 @@ const INCOMPLETE_MEMO_REUSE_MS = 800;
 /** Delay before an inconclusive album/concert is retried; the tries span UNFINISHED_SEARCH_MAX_MS, enough for a 7 s source. */
 const INCONCLUSIVE_RETRY_MS = 500;
 
+/**
+ * A refused answer pends this long: Ether 0.3.25 refuses most sources of an unattended (queue-time)
+ * search, and only the listener's own play searches them. The host does not poll an unattended call
+ * and bounds a play's wait itself (18 s), so the plugin stores nothing and simply says "not yet".
+ */
+const REFUSED_RETRY_MS = 1000;
+/** Sources that answered a music (or concert) search with category_unsupported, per category string. */
+const NO_CATEGORY_KEY = "src_nocat_v1:";
+const NO_CATEGORY_TTL_MS = 24 * HOUR_MS;
+/** The host's indexer listing (ids, names, kinds), kept briefly: a play does not ask for it on every call. */
+const INDEXER_LISTING_KEY = "idx_list_v1";
+const INDEXER_LISTING_TTL_MS = 5 * 60 * 1000;
+
+/** The host's own anime-only rule (newznab/category_routing.go namedAnimeSource): it never searches one for music. */
+export function isAnimeOnlySourceName(name: string | undefined): boolean {
+  const n = String(name || "").toLowerCase().replace(/[\s\-_.]/g, "");
+  return n.replace(/^prowlarr\//, "").startsWith("animetosho");
+}
+
+/**
+ * Whether the host refused part of an indexer_search: a source reported "skipped" that this plugin
+ * did not leave out itself (skipIndexers ids or names) and that is not paused by its circuit breaker.
+ * Ether 0.3.25 answers an unattended search from cache only ("background check cannot decide this
+ * source") for all but two sources, and for every source after a recent miss on any one. What a
+ * refused source would have found is unknown: the answer is never "nothing exists".
+ */
+export function searchRefused(
+  res: { indexers?: Array<{ indexerId?: string; indexer?: string; status?: string; reason?: string }> } | null | undefined,
+  skipped: string[] = []
+): boolean {
+  if (!res || !Array.isArray(res.indexers)) return false;
+  const ours = new Set(skipped.map((x) => String(x).trim().toLowerCase()).filter(Boolean));
+  return res.indexers.some((st) => {
+    if (st.status !== "skipped" || st.reason === "paused_backoff") return false;
+    const id = String(st.indexerId || "").trim().toLowerCase();
+    const name = String(st.indexer || "").trim().toLowerCase();
+    return !(id && ours.has(id)) && !(name && ours.has(name));
+  });
+}
+
 /** Whether an indexer_search answer is final: every indexer answered or was skipped. */
 export function searchIncomplete(res: { pending?: unknown[]; indexers?: Array<{ status?: string }> } | null | undefined): boolean {
   if (!res) return true;
@@ -2507,8 +2547,10 @@ export class AlbumResolver {
   private fast = false;
   /** The queue-time album job (/ether/job/resolve-album): the host runs its searches as background (unattended) ones. */
   private backgroundJob = false;
-  /** Indexer ids a background search skips, listed once per call (null: not listed yet). */
-  private backgroundSkip: string[] | null = null;
+  /** Indexer ids a search leaves out, per category string, worked out once per call. */
+  private skipByCategory: Record<string, string[]> = {};
+  /** The host refused a search of this call (an unattended search): no answer of it is "nothing exists". */
+  private searchRefused = false;
   /** A search of this call went out with indexers left out: what it finds is no verdict a play may trust. */
   private filteredSearch = false;
   /** A search was refused because the play used its 24: what it would have found is unknown, never a miss. */
@@ -2692,12 +2734,27 @@ export class AlbumResolver {
    * Each later call only reads them (the host answers from what it holds); see missOnAlbum.
    */
   resolve(req: KindResolveRequest): KindResolveResponse {
+    const res = this.resolveCall(req);
+    if (!this.searchRefused || res.sources.length > 0) return res;
+    // The host refused a search of this call (Ether 0.3.25 refuses most sources of an unattended,
+    // queue-time search): whatever this call concluded is no verdict. "Preparing" keeps the host from
+    // remembering "not available"; the listener's own play searches every source. A play record this
+    // call began is dropped, so that play starts afresh.
+    const itemId = String(req.item?.id || "");
+    if (itemId && this.play && this.play.first === this.callAt && !this.play.served) this.cache.delete(playKey(itemId));
+    this.env.log("debug", `resolve: ${itemId} a search was refused by the host (unattended); answering preparing, nothing remembered`);
+    return { pending: true, retryInMs: Math.max(res.pending ? res.retryInMs ?? 0 : 0, REFUSED_RETRY_MS), sources: [] };
+  }
+
+  private resolveCall(req: KindResolveRequest): KindResolveResponse {
     const item = req.item;
     this.play = null;
     this.playItemId = "";
     this.sendMode = "block";
     this.fast = false;
     this.backgroundJob = false;
+    this.skipByCategory = {};
+    this.searchRefused = false;
     this.filteredSearch = false;
     this.searchCapped = false;
     this.blockingOps = 0;
@@ -2908,6 +2965,11 @@ export class AlbumResolver {
     if (!query) return;
     if (this.cache.get<SearchQueryMemo>(searchMemoKey(albumId, query), { fresh: true })) return;
     const res = this.runMemoizedIndexerSearch(albumId, query, this.settings.newznabCategories, KICKOFF_TIMEOUT_MS, true, undefined, "kick");
+    // Refused (an unattended search): not sent as far as the play is concerned; the next call kicks it off again.
+    if (res.refused) {
+      this.mutatePlay((p) => { p.kicked = false; });
+      return;
+    }
     // Said only when it was really sent (not when an answer already in the memo was reused).
     if (res.capped || res.fromCache) return;
     const key = trackQueryKey(albumId, item.id);
@@ -3185,6 +3247,8 @@ export class AlbumResolver {
         waiting = this.pendingTrackQueries(item, albumId).length > 0;
       }
 
+      // The host refused a search (unattended): no verdict; resolve() answers preparing.
+      if (this.searchRefused) return pending(REFUSED_RETRY_MS);
       // The play used its 24 searches: what was refused is unknown, not a miss. Nothing is remembered.
       if (this.searchCapped) return { sources: [], ttlSec: INCOMPLETE_EMPTY_TTL_SEC };
 
@@ -3477,7 +3541,8 @@ export class AlbumResolver {
     this.sendMode = "block";
     this.fast = false;
     this.backgroundJob = true;
-    this.backgroundSkip = null;
+    this.skipByCategory = {};
+    this.searchRefused = false;
     this.filteredSearch = false;
     this.searchCapped = false;
     this.blockingOps = 0;
@@ -3511,28 +3576,76 @@ export class AlbumResolver {
   }
 
   /**
-   * The indexers a background search leaves out. Ether 0.3.25 lets an unattended search reach only the
-   * first two indexers by priority and refuses the rest; Stremio add-ons and plugin sources often hold
-   * those places yet cannot answer an album search, so Usenet was never asked. Only Newznab and Torznab
-   * indexers stay. The ids come from the host's own listing; any failure or an empty or unusable
-   * listing gives no filter (the search goes out as before).
+   * The sources a search in `category` leaves out: those that cannot answer a category search. Ether
+   * 0.3.25 lets an unattended search reach at most two sources and refuses every source after a recent
+   * miss on any one; a source that can only refuse must not take one of those places or record a miss.
+   * Left out: Stremio add-ons (the host never sends them a category search), add-ons that answered a
+   * search in these categories with category_unsupported (learned, kept a day, see noteCategorySupport),
+   * and anime-only sources (the host's own rule: it never searches one for anything else). Newznab and
+   * Torznab indexers and add-ons that answer (SlskSource) always stay. A failed or empty listing gives the
+   * learned add-ons only; a list that would leave out every listed source is not used.
    */
-  private backgroundSkipIndexers(): string[] {
-    if (this.backgroundSkip) return this.backgroundSkip;
-    let skip: string[] = [];
-    try {
-      const res = this.env.sources.resolve({ kind: "indexers" });
-      const list = Array.isArray(res?.indexers) ? res.indexers : [];
-      const keep = (k?: string) => k === "newznab" || k === "torznab";
-      // A listing without a single Newznab/Torznab indexer is not trusted: skipping everything would search nothing.
-      if (list.some((x) => keep(x.kind))) {
-        skip = list.filter((x) => !keep(x.kind) && x.kind && x.indexerId).map((x) => String(x.indexerId));
+  skipIndexersFor(category: string): string[] {
+    const cat = String(category || "");
+    const memo = this.skipByCategory[cat];
+    if (memo) return memo;
+    let listing = this.cache.get<Array<{ indexerId: string; indexer: string; kind: string }>>(INDEXER_LISTING_KEY);
+    if (!Array.isArray(listing)) {
+      listing = [];
+      try {
+        const res = this.env.sources.resolve({ kind: "indexers" });
+        const list = Array.isArray(res?.indexers) ? res.indexers : [];
+        listing = list
+          .filter((x) => x && x.indexerId)
+          .slice(0, 256)
+          .map((x) => ({ indexerId: String(x.indexerId), indexer: String(x.indexer || ""), kind: String(x.kind || "") }));
+        if (listing.length > 0) this.cache.set(INDEXER_LISTING_KEY, listing, INDEXER_LISTING_TTL_MS);
+      } catch (err) {
+        rethrowHostFault(err);
+        this.env.log("debug", `indexers listing failed, searching without the listing's filter: ${String(err).slice(0, 120)}`);
       }
-    } catch (err) {
-      this.env.log("debug", `indexers listing failed, background search unfiltered: ${String(err).slice(0, 120)}`);
     }
-    this.backgroundSkip = skip.slice(0, 256);
-    return this.backgroundSkip;
+    const learned = this.cache.get<Record<string, number>>(NO_CATEGORY_KEY + cat);
+    const noCategory = new Set(learned && typeof learned === "object" && !Array.isArray(learned) ? Object.keys(learned) : []);
+    const keepAlways = (k: string) => k === "newznab" || k === "torznab";
+    const skip: string[] = [];
+    for (const x of listing) {
+      if (x.kind === "stremio" || isAnimeOnlySourceName(x.indexer) || (!keepAlways(x.kind) && noCategory.has(x.indexerId))) skip.push(x.indexerId);
+    }
+    // Learned add-ons the listing did not name (no listing): left out by id.
+    for (const id of noCategory) if (!listing.some((x) => x.indexerId === id)) skip.push(id);
+    const usable = listing.length === 0 || skip.filter((id) => listing!.some((x) => x.indexerId === id)).length < listing.length;
+    this.skipByCategory[cat] = usable ? skip.slice(0, 256) : [];
+    return this.skipByCategory[cat];
+  }
+
+  /**
+   * Learns from an answer which sources cannot answer a search in `category` (error
+   * category_unsupported) and forgets one as soon as it answers such a search.
+   */
+  private noteCategorySupport(category: string, statuses: Array<{ indexerId?: string; status?: string; error?: string }>): void {
+    const key = NO_CATEGORY_KEY + String(category || "");
+    const stored = this.cache.get<Record<string, number>>(key);
+    const map: Record<string, number> = stored && typeof stored === "object" && !Array.isArray(stored) ? { ...stored } : {};
+    const now = this.env.now();
+    let changed = false;
+    for (const st of statuses) {
+      const id = String(st.indexerId || "");
+      if (!id) continue;
+      if (st.error === "category_unsupported") {
+        if (!(now - (map[id] || 0) < HOUR_MS)) {
+          map[id] = now;
+          changed = true;
+        }
+      } else if (st.status === "answered" && map[id]) {
+        delete map[id];
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    for (const id of Object.keys(map)) if (now - map[id] > NO_CATEGORY_TTL_MS) delete map[id];
+    if (Object.keys(map).length === 0) this.cache.delete(key);
+    else this.cache.set(key, map, NO_CATEGORY_TTL_MS);
   }
 
   private runMemoizedIndexerSearch(
@@ -3556,11 +3669,15 @@ export class AlbumResolver {
     ageMs: number;
     /** The play already used its distinct searches: nothing was sent. */
     capped?: boolean;
+    /** The host refused the search (an unattended one) and nothing came back: no answer at all, nothing was kept. */
+    refused?: boolean;
   } {
-    // A filtered (background) search has its own memo: a foreground play never reads or dedups on it.
-    const skipIndexers = this.backgroundJob ? this.backgroundSkipIndexers() : [];
-    if (skipIndexers.length > 0) this.filteredSearch = true;
-    const memoKey = searchMemoKey(entityId, query) + (skipIndexers.length > 0 ? ":bg" : "");
+    // Sources that cannot answer a category search are left out on every route (see skipIndexersFor).
+    const skipIndexers = this.skipIndexersFor(category);
+    // The queue-time job's search has its own memo: a foreground play never reads or dedups on it.
+    const jobMemo = this.backgroundJob && skipIndexers.length > 0;
+    if (jobMemo) this.filteredSearch = true;
+    const memoKey = searchMemoKey(entityId, query) + (jobMemo ? ":bg" : "");
     const memo = this.cache.get<SearchQueryMemo>(memoKey, { fresh: true });
     const nowMs = this.env.now();
     const answerOf = (m: SearchQueryMemo) => ({
@@ -3657,7 +3774,11 @@ export class AlbumResolver {
       // empty (Soulseek offline, an indexer paused). The search goes on as usual with what the
       // others answered; only a miss found meanwhile is remembered briefly (see missTtlMs).
       const degraded = this.sourcesDown((res as { indexers?: Array<{ indexerId?: string; status?: string }> } | null)?.indexers || []);
-      const incomplete = searchIncomplete(res);
+      this.noteCategorySupport(category, res?.indexers || []);
+      // Sources the host refused (an unattended search) are not a miss: the answer is unfinished.
+      const refused = searchRefused(res, skipIndexers);
+      if (refused) this.searchRefused = true;
+      const incomplete = refused || searchIncomplete(res);
       this.notePlaySearch(query, category, !incomplete);
       if (degraded.length > 0) this.env.log("debug", `indexer_search ${entityId} sources down that normally answer: ${degraded.join(", ").slice(0, 120)}`);
       const statusCounts: Record<string, number> = {};
@@ -3671,6 +3792,12 @@ export class AlbumResolver {
         `indexer_search ${entityId} "${query}" returned=${list.length} in ${elapsedMs}ms (timeout ${askTimeout}ms) indexers=${statusText}`
       );
       const ageMs = Math.max(0, this.env.now() - since);
+      if (refused && list.length === 0 && !(staleIncomplete && staleIncomplete.rawCount > 0)) {
+        // Nothing searched, nothing learned: no memo a later (foreground) call would trust or wait on.
+        this.cache.delete(memoKey);
+        this.env.log("debug", `indexer_search ${entityId} "${query}" refused by the host (unattended search): no answer, nothing remembered`);
+        return { candidates: [], rawCount: 0, fromCache: false, errored: false, deferredInFlight: false, elapsedMs, incomplete: true, ageMs, refused: true };
+      }
       if (staleIncomplete && incomplete && list.length <= staleIncomplete.rawCount) {
         // Still incomplete and no richer than before: keep the earlier answer, restart its window.
         this.cache.set<SearchQueryMemo>(memoKey, keepFallback(staleIncomplete), INCOMPLETE_MEMO_TTL_MS);
@@ -3820,6 +3947,11 @@ export class AlbumResolver {
         // Another worker is currently running the same album search; yield briefly without
         // firing a duplicate parallel search or caching a premature negative result.
         return { done: false, verifiedCount: 0, retryInMs: 350, deferred: true };
+      }
+      if (searched.refused && searched.ordered.length === 0) {
+        // The host refused the search (an unattended one reaches few sources): no answer. Nothing is
+        // stored, no query counts as tried and no retry is counted; the listener's play searches for real.
+        return { done: false, verifiedCount: 0, retryInMs: REFUSED_RETRY_MS };
       }
       if (trackQuery && this.searchCapped && searched.rawCount === 0) {
         // The query was never sent (the play's searches are used up): not tried, not a miss.
@@ -4189,6 +4321,8 @@ export class AlbumResolver {
     ageMs?: number;
     /** Candidates the call ran out of time to score: carried to the next search of this album. */
     unscored?: number;
+    /** A query was refused by the host (an unattended search) and nothing was found: no answer. */
+    refused?: boolean;
   } {
     // Indexers match words: punctuation and accents in a name ("AC/DC", "Beyoncé") and tags a
     // release name never carries ("(feat. ...)", "[From ...]") make a query match little or nothing.
@@ -4271,6 +4405,7 @@ export class AlbumResolver {
     let hasWellMatched = false;
     let totalRawFromIndexer = 0;
     let incomplete = false;
+    let refused = false;
     let lastAgeMs = 0;
 
     // A candidate is scored once per search, however often ranking asks: scoring a hundred
@@ -4361,9 +4496,10 @@ export class AlbumResolver {
         }
         break;
       }
-      if (res.capped) {
-        // Never sent: not "found nothing". The answer stays unfinished, nothing negative is stored from it.
+      if (res.capped || res.refused) {
+        // Never sent, or refused by the host: not "found nothing". The answer stays unfinished, nothing negative is stored from it.
         incomplete = true;
+        if (res.refused) refused = true;
         break;
       }
       lastAgeMs = res.ageMs;
@@ -4410,7 +4546,7 @@ export class AlbumResolver {
       }
     }
     if (rawCandidates.length === 0) {
-      return { ordered: [], rawCount: totalRawFromIndexer, deferredInFlight: false, incomplete, ageMs: lastAgeMs };
+      return { ordered: [], rawCount: totalRawFromIndexer, deferredInFlight: false, incomplete, ageMs: lastAgeMs, ...(refused ? { refused } : {}) };
     }
     // The likeliest names are scored first: the album's title words, then the artist's.
     const wordsOf = (t: string) => normalizeTitleKey(t).split(" ").filter((w) => w.length >= 3 && w !== "the" && w !== "and");
@@ -5115,6 +5251,8 @@ export class AlbumResolver {
     rawCount: number;
     deferredInFlight: boolean;
     incomplete?: boolean;
+    /** A query was refused by the host (an unattended search) and nothing was found: no answer. */
+    refused?: boolean;
   } {
     const cleanArtist = concert.artistName.trim();
     const cleanTitle = stripEditionSuffix(concert.title).trim();
@@ -5147,6 +5285,7 @@ export class AlbumResolver {
     let hasWellMatched = false;
     let totalRawFromIndexer = 0;
     let incomplete = false;
+    let refused = false;
 
     const isWellMatched = (cand: SourceCandidate): boolean => {
       if (!isUsenetCandidate(cand) && !cand.cached && !cand.infoHash && !cand.magnet) return false;
@@ -5192,6 +5331,12 @@ export class AlbumResolver {
         }
         break;
       }
+      if (res.refused) {
+        // Refused by the host: not "found nothing"; the answer stays unfinished.
+        incomplete = true;
+        refused = true;
+        break;
+      }
       totalRawFromIndexer += res.rawCount;
       if (res.incomplete) incomplete = true;
       if (res.rawCount === 0) {
@@ -5220,7 +5365,7 @@ export class AlbumResolver {
     }
 
     if (rawCandidates.length === 0) {
-      return { ordered: [], rawCount: totalRawFromIndexer, deferredInFlight: false, incomplete };
+      return { ordered: [], rawCount: totalRawFromIndexer, deferredInFlight: false, incomplete, ...(refused ? { refused } : {}) };
     }
 
     // Batch debrid_check for top 25 video torrent infoHashes sorted by video quality + seeders.
@@ -5337,6 +5482,10 @@ export class AlbumResolver {
       const searched = this.searchAndRankConcertCandidates(concert, excluded, startMs, budgetMs);
       if (searched.deferredInFlight) {
         return { done: false, verifiedCount: 0, retryInMs: 350 };
+      }
+      if (searched.refused && searched.ordered.length === 0) {
+        // Refused by the host (an unattended search): no answer, nothing stored, no retry counted.
+        return { done: false, verifiedCount: 0, retryInMs: REFUSED_RETRY_MS };
       }
       if (searched.incomplete && searched.ordered.length === 0) {
         return this.inconclusive(concertId);

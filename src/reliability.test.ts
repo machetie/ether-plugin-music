@@ -32,12 +32,13 @@ function itemOf(album: CanonicalAlbum): KindItem {
 
 type Handler = (q: SourceQuery) => unknown;
 
-function setup(handler: Handler) {
+function setup(handler: Handler, clock?: { t: number }) {
   const kv = new Map<string, string>();
   const calls: SourceQuery[] = [];
+  const logs: string[] = [];
   const env: HostEnv = {
-    now: () => 1_760_000_000_000,
-    log: () => {},
+    now: () => (clock ? clock.t : 1_760_000_000_000),
+    log: (...a: unknown[]) => { logs.push(a.map(String).join(" ")); },
     kv: {
       get: (k) => kv.get(k) ?? null,
       put: (k, v) => { kv.set(k, v); },
@@ -57,7 +58,7 @@ function setup(handler: Handler) {
     enrichMusicBrainz: false,
   };
   const resolver = new AlbumResolver(env, cache, new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings as never), settings as never);
-  return { resolver, calls, item: itemOf(album) };
+  return { resolver, calls, item: itemOf(album), kv, logs };
 }
 
 const LISTING = {
@@ -71,21 +72,26 @@ const LISTING = {
 };
 const searches = (calls: SourceQuery[]) => calls.filter((c) => c.kind === "indexer_search");
 
-test("fix1: the queue-time album job skips every non-Newznab/Torznab source, ids from the host listing", () => {
+// (refused-incomplete) Every route now leaves out only the sources that cannot answer a category search:
+// Stremio add-ons, add-ons learned to answer category_unsupported, anime-only sources. SlskSource stays.
+test("fix1: the queue-time album job skips Stremio add-ons only (an add-on stays until it reports category_unsupported)", () => {
   const { resolver, calls, item } = setup((q) => (q.kind === "indexers" ? LISTING : { candidates: [] }));
   resolver.runAlbumResolveJob({ item });
   const s = searches(calls);
   assert.ok(s.length > 0);
-  for (const c of s) assert.deepEqual(c.skipIndexers, ["idx-n5o37w", "alldebrid"]);
+  for (const c of s) assert.deepEqual(c.skipIndexers, ["idx-n5o37w"]);
   assert.equal(calls.filter((c) => c.kind === "indexers").length, 1, "listed once per call");
 });
 
-test("fix1: a foreground resolve sends no filter and never lists indexers", () => {
+test("fix1: a foreground resolve sends the same filter; the listing is kept between calls", () => {
   const { resolver, calls, item } = setup((q) => (q.kind === "indexers" ? LISTING : { candidates: [] }));
   resolver.resolve({ item });
   assert.ok(searches(calls).length > 0);
-  assert.equal(calls.filter((c) => c.kind === "indexers").length, 0);
-  for (const c of searches(calls)) assert.equal(c.skipIndexers, undefined);
+  assert.equal(calls.filter((c) => c.kind === "indexers").length, 1);
+  for (const c of searches(calls)) assert.deepEqual(c.skipIndexers, ["idx-n5o37w"]);
+  calls.length = 0;
+  resolver.resolve({ item });
+  assert.equal(calls.filter((c) => c.kind === "indexers").length, 0, "the listing is reused");
 });
 
 test("fix1: a listing that fails, is empty or has no Newznab entry sends the unfiltered search", () => {
@@ -156,15 +162,16 @@ test("fix2: a partial Soulseek release stays first; the Usenet archive is only a
   assert.ok(calls.some((c) => c.kind === "indexer_search" && /Second Song/i.test(String(c.query))), "a song search was sent for track 2");
 });
 
-// ---- fix 1 regression: the job's filtered answer is never a verdict a play trusts ----
+// ---- fix 1 regression: the job's answer is never a verdict a play trusts ----
+// The job's searches have their own memo (":bg"); Soulseek gives the job nothing and answers the play.
 function filteringHost(opts: { usenet: boolean }) {
-  return (q: SourceQuery): unknown => {
+  const phase = { job: true };
+  const host = (q: SourceQuery): unknown => {
     if (q.kind === "indexers") return LISTING;
     if (q.kind === "indexer_search") {
-      const filtered = Array.isArray(q.skipIndexers) && q.skipIndexers.length > 0;
       const cands: unknown[] = [];
       if (opts.usenet) cands.push(RAR);
-      if (!filtered && /Some Album/.test(String(q.query))) cands.push(SLSK); // Soulseek answers only when asked, and only the album query
+      if (!phase.job && /Some Album/.test(String(q.query))) cands.push(SLSK); // Soulseek answers the play only, and only the album query
       return { candidates: cands, indexers: [{ indexerId: "nzb1", status: "answered" }] };
     }
     if (q.kind === "usenet_check") return { candidates: [{ nzbUrl: q.nzbUrl, usenetCheck: { available: true, checked: 3, missing: 0 } }] };
@@ -174,12 +181,15 @@ function filteringHost(opts: { usenet: boolean }) {
     }
     return { candidates: [] };
   };
+  return Object.assign(host, { phase });
 }
 
-test("fix1 regression: job first (Usenet finds nothing, Soulseek skipped), then a play: the play still gets the Soulseek source", () => {
-  const { resolver, item } = setup(filteringHost({ usenet: false }));
+test("fix1 regression: job first (Usenet finds nothing, Soulseek nothing), then a play: the play still gets the Soulseek source", () => {
+  const host = filteringHost({ usenet: false });
+  const { resolver, item } = setup(host);
   let job = resolver.runAlbumResolveJob({ item });
   for (let i = 0; i < 12 && !job.done; i++) job = resolver.runAlbumResolveJob({ item });
+  host.phase.job = false;
   let res = resolver.resolve({ item });
   for (let i = 0; i < 10 && res.pending; i++) res = resolver.resolve({ item });
   const kinds = res.sources.map((s) => (s.release?.candidate?.pluginRelease ? "plugin" : "usenet"));
@@ -194,16 +204,19 @@ test("fix1 regression: a job that found Usenet leaves a record marked filtered a
   assert.ok(res.sources.length >= 1 || res.pending, "a play is answered or told to wait");
 });
 
-test("fix1: a filtered search has its own memo; a foreground search is never answered from it", () => {
-  const { resolver, calls, item } = setup(filteringHost({ usenet: false }));
+test("fix1: the job's search has its own memo; a foreground search is never answered from it", () => {
+  const host = filteringHost({ usenet: false });
+  const { resolver, calls, item } = setup(host);
   resolver.runAlbumResolveJob({ item });
   const filteredSent = searches(calls).filter((c) => c.skipIndexers).length;
   assert.ok(filteredSent > 0);
+  host.phase.job = false;
   calls.length = 0;
   let res = resolver.resolve({ item });
   for (let i = 0; i < 10 && res.pending; i++) res = resolver.resolve({ item });
-  const albumQueries = searches(calls).filter((c) => !c.skipIndexers && /^Some Band Some Album/.test(String(c.query)));
-  assert.ok(albumQueries.length > 0, "the play asked the host for the album itself, unfiltered");
+  const albumQueries = searches(calls).filter((c) => /^Some Band Some Album/.test(String(c.query)));
+  assert.ok(albumQueries.length > 0, "the play asked the host for the album itself");
+  assert.ok(res.sources.some((s) => s.release?.candidate?.pluginRelease), "the play is served the Soulseek source");
 });
 
 // ---- release types: everything the code can emit is declared in the manifest ----
@@ -242,4 +255,129 @@ test("release types: soundtrack, remix and other keep the tribute and live rejec
   assert.equal(isRejectedReleaseForRequest(comp, "Some Album", "album").rejected, true);
   assert.equal(isRejectedReleaseForRequest(comp, "Some Album", "remix").rejected, true);
   assert.equal(isRejectedReleaseForRequest(comp, "Some Album", "soundtrack").rejected, false);
+});
+
+// ---- refused-incomplete: an unattended search Ether 0.3.25 refused is never "nothing exists" ----
+// The live fleet of 2026-11-29: five Prowlarr (Newznab) indexers and SlskSource refused ("skipped",
+// ms 0, no reason), AllDebrid, a Stremio add-on and RuSource answering category_unsupported, and Anime
+// Tosho answering every non-anime search with nothing.
+const LIVE = [
+  ...[1, 2, 3, 4, 5].map((n) => ({ indexerId: `prowlarr-${n}`, indexer: `Prowlarr ${n}`, kind: "newznab" })),
+  { indexerId: "slsk", indexer: "SlskSource", kind: "addon" },
+  { indexerId: "alldebrid", indexer: "AllDebrid", kind: "addon" },
+  { indexerId: "idx-n5o37w", indexer: "Torrentio", kind: "stremio" },
+  { indexerId: "rusource", indexer: "RuSource", kind: "addon" },
+  { indexerId: "animetosho", indexer: "Anime Tosho", kind: "newznab" },
+];
+const NO_CATEGORY = new Set(["alldebrid", "idx-n5o37w", "rusource"]);
+
+function liveHost(state: { attended: boolean; listing: boolean; empty?: boolean }) {
+  return (q: SourceQuery): unknown => {
+    if (q.kind === "indexers") {
+      if (!state.listing) throw new Error("unknown source query kind");
+      return { candidates: [], indexers: LIVE };
+    }
+    if (q.kind === "indexer_search") {
+      const skip = new Set((q.skipIndexers || []).map((x) => x.toLowerCase()));
+      const cands: unknown[] = [];
+      const indexers = LIVE.map((x) => {
+        const base = { indexerId: x.indexerId, indexer: x.indexer };
+        if (skip.has(x.indexerId)) return { ...base, status: "skipped", ms: 0 };
+        if (x.indexerId === "animetosho") return { ...base, status: "answered", ms: 0 };
+        if (NO_CATEGORY.has(x.indexerId)) return { ...base, status: "error", ms: 2, error: "category_unsupported" };
+        if (!state.attended) return { ...base, status: "skipped", ms: 0 };
+        if (!state.empty && /Some Album/.test(String(q.query))) {
+          if (x.indexerId === "prowlarr-1") { cands.push(RAR); return { ...base, status: "answered", results: 1, ms: 300 }; }
+          if (x.indexerId === "slsk") { cands.push(SLSK); return { ...base, status: "answered", results: 1, ms: 4000 }; }
+        }
+        return { ...base, status: "answered", ms: 250 };
+      });
+      return { candidates: cands, indexers };
+    }
+    if (q.kind === "usenet_check") return { candidates: [{ nzbUrl: q.nzbUrl, usenetCheck: { available: true, checked: 3, missing: 0 } }] };
+    if (q.kind === "release_files") {
+      if (q.candidate?.pluginRelease) return { candidates: [{ ...q.candidate, files: slskFiles }] };
+      return { candidates: [{ ...RAR, files: [{ index: 0, path: "01 - First Song.flac", size: 30_000_000 }, { index: 1, path: "02 - Second Song.flac", size: 30_000_000 }] }] };
+    }
+    return { candidates: [] };
+  };
+}
+
+/** Keys of records that would make a later call trust a verdict or skip work. */
+const VERDICT_PREFIXES = ["alb_rel_v20:", "alb_stage_v13:", "trk_q_v2:", "rec_plan_v2:", "sq_v1:", "play_v1:", "search_retry", "served_v1:", "fresh_search_v1:"];
+const verdictKeys = (kv: Map<string, string>) => [...kv.keys()].filter((k) => VERDICT_PREFIXES.some((p) => k.startsWith(p)));
+
+test("refused: the live log (skipped:6,error:3,answered:1, 0 results) answers preparing on every poll and stores nothing", () => {
+  const clock = { t: 1_760_000_000_000 };
+  const state = { attended: false, listing: false };
+  const { resolver, calls, item, kv, logs } = setup(liveHost(state), clock);
+  const before = new Set(verdictKeys(kv));
+  for (let i = 0; i < 60; i++) {
+    const res = resolver.resolve({ item });
+    assert.equal(res.pending, true, `poll ${i}: ${JSON.stringify(res)}`);
+    assert.equal(res.sources.length, 0);
+    assert.ok((res.retryInMs ?? 0) >= 1000, "comes back in a second, not in a tight loop");
+    clock.t += 500;
+  }
+  assert.ok(logs.some((l) => /indexers=skipped:6,error:3,answered:1/.test(l)), "the live answer was reproduced");
+  assert.ok(!logs.some((l) => /every song query was tried/.test(l)), "never 'every song query was tried'");
+  assert.ok(!logs.some((l) => /resolve-album: done/.test(l)), "no album verdict");
+  // The queue-time job on the same refusals: not done, nothing stored either.
+  const job = resolver.runAlbumResolveJob({ item });
+  assert.equal(job.done, false);
+  assert.deepEqual(verdictKeys(kv).filter((k) => !before.has(k)), [], "no record, stage, song-query state, memo, play or retry counter");
+  assert.ok(searches(calls).length > 0);
+});
+
+test("refused: the next foreground call searches for real and serves the source", () => {
+  const clock = { t: 1_760_000_000_000 };
+  const state = { attended: false, listing: true };
+  const { resolver, calls, item } = setup(liveHost(state), clock);
+  for (let i = 0; i < 10; i++) {
+    assert.equal(resolver.resolve({ item }).pending, true);
+    clock.t += 500;
+  }
+  // The refusal learned which add-ons cannot answer: they, the Stremio add-on and Anime Tosho are left out.
+  const last = searches(calls).at(-1)!;
+  assert.deepEqual([...(last.skipIndexers || [])].sort(), ["alldebrid", "animetosho", "idx-n5o37w", "rusource"]);
+  state.attended = true;
+  clock.t += 1000;
+  calls.length = 0;
+  let res = resolver.resolve({ item });
+  for (let i = 0; i < 20 && res.sources.length === 0; i++) {
+    clock.t += 400;
+    res = resolver.resolve({ item });
+  }
+  assert.ok(res.sources.length > 0, `served: ${JSON.stringify(res).slice(0, 200)}`);
+  const album = searches(calls).find((c) => /^Some Band Some Album/.test(String(c.query)));
+  assert.ok(album, "the album query was sent");
+  assert.equal(album!.firstResults, true, "a search, not a cache read");
+  assert.equal(album!.timeoutMs, 900, "sent afresh (a read of a running search would wait 500 ms)");
+  for (const c of searches(calls)) {
+    assert.ok(!(c.skipIndexers || []).includes("slsk"), "SlskSource is never left out");
+    assert.ok(!(c.skipIndexers || []).some((x) => x.startsWith("prowlarr-")), "Newznab is never left out");
+  }
+});
+
+test("refused: a complete empty search (every capable source answered, 0 results) still ends unavailable", () => {
+  const clock = { t: 1_760_000_000_000 };
+  const { resolver, item, kv } = setup(liveHost({ attended: true, listing: true, empty: true }), clock);
+  let res = resolver.resolve({ item });
+  for (let i = 0; i < 120 && res.pending; i++) {
+    clock.t += 500;
+    res = resolver.resolve({ item });
+  }
+  assert.notEqual(res.pending, true, "an answer, not preparing");
+  assert.equal(res.sources.length, 0);
+  assert.ok([...kv.keys()].some((k) => k.startsWith("alb_rel_v20:al-9")), "the album's miss is remembered");
+});
+
+test("refused: searchRefused ignores the plugin's own skipped ids and paused indexers", async () => {
+  const { searchRefused } = await import("./resolver.ts");
+  const res = (st: Array<Record<string, string>>) => ({ indexers: st });
+  assert.equal(searchRefused(res([{ indexerId: "a", status: "skipped" }]), []), true);
+  assert.equal(searchRefused(res([{ indexerId: "a", status: "skipped" }]), ["A"]), false);
+  assert.equal(searchRefused(res([{ indexerId: "x", indexer: "Torrentio", status: "skipped" }]), ["torrentio"]), false);
+  assert.equal(searchRefused(res([{ indexerId: "a", status: "skipped", reason: "paused_backoff" }]), []), false);
+  assert.equal(searchRefused(res([{ indexerId: "a", status: "answered" }, { indexerId: "b", status: "error", error: "category_unsupported" }]), []), false);
 });
