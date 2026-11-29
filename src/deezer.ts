@@ -567,6 +567,12 @@ export class DeezerClient {
     }
   }
 
+  /** The stored answer getChartPlaylistsEx would serve (fresh only), or null. Never touches the network. */
+  peekChartPlaylists(genreId = 0, limit = 10): Array<Omit<DeezerPlaylist, "tracks">> | null {
+    const v = this.cache.get<{ data?: Array<Omit<DeezerPlaylist, "tracks">> }>(`dz:chart:${genreId}:playlists:${limit}`);
+    return v && Array.isArray(v.data) ? v.data : null;
+  }
+
   /** How many Deezer calls fit in the rate window right now (0 while cooling down). */
   freeRateSlots(): number {
     return this.cache.freeRateSlots(RATE_BUCKET, 38, 5000);

@@ -1066,24 +1066,20 @@ test("related: similar artists and a radio continuation that brings its albums",
   assert.ok(cont.items.some((i) => i.id === "tr-3135554" && i.playable));
 });
 
-test("playlist level: an editorial playlist with its members and the albums and artists they need", () => {
+test("playlist level (I3): an editorial playlist with its ordered member ids and no member item", () => {
   const { env } = makeMockCatalogHost();
   const handle = createHandler(env);
-  // Discovery is canonical in the cache once its album has been read.
+  // Discovery is canonical in the cache once its album has been read: it is still not sent with the playlist.
   handle({ method: "POST", path: "/ether/v1/kinds/music/browse", body: { level: "track", parentId: "al-302127", limit: 50 } });
   const res = handle({ method: "POST", path: "/ether/v1/kinds/music/browse", body: { level: "playlist", limit: 200 } });
   assert.equal(res.status, 200);
   const items = (res.body as { items: KindItem[] }).items;
-  const playlist = items[items.length - 1] as KindItem & { members: string[] };
+  assert.equal(items.length, 1);
+  const playlist = items[0] as KindItem & { members: string[] };
   assert.equal(playlist.level, "playlist");
   assert.equal(playlist.id, "pl-3155776842");
   assert.equal(playlist.parentId, undefined);
   assert.deepEqual(playlist.members, ["tr-3135554", "tr-501"]);
-  // Parents come before what they parent; the unknown album is described by the playlist.
-  const at = (id: string) => items.findIndex((i) => i.id === id);
-  assert.ok(at("ar-9001") >= 0 && at("ar-9001") < at("al-7001") && at("al-7001") < at("tr-501"));
-  assert.ok(at("al-302127") >= 0 && at("al-302127") < at("tr-3135554"));
-  assert.equal(items.find((i) => i.id === "tr-501")?.playable, true);
 });
 
 test("changes brings in chart playlists once per bucket, even mid-bucket after an upgrade", () => {
@@ -1096,7 +1092,8 @@ test("changes brings in chart playlists once per bucket, even mid-bucket after a
   const playlist = ups.find((i) => i.id === "pl-3155776842") as KindItem & { members: string[] };
   assert.ok(playlist && playlist.level === "playlist");
   assert.deepEqual(playlist.members, ["tr-3135554", "tr-501"]);
-  assert.ok(ups.findIndex((i) => i.id === "tr-501") < ups.findIndex((i) => i.id === "pl-3155776842"));
+  // I3: the members travel as ids only.
+  assert.ok(!ups.some((i) => i.id === "tr-501" || i.id === "tr-3135554"));
   const again = handle({ method: "POST", path: "/ether/v1/kinds/music/changes", body: { since: bucket } });
   assert.ok(!(again.body as { upserts: KindItem[] }).upserts.some((i) => i.level === "playlist"));
 });
