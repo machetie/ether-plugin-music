@@ -239,9 +239,13 @@ const HYDRATE_SENDS = 2;
 const HYDRATE_BUDGET_MS = 6_000;
 /** One /changes call aims to end within this long (the host's limit is 30 s). */
 const CALL_TARGET_MS = 20_000;
+/** No network read starts after this long into a /changes call. */
+const READ_DEADLINE_MS = 18_000;
 /** Artists sent in full by this plugin from the queue or the chart (so none is sent twice): number[]. */
 const ARTISTS_SENT_KEY = "kv:artists_sent:v1";
 const ARTISTS_SENT_MAX = 20_000;
+/** Artists sent in full once (not yet on a second page): the same compact form. */
+const ARTISTS_PENDING_KEY = "kv:artists_pending:v1";
 /** Artist reads per /changes call (cached or not), and the entry age after which a queued album that never got its artist is dropped. */
 const HYDRATE_MAX_ARTIST_READS = 24;
 const ALBUM_QUEUE_MAX_AGE_MS = 14 * DAY_MS;
@@ -1673,7 +1677,9 @@ export class MusicCatalog {
    */
   browse(req: KindBrowseRequest): KindPage {
     const page = this.browseRaw(req);
-    return { ...page, items: this.hideUnreleased(page.items) };
+    // The requested parent is held by the host (it asked for its children); everything else must bring its parent.
+    const held = new Set<string>(req.parentId ? [String(req.parentId)] : []);
+    return { ...page, items: this.gateOutput(this.hideUnreleased(page.items), held) };
   }
 
   private browseRaw(req: KindBrowseRequest): KindPage {
@@ -1991,6 +1997,16 @@ export class MusicCatalog {
     // The initial probe only records the baseline cursor: no work, no delete send.
     if (!since) return this.changesRaw(since);
     const callStartMs = this.env.now();
+    // One deadline for the whole call: no Deezer or MusicBrainz read starts after READ_DEADLINE_MS.
+    this.cache.setDeadline(callStartMs + READ_DEADLINE_MS);
+    try {
+      return this.changesGated(since, callStartMs);
+    } finally {
+      this.cache.setDeadline(0);
+    }
+  }
+
+  private changesGated(since: string, callStartMs: number): KindChangePage {
     this.mergeUnreleasedSeed();
     this.genreMemo = null;
     this.artistReads = 0;
@@ -2006,7 +2022,8 @@ export class MusicCatalog {
     }
     const deletes = [...(page.deletes || [])];
     for (const id of this.heldDeletes(ids)) if (!deletes.includes(id)) deletes.push(id);
-    return { ...page, upserts, deletes };
+    // The one output gate: no album, track or artist leaves without its parent (see gateOutput).
+    return { ...page, upserts: this.gateOutput(upserts), deletes };
   }
 
   /**
@@ -2268,6 +2285,83 @@ export class MusicCatalog {
     for (const it of this.sweepNewReleaseDrift(sweepLeft, seed.artists)) pushItem(it);
 
     return { upserts, deletes: removed, nextCursor, complete: true };
+  }
+
+  /**
+   * The output gate, applied to every /changes page and every /browse page right before it is returned (the same
+   * pattern as the hide-unreleased choke point). The host replaces whole rows and tolerates a missing parent, so an
+   * orphan would stay one: nothing leaves unless its parent does too.
+   * - artist: only with full fields (a portrait or a fan count: a bare stub has neither); the artists of a page are
+   *   recorded in kv:artists_sent:v1 once they were sent on two pages (a lost response must not record an artist
+   *   that never arrived; kv:artists_pending:v1 holds the ones sent once);
+   * - album: only if its parent artist is in the same page, recorded as sent, or named by the caller as held (the
+   *   parent of a /browse request); else it and its tracks are dropped and the album is queued for the retry queue,
+   *   which sends it with its artist;
+   * - track: only with its album in the same page (or the held parent of a /browse request);
+   * - playlists, concerts and everything else: kept (playlists always with their full member list); deletes untouched.
+   * `held`: ids the host is known to hold (the requested parent of a browse page).
+   */
+  gateOutput(items: KindItem[], held: Set<string> = new Set()): KindItem[] {
+    if (!Array.isArray(items) || items.length === 0 || testHooks.playlistStubs) return items;
+    const fullArtist = (a: KindItem) => (Array.isArray(a.art) && a.art.length > 0) || Number((a.fields as Record<string, unknown> | undefined)?.popularity || 0) > 0;
+    const sent = this.artistsSent();
+    const inPage = new Set<string>();
+    for (const it of items) if (it?.level === "artist" && it.id && fullArtist(it)) inPage.add(it.id);
+    const albumsKept = new Set<string>();
+    const queue: number[] = [];
+    const out: KindItem[] = [];
+    for (const it of items) {
+      if (!it) continue;
+      if (it.level === "artist") {
+        if (inPage.has(it.id)) out.push(it);
+        continue;
+      }
+      if (it.level === "album") {
+        const parent = it.parentId || "";
+        const parentNum = parseNumericId(parent, "ar-");
+        if (inPage.has(parent) || held.has(parent) || (parentNum !== null && sent.has(parentNum))) {
+          albumsKept.add(it.id);
+          out.push(it);
+        } else {
+          const n = parseNumericId(it.id, "al-");
+          if (n) queue.push(n);
+        }
+        continue;
+      }
+      if (it.level === "track") {
+        const parent = it.parentId || "";
+        if (albumsKept.has(parent) || held.has(parent)) out.push(it);
+        else {
+          const n = parseNumericId(parent, "al-");
+          if (n) queue.push(n);
+        }
+        continue;
+      }
+      out.push(it);
+    }
+    if (queue.length > 0) this.queueAlbums(Array.from(new Set(queue)), 1);
+    if (inPage.size > 0) {
+      const pendingRaw = this.cache.get<string>(ARTISTS_PENDING_KEY, { fresh: true });
+      const pending = new Set<number>();
+      if (typeof pendingRaw === "string") for (const t of pendingRaw.split(",")) { const n = parseInt(t, 36); if (n > 0) pending.add(n); }
+      let sentChanged = false;
+      let pendingChanged = false;
+      for (const id of inPage) {
+        const n = parseNumericId(id, "ar-");
+        if (!n || sent.has(n)) continue;
+        if (pending.has(n)) {
+          sent.add(n);
+          pending.delete(n);
+          sentChanged = pendingChanged = true;
+        } else {
+          pending.add(n);
+          pendingChanged = true;
+        }
+      }
+      if (sentChanged) this.saveArtistsSent(sent);
+      if (pendingChanged) this.cache.set(ARTISTS_PENDING_KEY, Array.from(pending).slice(-2_000).map((n) => n.toString(36)).join(","), 3650 * DAY_MS);
+    }
+    return out;
   }
 
   /** What is left of one call's CALL_TARGET_MS for a step that may still start one network read of up to `overshoot` ms: at most `limit`, at least `floor`. */
@@ -3710,12 +3804,12 @@ export class MusicCatalog {
    * genres (the way an artist expansion fills them; none known gives the same default every full artist row had).
    * Null when the record cannot be had in this call's read budget, so the caller keeps the album queued.
    */
-  private fullArtistItem(album: CanonicalAlbum, artistId: number): KindItem | null {
+  private fullArtistItem(album: CanonicalAlbum, artistId: number, timeoutMs = 2_000): KindItem | null {
     const curated = this.getCuratedSeed(false).artists.find((a) => a.deezerId === artistId);
     if (curated) return this.buildArtistItem(curated);
     if (this.artistReads >= HYDRATE_MAX_ARTIST_READS || this.dz.freeRateSlots() < CHART_REFRESH_MIN_SLOTS) return null;
     this.artistReads++;
-    const a = this.dz.getArtist(artistId);
+    const a = this.dz.getArtist(artistId, timeoutMs);
     if (!a || !a.name) return null;
     const { year, unixSec } = parseReleaseDate(album.releaseDate);
     return this.buildArtistItem({
@@ -3784,7 +3878,9 @@ export class MusicCatalog {
       // The parent: sent in an earlier response, or sent now (with both sends of this album).
       let artist: KindItem | null = null;
       if (!known.has(artistNum) && !sentNow.has(artistNum)) {
-        artist = this.fullArtistItem(album, artistNum);
+        // A read starts only while its own timeout still fits in this step's budget.
+        if (this.env.now() - startMs >= budgetMs - 2_500) continue;
+        artist = this.fullArtistItem(album, artistNum, Math.max(500, Math.min(2_000, budgetMs - (this.env.now() - startMs) - 500)));
         if (!artist) continue;
         push(artist);
         sentNow.add(artistNum);

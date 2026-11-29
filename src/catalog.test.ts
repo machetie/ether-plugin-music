@@ -13,6 +13,7 @@ import {
   testHooks,
   type StubBackfillEntry,
 } from "./catalog.ts";
+import { markArtistsSent } from "./test-artists.ts";
 import { KVCache } from "./kv.ts";
 import { DeezerClient } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
@@ -570,6 +571,7 @@ test("manifest declares author, license, least-privilege sources='search', and o
 
 test("stub backfill: search records stub artists/albums in bounded KV queue and same-bucket changes drains them without scanning", () => {
   const kvMap = new Map<string, string>();
+  markArtistsSent(kvMap, [901, 902]);
   const now = Date.UTC(2026, 10, 22, 12, 0, 0);
   let httpCalls = 0;
 
@@ -1486,6 +1488,7 @@ test("defect 6: pages are followed and a listing within one track of the stated 
 // ---- "New Release" never goes to an album that is not out yet ----
 function releaseCatalog(releaseDate: string, recordType = "album", offline = false) {
   const kv = new Map<string, string>();
+  markArtistsSent(kv, [1, 2, 55, 900, ...Array.from({ length: 200 }, (_, k) => k + 100)]);
   let now = Date.UTC(2026, 10, 29, 12, 0, 0);
   const env: HostEnv = {
     now: () => now,

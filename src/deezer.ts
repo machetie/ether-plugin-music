@@ -215,8 +215,11 @@ export class DeezerClient {
       return stale !== null ? { value: stale, outcome: "stale" } : { value: null, outcome: "failed" };
     };
 
+    // No read starts once the call's deadline has passed (a stored copy serves, if there is one).
+    if (this.cache.pastDeadline()) return failed();
     const startMs = this.env.now();
     for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0 && this.cache.pastDeadline()) return failed();
       // Respect Deezer's 50 req / 5s public rate limit (stay safely under at 38 / 5s).
       if (!this.cache.tryAcquireRateSlot(RATE_BUCKET, 38, 5000)) {
         const res = failed();
@@ -313,6 +316,7 @@ export class DeezerClient {
   prefetch(specs: DeezerSpec[]): number {
     const many = this.env.http.fetchMany;
     if (typeof many !== "function") return -1;
+    if (this.cache.pastDeadline()) return 0;
     const todo: DeezerSpec[] = [];
     const seen = new Set<string>();
     for (const sp of specs) {
