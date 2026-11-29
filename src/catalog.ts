@@ -2320,8 +2320,8 @@ export class MusicCatalog {
     // Charts always get a slice of the call: without the floor a slow curated refresh (cold
     // caches expire together) would leave them no time, bucket after bucket.
     this.refreshPlaylists(bucket, Math.min(Math.max(20_000 - (this.env.now() - startMs), 6_000), this.deadlineAt - this.env.now()), pushItem);
-    this.sendStaged(bucket, FILL_BUDGET_MS, pushItem);
     this.recordArtlessArtists(upserts);
+    this.sendStaged(bucket, FILL_BUDGET_MS, pushItem);
     // Drain any queued stub artists/albums from prior search()/expand() calls within remaining budget (no read after the deadline).
     const remainingBudget = Math.min(26_000 - (this.env.now() - startMs), this.deadlineAt - this.env.now());
     for (const bf of this.drainStubBackfill(remainingBudget)) {
@@ -4004,10 +4004,12 @@ export class MusicCatalog {
       if (row === undefined) continue;
       const albumNum = parseNumericId(albumId, "al-");
       const want = Boolean(rec.albums[albumId]);
-      if (row === null) {
-        // Not held: nothing to clear; a chart album is created by the fill queue (built from the record, so tagged).
+      if (row === null || MusicCatalog.tracklessRow(row)) {
+        // Not held, or a held summary (a re-send from the copy would make it look full without its tracks): the fill
+        // queue creates or completes it with all its tracks, built from the record, so tagged. Handed over on every
+        // call until the host shows it (the fill skips what it cannot fill). Nothing to clear on either.
         if (want && albumNum) this.chartFill.push({ a: albumNum, t: x.on.map((id) => parseNumericId(id, "tr-")).filter((n): n is number => Boolean(n)) });
-        markDone(albumId, x);
+        else markDone(albumId, x);
         continue;
       }
       const missingOn = x.on.filter((id) => lookup.row(id) === null);
@@ -4119,9 +4121,11 @@ export class MusicCatalog {
     for (const [key, pl] of Object.entries(state.pl)) if (!pl || nowMs - (pl.at || 0) > FILL_PLAYLIST_TTL_MS) delete state.pl[key];
     // Chart albums the host lacks (from the chart tags): first in line, with their chart tracks.
     for (const c of this.chartFill) {
+      const t = c.t.filter((n) => !state.skip[String(n)]);
+      if (t.length === 0) continue;
       const e = (state.al[String(c.a)] ||= { p: 0, t: [], since: nowMs });
       e.p = 0;
-      for (const t of c.t) if (!e.t.includes(t)) e.t.push(t);
+      for (const n of t) if (!e.t.includes(n)) e.t.push(n);
     }
     for (const [t, at] of Object.entries(state.skip)) if (nowMs - at > FILL_GIVE_UP_MS) delete state.skip[t];
     const save = () => {

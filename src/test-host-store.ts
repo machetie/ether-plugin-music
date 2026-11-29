@@ -23,7 +23,7 @@ export interface StoreRow {
 export class FakeHostStore {
   rows = new Map<string, StoreRow>();
   /** `carrier`: an album re-sent in a response that changes the "Charting" tag of one of its stored tracks. */
-  overwrites: Array<{ id: string; level: string; before: StoreRow; after: KindItem; carrier?: boolean }> = [];
+  overwrites: Array<{ id: string; level: string; before: StoreRow; after: KindItem; carrier?: boolean; tracksInPage: number }> = [];
   calls = 0;
   latencyMs = 0;
   failWith: Error | null = null;
@@ -72,13 +72,15 @@ export class FakeHostStore {
   apply(page: { upserts?: KindItem[]; deletes?: string[] }): void {
     const charting = (f?: Record<string, unknown>) => Array.isArray(f?.curation) && (f!.curation as string[]).includes("Charting");
     const carriers = new Set<string>();
+    const tracksOf = new Map<string, number>();
+    for (const it of page.upserts || []) if (it.level === "track" && it.parentId) tracksOf.set(it.parentId, (tracksOf.get(it.parentId) || 0) + 1);
     for (const it of page.upserts || []) {
       const prev = this.rows.get(it.id);
       if (it.level === "track" && prev && it.parentId && charting(prev.fields) !== charting(it.fields)) carriers.add(it.parentId);
     }
     for (const it of page.upserts || []) {
       const prev = this.rows.get(it.id);
-      if (prev && (it.level === "artist" || it.level === "album")) this.overwrites.push({ id: it.id, level: it.level, before: prev, after: it, ...(carriers.has(it.id) ? { carrier: true } : {}) });
+      if (prev && (it.level === "artist" || it.level === "album")) this.overwrites.push({ id: it.id, level: it.level, before: prev, after: it, tracksInPage: tracksOf.get(it.id) || 0, ...(carriers.has(it.id) ? { carrier: true } : {}) });
       this.put({
         id: it.id,
         level: it.level,

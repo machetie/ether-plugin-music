@@ -34,7 +34,20 @@ export function fillWorld() {
 
 export type FillWorld = ReturnType<typeof fillWorld>;
 
-export function fillHost(world: FillWorld, opts: { deezerMs?: number; hostMs?: number; noKinds?: boolean; fetchMany?: boolean } = {}) {
+/** A curated seed artist for the harness (the pre-existing seed refresh then runs in new-bucket calls). */
+export function seedArtist(deezerId: number, chartAlbumIds: number[] = []) {
+  return {
+    deezerId, name: `Seed ${deezerId}`, pictureXL: "https://cdn.test/s.jpg", pictureBig: "", fans: 5000, nbAlbum: 3, genres: ["Rock"], curation: ["Trending"],
+    chartAlbumIds, newReleaseAlbumIds: [], classic: false, era: "2000s", chartBonus: 0.3, latestReleaseSec: 0, latestYear: 0,
+  };
+}
+
+/**
+ * `hostCursor`: send back the stored response's cursor as the host does (the first call of each 6 h bucket then
+ * takes the new-bucket branch with the seed refresh); otherwise every call names the current bucket.
+ * `seed`: the curated seed artists (default none).
+ */
+export function fillHost(world: FillWorld, opts: { deezerMs?: number; hostMs?: number; noKinds?: boolean; fetchMany?: boolean; hostCursor?: boolean; seed?: ReturnType<typeof seedArtist>[] } = {}) {
   const kvMap = new Map<string, string>();
   kvMap.set("kv:unreleased_seeded:v1", JSON.stringify({ v: 1, exp: Number.MAX_SAFE_INTEGER }));
   // Start at the beginning of a 6 h bucket.
@@ -122,32 +135,36 @@ export function fillHost(world: FillWorld, opts: { deezerMs?: number; hostMs?: n
   const make = () => {
     const cache = new KVCache(env);
     const catalog = new MusicCatalog(env, cache, new DeezerClient(env, cache, true), new MusicBrainzClient(env, cache), { ...readSettings(env, {}), chartCountries: "none" });
-    (catalog as any).getCuratedSeed = () => ({ builtAt: 0, bucket: "x", artists: [] });
+    const artists = opts.seed || [];
+    (catalog as any).getCuratedSeed = () => ({ builtAt: 0, bucket: "x", artists: artists.map((a) => ({ ...a, chartAlbumIds: [...a.chartAlbumIds] })) });
     return catalog;
   };
   const bucket = () => `v6-${Math.floor(now / (6 * 3600_000))}`;
   let seq = "";
+  // The cursor the host holds: the last stored response's (initially one of the previous bucket).
+  let stored = `v6-${Math.floor(now / (6 * 3600_000)) - 1}.0`;
   const responses: KindChangePage[] = [];
   /** One /changes call. `lost`: the host never stores the response (its cursor stays). Returns the page and the call's duration. */
   const call = (o: { lost?: boolean } = {}) => {
     const t0 = now;
     callStart = now;
     readStarts.length = 0;
-    const res = make().changes(`${bucket()}${seq}`);
+    const res = make().changes(opts.hostCursor ? stored : `${bucket()}${seq}`);
     const ms = now - t0;
     responses.push(res);
     if (!o.lost) {
       store.apply(res);
       seq = res.nextCursor.slice(res.nextCursor.indexOf("."));
+      stored = res.nextCursor;
     }
     return { res, ms, lastReadStart: readStarts.length ? Math.max(...readStarts) : 0 };
   };
   /** n calls, 15 minutes apart. */
-  const run = (n: number, o: { lost?: (i: number) => boolean } = {}) => {
+  const run = (n: number, o: { lost?: (i: number) => boolean; spacingMs?: number } = {}) => {
     const out: Array<{ res: KindChangePage; ms: number; lastReadStart: number }> = [];
     for (let i = 0; i < n; i++) {
       out.push(call({ lost: o.lost?.(i) }));
-      now += 15 * 60_000;
+      now += o.spacingMs ?? 15 * 60_000;
     }
     return out;
   };
@@ -155,9 +172,11 @@ export function fillHost(world: FillWorld, opts: { deezerMs?: number; hostMs?: n
 }
 
 /** Upserts of an artist or album id the store already held (from FakeHostStore), minus the allowed exceptions. */
-export function forbiddenOverwrites(store: FakeHostStore): Array<{ id: string; why: string }> {
+export function forbiddenOverwrites(store: FakeHostStore, preExisting: Set<string> = new Set()): Array<{ id: string; why: string }> {
   const out: Array<{ id: string; why: string }> = [];
   for (const o of store.overwrites) {
+    // Rows the pre-existing senders own (the curated seed refresh re-sends its artists and albums every bucket, as .32 does).
+    if (preExisting.has(o.id)) continue;
     if (o.level === "artist") {
       out.push({ id: o.id, why: "artist overwritten" });
       continue;
@@ -169,6 +188,7 @@ export function forbiddenOverwrites(store: FakeHostStore): Array<{ id: string; w
     const tagOnly = (curBefore !== curAfter && (curBefore.includes("Charting") || curAfter.includes("Charting"))) || Boolean(o.carrier);
     if (wasTrackless) {
       if (!(Number(o.after.leafCount) > 0)) out.push({ id: o.id, why: "summary replaced by a summary" });
+      else if (o.tracksInPage !== Number(o.after.leafCount)) out.push({ id: o.id, why: `summary replaced by a full-looking row with ${o.tracksInPage}/${o.after.leafCount} tracks` });
       if (o.after.parentId !== o.before.parentId) out.push({ id: o.id, why: `summary moved ${o.before.parentId} -> ${o.after.parentId}` });
       continue;
     }

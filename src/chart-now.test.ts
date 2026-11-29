@@ -166,3 +166,28 @@ test("output check on chart rows: a tag re-send never moves an album or sends a 
   assert.ok(sent.length >= 1 && sent.every((u) => u.parentId === "ar-999"));
   assert.deepEqual(forbiddenOverwrites(h.store), []);
 });
+
+test("a held summary on the chart is never re-sent by the tags (it would look full without tracks); the fill sends it whole, tagged", () => {
+  const w = chartWorld(10);
+  const h = fillHost(w);
+  heldEverything(h);
+  // al-601 is held as a summary from an artist expansion, the plugin has a full copy, and it is on the chart.
+  h.store.put({ id: "al-601", level: "album", parentId: "ar-61", hints: { hydrated: false }, fields: { curation: [] } });
+  h.store.rows.delete("tr-6010");
+  h.store.rows.delete("tr-6011");
+  const cat = h.make() as any;
+  cat.fillQueue = () => {}; // the fill gets no time in this call
+  const res = cat.changes(`v6-${Math.floor(h.now() / (6 * 3600_000))}`);
+  h.store.apply(res);
+  assert.ok(!res.upserts.some((u: KindItem) => u.id === "al-601"), "not re-sent by the tags");
+  assert.equal(MusicCatalogTrackless(h.store.rows.get("al-601")), true, "still a summary");
+  h.advance(15 * 60_000);
+  h.run(2);
+  const row = h.store.rows.get("al-601")!;
+  assert.equal(row.leafCount, 2);
+  assert.ok(h.store.rows.has("tr-6010") && h.store.rows.has("tr-6011"));
+  assert.ok(curation(row).includes("Charting"));
+  assert.deepEqual(forbiddenOverwrites(h.store), []);
+});
+
+const MusicCatalogTrackless = (r: { hints?: Record<string, unknown>; leafCount?: number } | undefined) => Boolean(r) && (r!.hints?.hydrated === false || !(Number(r!.leafCount) > 0));

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { KindItem } from "./types.ts";
-import { fillWorld, fillHost, forbiddenOverwrites, upsertsOf, byLevel } from "./test-fill-host.ts";
+import { fillWorld, fillHost, forbiddenOverwrites, upsertsOf, byLevel, seedArtist } from "./test-fill-host.ts";
 
 const METAL = 464;
 
@@ -158,12 +158,21 @@ test("I4: with every Deezer and host answer taking 2 s, a /changes call ends wit
   w.editorial = lists.slice(0, 10);
   w.genreLists[METAL] = lists.slice(10, 18);
   w.genreLists[132] = lists.slice(18, 26);
-  for (const opts of [{ deezerMs: 2_000, hostMs: 2_000 }, { deezerMs: 2_000, hostMs: 0 }, { deezerMs: 2_000, hostMs: 0, fetchMany: true }]) {
+  // The new-bucket branch too (the host's own cursor, a curated seed of 20 artists with 2 albums each, and the chart).
+  const seed = Array.from({ length: 20 }, (_, i) => seedArtist(30 + i, [300 + i, 320 + i]));
+  w.chart = Array.from({ length: 20 }, (_, i) => 3000 + i * 10);
+  const variants = [
+    { deezerMs: 2_000, hostMs: 2_000 }, { deezerMs: 2_000, hostMs: 0 }, { deezerMs: 2_000, hostMs: 0, fetchMany: true },
+    { deezerMs: 2_000, hostMs: 0, hostCursor: true, seed }, { deezerMs: 2_000, hostMs: 2_000, hostCursor: true, seed }, { deezerMs: 2_000, hostMs: 0, fetchMany: true, hostCursor: true, seed },
+  ];
+  for (const opts of variants) {
     const h = fillHost(w, opts);
-    const calls = h.run(8);
+    // 6 h apart: every call is the first of its bucket (seed refresh, chart read, playlist pass).
+    const calls = opts.hostCursor ? h.run(6, { spacingMs: 6 * 3600_000 }) : h.run(8);
     for (const c of calls) {
-      assert.ok(c.ms <= 22_000, `${JSON.stringify(opts)}: call took ${c.ms} ms`);
-      assert.ok(c.lastReadStart < 18_000, `${JSON.stringify(opts)}: a read started at ${c.lastReadStart} ms`);
+      const name = JSON.stringify({ ...opts, seed: undefined });
+      assert.ok(c.ms <= 22_000, `${name}: call took ${c.ms} ms`);
+      assert.ok(c.lastReadStart < 18_000, `${name}: a read started at ${c.lastReadStart} ms`);
     }
     if (!opts.hostMs) assert.ok([...h.store.rows.keys()].some((k) => k.startsWith("al-3")), "it still makes progress");
   }
