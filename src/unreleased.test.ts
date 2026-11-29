@@ -19,12 +19,16 @@ function harness(http: Http = offline, opts: { seeded?: boolean } = {}) {
   const kv = new Map<string, string>();
   if (opts.seeded !== false) kv.set("kv:unreleased_seeded:v1", SEEDED);
   let now = NOW;
+  const failPut = new Set<string>();
   const env: HostEnv = {
     now: () => now,
     log: () => {},
     kv: {
       get: (k) => kv.get(k) ?? null,
-      put: (k, v) => { kv.set(k, v); },
+      put: (k, v) => {
+        if (failPut.has(k)) throw new Error('__ETHER_FAULT__{"code":"quota_exceeded","message":"plugins: storage quota exceeded"}');
+        kv.set(k, v);
+      },
       delete: (k) => { kv.delete(k); },
       list: (p = "") => [...kv.keys()].filter((k) => k.startsWith(p)),
     },
@@ -44,7 +48,7 @@ function harness(http: Http = offline, opts: { seeded?: boolean } = {}) {
   }) as any;
   catalog.getCuratedSeed = () => seedOf();
   const held = () => cache.get<Record<string, any>>("kv:unreleased_held:v1") || {};
-  return { catalog, cache, kv, env, held, seedOf, setNow: (ms: number) => { now = ms; } };
+  return { catalog, cache, kv, env, held, failPut, seedOf, setNow: (ms: number) => { now = ms; } };
 }
 
 const stored = (id: number, releaseDate: string, curation: string[] = [], artistId = 1, title = `T${id}`) => ({
@@ -351,7 +355,7 @@ test("twin rule: a held album with the same parent, title key and date as a stor
   put(h, stored(11, "2026-12-18", [], 1, "Twin Album (Deluxe Edition)"));
   h.cache.set("kv:unreleased_held:v1", {
     "al-11": { releaseSec: sec(2026, 12, 18), parentId: "ar-1", title: "Twin Album (Deluxe Edition)" },
-    "al-12": { releaseSec: sec(2026, 12, 18), parentId: "ar-1", title: "Twin Album" },
+    "al-12": { releaseSec: sec(2026, 12, 18), parentId: "ar-1", title: "Twin Album", stub: true },
     "al-13": { releaseSec: sec(2026, 12, 18), parentId: "ar-2", title: "Twin Album" },
   }, 3650 * DAY);
   h.catalog.changes("v6-1.0");
@@ -380,6 +384,118 @@ test("search, related and identify drops are deleted if need be but never brough
   for (let i = 1; i < 4; i++) for (const u of h.catalog.changes(`v6-1.${i}`).upserts!) ids.add(u.id);
   assert.ok(!ids.has("al-23"), "search-only album never added");
   assert.equal(h.held()["al-23"], undefined, "forgotten");
+});
+
+// ---- round 2 (review findings) ----
+test("round 2 F1: a seed stub already held (seen before the first sync) still becomes delete-only", () => {
+  const h = harness(offline, { seeded: false });
+  h.catalog.hideUnreleased([{ ...albumItem("al-1156373801", 1797552000, "ar-108420982"), title: "Family Affair Vol.6" }], false);
+  h.catalog.changes("v6-1.0");
+  assert.equal(h.held()["al-1156373801"].readd, false);
+  assert.equal(h.held()["al-1156373801"].fixed, true);
+  h.catalog.hideUnreleased([{ ...albumItem("al-1156373801", 1797552000, "ar-108420982"), title: "Family Affair Vol.6" }], true);
+  assert.equal(h.held()["al-1156373801"].readd, false, "a library sighting no longer upgrades it");
+  const h2 = harness(offline, { seeded: false });
+  h2.catalog.hideUnreleased([{ ...albumItem("al-1156373801", 1797552000, "ar-108420982"), title: "Family Affair Vol.6" }], true);
+  h2.catalog.changes("v6-1.0");
+  assert.equal(h2.held()["al-1156373801"].readd, false);
+});
+
+test("round 2 F2: a held entry with a stale future date is dropped, not deleted, when the stored copy says released", () => {
+  const h = harness();
+  put(h, stored(5, "2026-11-01", [], 1));
+  h.cache.set("kv:unreleased_held:v1", { "al-5": { releaseSec: sec(2027, 3, 1), parentId: "ar-1", sent: 0 } }, 3650 * DAY);
+  const page = h.catalog.changes("v6-1.0");
+  assert.ok(!(page.deletes || []).includes("al-5"), "not deleted");
+  assert.equal(h.held()["al-5"], undefined, "entry dropped");
+  assert.equal(h.catalog.getItem("al-5")?.id, "al-5");
+});
+
+test("round 2 F2: a current item dated released lifts a stale held entry", () => {
+  const h = harness();
+  h.cache.set("kv:unreleased_held:v1", { "al-6": { releaseSec: sec(2027, 3, 1), parentId: "ar-1" } }, 3650 * DAY);
+  const out = h.catalog.hideUnreleased([albumItem("al-6", sec(2026, 11, 1)), trackItem("tr-61", "al-6", sec(2026, 11, 1))]);
+  assert.deepEqual(out.map((i) => i.id), ["al-6", "tr-61"]);
+  assert.equal(h.held()["al-6"], undefined);
+});
+
+test("round 2 F3: the seeded flag is set only when the held map was stored", () => {
+  const h = harness(offline, { seeded: false });
+  h.failPut.add("kv:unreleased_held:v1");
+  h.catalog.changes("v6-1.0");
+  assert.equal(h.kv.get("kv:unreleased_seeded:v1"), undefined, "no flag");
+  h.failPut.clear();
+  const h2 = harness(offline, { seeded: false });
+  h2.catalog.changes("v6-1.0");
+  assert.ok(h2.kv.get("kv:unreleased_seeded:v1"));
+});
+
+test("round 2 F4: dateless stubs are dated from a stored copy, the cached Deezer detail or the held map", () => {
+  const h = harness();
+  put(h, stored(31, "2026-12-18", [], 1));
+  h.cache.set("dz:album:32", { id: 32, title: "D", release_date: "2026-12-20" }, DAY);
+  put(h, stored(33, "2026-10-01", [], 1));
+  h.cache.set("kv:unreleased_held:v1", { "al-34": { releaseSec: sec(2026, 12, 25), parentId: "ar-1" } }, 3650 * DAY);
+  const stub = (id: number): KindItem[] => [
+    { id: `al-${id}`, level: "album", parentId: "ar-1", title: `S${id}` },
+    { id: `tr-${id}0`, level: "track", parentId: `al-${id}`, title: "t", playable: true },
+  ];
+  const out = h.catalog.hideUnreleased([...stub(31), ...stub(32), ...stub(33), ...stub(34), ...stub(35)]);
+  assert.deepEqual(out.map((i) => i.id), ["al-33", "tr-330", "al-35", "tr-350"]);
+  assert.equal(h.held()["al-31"].releaseSec, sec(2026, 12, 18));
+  assert.equal(h.held()["al-32"].releaseSec, sec(2026, 12, 20));
+  // A track alone, whose album copy is dated in the future, is hidden and its album held.
+  const lone = h.catalog.hideUnreleased([{ id: "tr-310", level: "track", parentId: "al-31", title: "t" }]);
+  assert.deepEqual(lone, []);
+});
+
+test("round 2 F5: a chart refresh keeps hidden tracks out of the playlist members and out of the staged record", () => {
+  const trk = (id: number, album: number) => ({ id, title: `t${id}`, duration: 100, artist: { id: 1, name: "A" }, album: { id: album, title: `Al${album}` } });
+  const h = harness((req) => {
+    if (/\/playlist\/5$/.test(req.url)) {
+      return { status: 200, body: JSON.stringify({ id: 5, title: "Chart", nb_tracks: 2, fans: 1, tracks: { data: [trk(901, 41), trk(902, 42)] } }) };
+    }
+    return offline(req);
+  });
+  put(h, stored(41, "2026-12-18", [], 1));
+  h.catalog.getCuratedSeed = () => h.seedOf();
+  const items = (h.catalog as any).playlistItems({ id: 5, chart: { name: "Testland" } }, true) as KindItem[];
+  const pl = items.find((i) => i.id === "pl-5")!;
+  assert.ok(pl, "playlist emitted");
+  assert.ok(!(pl.members || []).includes("tr-9010"), `members: ${pl.members}`);
+  assert.ok(!items.some((i) => i.id === "al-41"));
+  const staged = h.cache.get<{ members: string[] }>("dz:chartstage:5");
+  assert.ok(staged && !staged.members.includes("tr-9010"), `staged: ${staged?.members}`);
+});
+
+test("round 2 F6: held-map writes are merged with what other requests recorded meanwhile", () => {
+  const h = harness();
+  h.cache.set("kv:unreleased_held:v1", { "al-9": { releaseSec: sec(2026, 12, 18), parentId: "ar-1" } }, 3650 * DAY);
+  h.held(); // this request has read the map
+  const other = new KVCache(h.env);
+  const base = h.catalog.getCuratedSeed;
+  h.catalog.getCuratedSeed = (...a: any[]) => {
+    other.set("kv:unreleased_held:v1", { "al-9": { releaseSec: sec(2026, 12, 18), parentId: "ar-1" }, "al-999": { releaseSec: sec(2026, 12, 19), parentId: "ar-2" } }, 3650 * DAY);
+    return (base as any)(...a);
+  };
+  h.catalog.changes("v6-1.0");
+  assert.ok(h.held()["al-999"], "the other request's entry survives");
+  assert.equal(h.held()["al-9"].sent, 1);
+});
+
+test("round 2 F7: two editions that both have tracks are never twins", () => {
+  const h = harness();
+  put(h, stored(51, "2026-12-18", [], 1, "Album"));
+  put(h, stored(52, "2026-12-18", [], 1, "Album (Deluxe Edition)"));
+  h.cache.set("kv:unreleased_held:v1", {
+    "al-51": { releaseSec: sec(2026, 12, 18), parentId: "ar-1", title: "Album" },
+    "al-52": { releaseSec: sec(2026, 12, 18), parentId: "ar-1", title: "Album (Deluxe Edition)" },
+    "al-53": { releaseSec: sec(2026, 12, 18), parentId: "ar-1", title: "Album" },
+  }, 3650 * DAY);
+  h.catalog.changes("v6-1.0");
+  assert.equal(h.held()["al-51"].readd, undefined);
+  assert.equal(h.held()["al-52"].readd, undefined);
+  assert.equal(h.held()["al-53"].readd, undefined, "no stored copy and not a known stub: not a twin");
 });
 
 // ---- step 5 ----

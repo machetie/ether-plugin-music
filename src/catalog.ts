@@ -283,6 +283,8 @@ export interface HeldAlbum {
   fixed?: boolean;
   /** Release-day upserts sent so far. */
   relSent?: number;
+  /** Seen as a summary (track-less) record. */
+  stub?: boolean;
 }
 
 /** A pick refused with rate-limit semantics (403, 429, quota) on this many calls in a row is
@@ -488,8 +490,8 @@ export class MusicCatalog {
   }
 
   /** The held map (a copy: the cache hands out its stored object). */
-  private heldMap(): Record<string, HeldAlbum> {
-    const raw = this.cache.get<Record<string, HeldAlbum>>(UNRELEASED_HELD_KEY);
+  private heldMap(fresh = false): Record<string, HeldAlbum> {
+    const raw = this.cache.get<Record<string, HeldAlbum>>(UNRELEASED_HELD_KEY, fresh ? { fresh: true } : undefined);
     const out: Record<string, HeldAlbum> = {};
     if (!raw || typeof raw !== "object") return out;
     for (const [id, h] of Object.entries(raw)) if (h && typeof h === "object") out[id] = { ...h };
@@ -497,7 +499,7 @@ export class MusicCatalog {
   }
 
   /** Stores the held map, bounded: nothing dated more than 2 years ahead, and at most HELD_MAX entries (the soonest to release stay). */
-  private saveHeld(held: Record<string, HeldAlbum>): void {
+  private saveHeld(held: Record<string, HeldAlbum>): boolean {
     const nowSec = Math.floor(this.env.now() / 1000);
     let ids = Object.keys(held).filter((id) => !(held[id].releaseSec > nowSec + HELD_MAX_AHEAD_SEC));
     if (ids.length > HELD_MAX) {
@@ -506,12 +508,42 @@ export class MusicCatalog {
     const keep = new Set(ids);
     const out: Record<string, HeldAlbum> = {};
     for (const id of Object.keys(held)) if (keep.has(id)) out[id] = held[id];
-    this.cache.set(UNRELEASED_HELD_KEY, out, 3650 * DAY_MS);
+    return this.cache.set(UNRELEASED_HELD_KEY, out, 3650 * DAY_MS);
   }
 
   /**
-   * An unreleased album with a twin (same parent, same discographyBaseKey of the title, same release
-   * date) that has tracks stored is a track-less duplicate: it is deleted but never brought back.
+   * Read-modify-write of the held map: re-reads the stored map (other requests write it too, and this
+   * request's memory copy can be up to a call old), applies `fn`, stores it. Returns whether it was stored.
+   */
+  private mutateHeld(fn: (held: Record<string, HeldAlbum>) => void): boolean {
+    const held = this.heldMap(true);
+    fn(held);
+    return this.saveHeld(held);
+  }
+
+  /**
+   * The release date (unix seconds) the plugin already knows for an album without a network call: the
+   * cached Deezer album record, else the stored `album_v2:` copy. 0 when neither exists.
+   */
+  private knownAlbumInfo(albumId: string): { sec: number; parentId: string; title: string } {
+    const deezerId = parseNumericId(albumId, "al-");
+    if (!deezerId) return { sec: 0, parentId: "", title: "" };
+    const detail = this.dz.peek<DeezerAlbumDetail>(this.dz.albumSpec(deezerId));
+    const copy = this.cache.get<CanonicalAlbum>(`album_v2:${albumId}`);
+    const fromDetail = detail?.release_date ? parseReleaseDate(detail.release_date).unixSec : 0;
+    const fromCopy = copy?.releaseDate ? parseReleaseDate(copy.releaseDate).unixSec : 0;
+    return {
+      sec: fromDetail || fromCopy,
+      parentId: copy?.artistId || (detail?.artist?.id ? artistExternalId(detail.artist.id) : ""),
+      title: copy?.title || detail?.title || "",
+    };
+  }
+
+  /**
+   * An unreleased album that is known to have no tracks (a stored copy without tracks, or recorded from a
+   * summary record) and has a twin with tracks stored (same parent, same discographyBaseKey of the
+   * title, same release date) is a duplicate stub: it is deleted but never brought back. Albums that
+   * both have tracks (editions) and albums with no stored copy at all are never twins.
    */
   private markTwins(held: Record<string, HeldAlbum>): void {
     const groups = new Map<string, string[]>();
@@ -521,25 +553,40 @@ export class MusicCatalog {
       const gk = `${h.parentId}|${key}|${h.releaseSec}`;
       groups.set(gk, [...(groups.get(gk) || []), id]);
     }
+    const copyOf = (id: string) => this.cache.get<CanonicalAlbum>(`album_v2:${id}`);
+    const hasTracks = (id: string) => (copyOf(id)?.tracks?.length || 0) > 0;
+    // Known track-less: a stored copy with no tracks, or recorded from a summary record.
+    const trackless = (id: string) => Boolean(held[id].stub) || (copyOf(id) !== null && !hasTracks(id));
     for (const ids of groups.values()) {
-      if (ids.length < 2) continue;
-      const hasTracks = (id: string) => (this.cache.get<CanonicalAlbum>(`album_v2:${id}`)?.tracks?.length || 0) > 0;
-      if (!ids.some(hasTracks)) continue;
-      for (const id of ids) if (!hasTracks(id) && held[id].readd !== false) held[id] = { ...held[id], readd: false, fixed: true };
+      if (ids.length < 2 || !ids.some(hasTracks)) continue;
+      for (const id of ids) {
+        if (!hasTracks(id) && trackless(id) && held[id].readd !== false) held[id] = { ...held[id], readd: false, fixed: true };
+      }
     }
   }
 
   /** Merge the production seed into the held map, once (versioned control key). */
   private mergeUnreleasedSeed(): void {
     if (this.cache.get<number>(UNRELEASED_SEEDED_KEY)) return;
-    const held = this.heldMap();
-    for (const s of UNRELEASED_SEED) {
-      if (!this.isUnreleased(s.releaseSec) || held[s.id]) continue;
-      held[s.id] = { releaseSec: s.releaseSec, parentId: s.parentId, title: s.title, ...(s.readd === false ? { readd: false, fixed: true } : {}) };
-    }
-    this.markTwins(held);
-    this.saveHeld(held);
-    this.cache.set(UNRELEASED_SEEDED_KEY, 1, 3650 * DAY_MS);
+    const stored = this.mutateHeld((held) => {
+      for (const sd of UNRELEASED_SEED) {
+        if (!this.isUnreleased(sd.releaseSec)) continue;
+        const cur = held[sd.id];
+        if (!cur) {
+          held[sd.id] = { releaseSec: sd.releaseSec, parentId: sd.parentId, title: sd.title, ...(sd.readd === false ? { readd: false, fixed: true } : {}) };
+          continue;
+        }
+        // Already held (seen before the first sync): the seed's knowledge still applies.
+        if (!cur.title) cur.title = sd.title;
+        if (sd.readd === false) {
+          cur.readd = false;
+          cur.fixed = true;
+        }
+      }
+      this.markTwins(held);
+    });
+    // Flagged done only once the map is stored: a failed write retries on the next call.
+    if (stored) this.cache.set(UNRELEASED_SEEDED_KEY, 1, 3650 * DAY_MS);
   }
 
   /**
@@ -557,51 +604,100 @@ export class MusicCatalog {
   private hideUnreleasedEx(items: KindItem[], readd = true): { items: KindItem[]; droppedTracks: Set<string> } {
     const droppedTracks = new Set<string>();
     if (!Array.isArray(items) || items.length === 0) return { items: items || [], droppedTracks };
-    let held: Record<string, HeldAlbum> | null = null;
-    const heldNow = (): Record<string, HeldAlbum> => (held ||= this.heldMap());
+    const heldAtStart = this.heldMap();
+    // Known dates of albums (stored copy, cached Deezer record), looked up at most 300 times per call.
+    const infoMemo = new Map<string, { sec: number; parentId: string; title: string }>();
+    const infoOf = (albumId: string) => {
+      let info = infoMemo.get(albumId);
+      if (!info) {
+        info = infoMemo.size < 300 ? this.knownAlbumInfo(albumId) : { sec: 0, parentId: "", title: "" };
+        infoMemo.set(albumId, info);
+      }
+      return info;
+    };
+    // The date an item carries, else the one known for its album. 0: unknown (kept).
+    const dateOf = (it: KindItem): number => {
+      if (it.released && it.released > 0) return it.released;
+      if (it.level === "album") return infoOf(it.id).sec;
+      if (it.level === "track" && it.parentId) return infoOf(it.parentId).sec;
+      return 0;
+    };
+    // The latest date wins: an album whose current item or record says it is out is not hidden,
+    // whatever an older held entry says.
+    const outNow = new Set<string>();
+    for (const it of items) {
+      if (!it || (it.level !== "album" && it.level !== "track")) continue;
+      const d = dateOf(it);
+      if (d > 0 && !this.isUnreleased(d)) outNow.add(it.level === "album" ? it.id : it.parentId || "");
+    }
     const stillHeld = (id: string | undefined): boolean => {
-      if (!id) return false;
-      const h = heldNow()[id];
+      if (!id || outNow.has(id)) return false;
+      const h = heldAtStart[id];
       return Boolean(h) && this.isUnreleased(h.releaseSec);
     };
     const droppedAlbums = new Set<string>();
-    let changed = false;
+    const sightings = new Map<string, { releaseSec: number; parentId: string; title: string; stub: boolean }>();
+    const lift: string[] = [];
+    for (const id of outNow) if (id && heldAtStart[id] && this.isUnreleased(heldAtStart[id].releaseSec)) lift.push(id);
     for (const it of items) {
       if (!it || it.level !== "album") continue;
-      const future = this.isUnreleased(it.released);
+      const d = dateOf(it);
+      const future = this.isUnreleased(d);
       if (!future && !stillHeld(it.id)) continue;
       droppedAlbums.add(it.id);
       if (!future) continue;
-      const cur = heldNow()[it.id];
-      if (!cur) {
-        heldNow()[it.id] = { releaseSec: it.released as number, parentId: it.parentId || "", title: it.title, ...(readd ? {} : { readd: false }) };
-        changed = true;
-      } else {
-        if (readd && cur.readd === false && !cur.fixed) {
-          delete cur.readd;
-          changed = true;
-        }
-        if (cur.releaseSec !== it.released) {
-          cur.releaseSec = it.released as number;
-          changed = true;
-        }
-        if (!cur.parentId && it.parentId) {
-          cur.parentId = it.parentId;
-          changed = true;
-        }
-      }
+      sightings.set(it.id, {
+        releaseSec: d,
+        parentId: it.parentId || "",
+        title: it.title,
+        stub: it.hints?.hydrated === false || it.leafCount === 0,
+      });
     }
     const out: KindItem[] = [];
     for (const it of items) {
       if (!it) continue;
       if (it.level === "album" && droppedAlbums.has(it.id)) continue;
-      if (it.level === "track" && (this.isUnreleased(it.released) || (it.parentId && (droppedAlbums.has(it.parentId) || stillHeld(it.parentId))))) {
-        droppedTracks.add(it.id);
-        continue;
+      if (it.level === "track") {
+        const own = dateOf(it);
+        const future = this.isUnreleased(own);
+        if (future || (it.parentId && (droppedAlbums.has(it.parentId) || stillHeld(it.parentId)))) {
+          droppedTracks.add(it.id);
+          // A track whose album is not in the list but is known to be unreleased: hold the album too.
+          if (future && it.parentId && !droppedAlbums.has(it.parentId) && !sightings.has(it.parentId)) {
+            const info = infoOf(it.parentId);
+            if (info.sec && this.isUnreleased(info.sec) && info.parentId) {
+              sightings.set(it.parentId, { releaseSec: info.sec, parentId: info.parentId, title: info.title, stub: false });
+            }
+          }
+          continue;
+        }
       }
       out.push(it);
     }
-    if (changed && held) this.saveHeld(held);
+    if (sightings.size > 0 || lift.length > 0) {
+      this.mutateHeld((held) => {
+        for (const id of lift) delete held[id];
+        for (const [id, sg] of sightings) {
+          const cur = held[id];
+          if (!cur) {
+            held[id] = {
+              releaseSec: sg.releaseSec,
+              parentId: sg.parentId,
+              ...(sg.title ? { title: sg.title } : {}),
+              ...(sg.stub ? { stub: true } : {}),
+              ...(readd ? {} : { readd: false }),
+            };
+            continue;
+          }
+          if (readd && cur.readd === false && !cur.fixed) delete cur.readd;
+          if (cur.releaseSec !== sg.releaseSec) cur.releaseSec = sg.releaseSec;
+          if (!cur.parentId && sg.parentId) cur.parentId = sg.parentId;
+          if (!cur.title && sg.title) cur.title = sg.title;
+          if (sg.stub && !cur.stub) cur.stub = true;
+        }
+        this.markTwins(held);
+      });
+    }
     if (droppedTracks.size === 0) return { items: out, droppedTracks };
     return {
       items: out.map((it) => {
@@ -1836,14 +1932,26 @@ export class MusicCatalog {
    * rest on later calls. The entry stays after its sends: release day needs it (releaseHeldAlbums).
    */
   private heldDeletes(upsertIds: Set<string>): string[] {
-    const held = this.heldMap();
-    const due = Object.keys(held)
-      .filter((id) => this.isUnreleased(held[id].releaseSec) && (held[id].sent || 0) < HELD_DELETE_SENDS && !upsertIds.has(id))
-      .sort((a, b) => (held[a].sent || 0) - (held[b].sent || 0) || held[a].releaseSec - held[b].releaseSec || (a < b ? -1 : 1))
-      .slice(0, CHANGES_MAX_DELETES);
-    if (due.length === 0) return [];
-    for (const id of due) held[id].sent = (held[id].sent || 0) + 1;
-    this.saveHeld(held);
+    if (Object.keys(this.heldMap()).length === 0) return [];
+    let due: string[] = [];
+    this.mutateHeld((held) => {
+      const candidates = Object.keys(held)
+        .filter((id) => this.isUnreleased(held[id].releaseSec) && (held[id].sent || 0) < HELD_DELETE_SENDS && !upsertIds.has(id))
+        .sort((a, b) => (held[a].sent || 0) - (held[b].sent || 0) || held[a].releaseSec - held[b].releaseSec || (a < b ? -1 : 1))
+        .slice(0, CHANGES_MAX_DELETES);
+      due = [];
+      for (const id of candidates) {
+        // The latest date wins: a known current date that says the album is out cancels the delete
+        // and drops the stale entry (a seed or sweep date Deezer has since moved earlier).
+        const known = this.knownAlbumInfo(id).sec;
+        if (known > 0 && !this.isUnreleased(known)) {
+          delete held[id];
+          continue;
+        }
+        held[id].sent = (held[id].sent || 0) + 1;
+        due.push(id);
+      }
+    });
     return due;
   }
 
@@ -1865,21 +1973,20 @@ export class MusicCatalog {
     const startMs = this.env.now();
     let fetches = 0;
     let rateLimited = false;
-    let changed = false;
+    // Changes are applied to a fresh read of the map at the end (other requests write it meanwhile).
+    const ops: Array<(h: Record<string, HeldAlbum>) => void> = [];
     let released = 0;
     for (const id of due) {
       if (released >= RELEASE_MAX_PER_CALL) break;
       const entry = held[id];
       if (entry.readd === false) {
         // Delete-only entry: nothing to bring back.
-        delete held[id];
-        changed = true;
+        ops.push((h) => { delete h[id]; });
         continue;
       }
       const deezerId = parseNumericId(id, "al-");
       if (!deezerId) {
-        delete held[id];
-        changed = true;
+        ops.push((h) => { delete h[id]; });
         continue;
       }
       let album: LoadedAlbum | null = this.cache.get<LoadedAlbum>(`album_v2:${id}`);
@@ -1901,12 +2008,11 @@ export class MusicCatalog {
           if (err instanceof RateLimitError) rateLimited = true;
         }
         if (failed || !album) {
+          const nowMs = this.env.now();
           if (!entry.failSince) {
-            entry.failSince = this.env.now();
-            changed = true;
-          } else if (this.env.now() - entry.failSince > RELEASE_GIVE_UP_MS) {
-            delete held[id];
-            changed = true;
+            ops.push((h) => { if (h[id] && !h[id].failSince) h[id].failSince = nowMs; });
+          } else if (nowMs - entry.failSince > RELEASE_GIVE_UP_MS) {
+            ops.push((h) => { delete h[id]; });
           }
           continue;
         }
@@ -1914,15 +2020,20 @@ export class MusicCatalog {
       const { unixSec } = parseReleaseDate(album.releaseDate);
       if (this.isUnreleased(unixSec)) {
         // The date moved: keep it hidden until the new one.
-        entry.releaseSec = unixSec;
-        delete entry.sent;
-        changed = true;
+        ops.push((h) => {
+          if (!h[id]) return;
+          h[id].releaseSec = unixSec;
+          delete h[id].sent;
+        });
         continue;
       }
       // Sent on RELEASE_UPSERT_SENDS consecutive calls, then forgotten.
-      entry.relSent = (entry.relSent || 0) + 1;
-      if (entry.relSent >= RELEASE_UPSERT_SENDS) delete held[id];
-      changed = true;
+      const sends = (entry.relSent || 0) + 1;
+      ops.push((h) => {
+        if (!h[id]) return;
+        if (sends >= RELEASE_UPSERT_SENDS) delete h[id];
+        else h[id].relSent = sends;
+      });
       released++;
       if (upsertIds.has(id)) continue;
       const item = this.buildAlbumItem(album);
@@ -1930,7 +2041,7 @@ export class MusicCatalog {
       out.push(item);
       for (const tr of this.buildTrackItems(album)) out.push(tr);
     }
-    if (changed) this.saveHeld(held);
+    if (ops.length > 0) this.mutateHeld((h) => { for (const op of ops) op(h); });
     return out;
   }
 
@@ -3271,6 +3382,15 @@ export class MusicCatalog {
       }
       const id = this.playlistTrackItems(tr, artists, albums, out);
       if (id && !members.includes(id)) members.push(id);
+    }
+    // Tracks of albums that are not out yet are neither emitted nor listed: the member record staged
+    // below is what the next incremental refresh trusts, so a hidden track in it would never come back.
+    const visible = this.hideUnreleasedEx(out);
+    if (visible.droppedTracks.size > 0) {
+      out.splice(0, out.length, ...visible.items);
+      for (let i = members.length - 1; i >= 0; i--) if (visible.droppedTracks.has(members[i])) members.splice(i, 1);
+    } else if (visible.items.length !== out.length) {
+      out.splice(0, out.length, ...visible.items);
     }
     const by = playlist.user?.name ? `by ${playlist.user.name}` : "";
     out.push({
