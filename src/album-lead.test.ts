@@ -377,3 +377,44 @@ test("round 4: an unbracketed 'performed by' / 'in the style of' note is refused
   const own = albumOf("Foo", "Hits", ["Song in the Style of Elvis"]);
   assert.deepEqual(fallbackIds(own, "Foo - Hits [FLAC]", ["01 - Foo - Song in the Style of Elvis.flac"]), ["tr-1"]);
 });
+
+// ---- round 4, review fixes ----
+
+test("round 4 review: a real folder is never glued onto the file name", () => {
+  const a = albumOf("AC/DC", "Back in Black", ["Some Song"]);
+  const rel = "AC/DC - Back in Black (2025) [FLAC]";
+  for (const name of ["Rock/AC/DC Talk - Some Song.flac", "Music/AC/DC Talk - Some Song.flac", "Rock/AC/DC feat. Guest - Some Song.flac"]) {
+    assert.deepEqual(fallbackIds(a, rel, [name]), [], name);
+  }
+  // A whole release with one such file is refused.
+  const titles = ["Alpha Road", "Beta Sky", "Gamma Ray", "Delta Force"];
+  const album = albumOf("AC/DC", "Back in Black", titles);
+  const names = titles.map((t, i) => `0${i + 1} - AC/DC - ${t}.flac`);
+  names[2] = "Rock/AC/DC Talk - Gamma Ray.flac";
+  assert.ok(!fallbackIds(album, rel, names).includes("tr-3"));
+  // The nested form of the same name is handled like the flat one.
+  const flat = fallbackIds(a, rel, ["01 - AC/DC feat. Guest - Some Song.flac"]);
+  assert.deepEqual(flat, ["tr-1"]);
+  assert.deepEqual(fallbackIds(a, rel, ["AC/DC - Back in Black/01 - AC/DC feat. Guest - Some Song.flac"]), flat);
+  assert.deepEqual(fallbackIds(a, rel, ["AC/DC - Back in Black/01 - Other Band feat. Guest - Some Song.flac"]), []);
+  // A slash name that is only a track's guest does not glue anything.
+  const guest = albumOf("Foo", "Rec", [{ title: "Some Song", featured: ["Foo/Bar"] }]);
+  assert.deepEqual(fallbackIds(guest, "Foo - Rec [FLAC]", ["Music/Foo/Bar Band - Some Song.flac"]), []);
+});
+
+test("round 4 review: only side letters A-D and sized inch/RPM tags are no lead", () => {
+  for (const tag of ["M", "K", "Q", "RPM", "Inch", "Z", "E"]) {
+    for (const name of [`${tag} - Ordinary.flac`, `01 - ${tag} - Ordinary.flac`]) assert.deepEqual(fallbackIds(ordinary(), ORD_REL, [name]), [], name);
+  }
+  for (const tag of ["A", "B", "C", "D", "12 inch", "7 inch", "45 RPM", "33 RPM"]) {
+    for (const name of [`${tag} - Ordinary.flac`, `01 - ${tag} - Ordinary.flac`]) assert.deepEqual(fallbackIds(ordinary(), ORD_REL, [name]), ["tr-1"], name);
+  }
+});
+
+test("round 4 review: a dashed label serves only a track whose title is what stands before it", () => {
+  const ord = albumOf("A", "Alb", ["Ordinary"]);
+  const rel = "A - Alb (2025) [FLAC]";
+  assert.deepEqual(fallbackIds(ord, rel, ["01 - Ordinary - Single Version.flac"]), ["tr-1"]);
+  assert.deepEqual(fallbackIds(ord, rel, ["01 - Ordinary People - Single Version.flac"]), []);
+  assert.deepEqual(fallbackIds(ord, rel, ["01 - Other Song - Mono.flac"]), []);
+});
