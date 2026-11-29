@@ -2503,6 +2503,10 @@ export class AlbumResolver {
   private callAt = 0;
   /** A track play's /resolve call: the fast cadence applies (see SEARCH_INFLIGHT_WAIT_LEGACY_MS for the rest). */
   private fast = false;
+  /** The queue-time album job (/ether/job/resolve-album): the host runs its searches as background (unattended) ones. */
+  private backgroundJob = false;
+  /** Indexer ids a background search skips, listed once per call (null: not listed yet). */
+  private backgroundSkip: string[] | null = null;
   /** A search was refused because the play used its 24: what it would have found is unknown, never a miss. */
   private searchCapped = false;
   /** The play record has been written (a call that never needed it, such as a cache hit, writes nothing). */
@@ -2689,6 +2693,7 @@ export class AlbumResolver {
     this.playItemId = "";
     this.sendMode = "block";
     this.fast = false;
+    this.backgroundJob = false;
     this.searchCapped = false;
     this.blockingOps = 0;
     this.longOps = 0;
@@ -3461,6 +3466,8 @@ export class AlbumResolver {
     this.playItemId = "";
     this.sendMode = "block";
     this.fast = false;
+    this.backgroundJob = true;
+    this.backgroundSkip = null;
     this.searchCapped = false;
     this.blockingOps = 0;
     this.longOps = 0;
@@ -3490,6 +3497,31 @@ export class AlbumResolver {
     const remainingSec = Math.floor((cached.expiresAt - this.env.now()) / 1000);
     if (remainingSec <= 0) return NEGATIVE_RESPONSE_EMPTY_TTL_SEC;
     return Math.max(60, Math.min(NEGATIVE_RESPONSE_UNMATCHED_TTL_SEC, remainingSec));
+  }
+
+  /**
+   * The indexers a background search leaves out. Ether 0.3.25 lets an unattended search reach only the
+   * first two indexers by priority and refuses the rest; Stremio add-ons and plugin sources often hold
+   * those places yet cannot answer an album search, so Usenet was never asked. Only Newznab and Torznab
+   * indexers stay. The ids come from the host's own listing; any failure or an empty or unusable
+   * listing gives no filter (the search goes out as before).
+   */
+  private backgroundSkipIndexers(): string[] {
+    if (this.backgroundSkip) return this.backgroundSkip;
+    let skip: string[] = [];
+    try {
+      const res = this.env.sources.resolve({ kind: "indexers" });
+      const list = Array.isArray(res?.indexers) ? res.indexers : [];
+      const keep = (k?: string) => k === "newznab" || k === "torznab";
+      // A listing without a single Newznab/Torznab indexer is not trusted: skipping everything would search nothing.
+      if (list.some((x) => keep(x.kind))) {
+        skip = list.filter((x) => !keep(x.kind) && x.kind && x.indexerId).map((x) => String(x.indexerId));
+      }
+    } catch (err) {
+      this.env.log("debug", `indexers listing failed, background search unfiltered: ${String(err).slice(0, 120)}`);
+    }
+    this.backgroundSkip = skip.slice(0, 256);
+    return this.backgroundSkip;
   }
 
   private runMemoizedIndexerSearch(
@@ -3594,11 +3626,13 @@ export class AlbumResolver {
     try {
       let res: ReturnType<HostEnv["sources"]["resolve"]>;
       try {
+        const skipIndexers = this.backgroundJob ? this.backgroundSkipIndexers() : [];
         res = this.env.sources.resolve({
           kind: "indexer_search",
           query,
           category,
           ...(mode === "kick" ? {} : { firstResults: true, settleMs }),
+          ...(skipIndexers.length > 0 ? { skipIndexers } : {}),
           timeoutMs: askTimeout,
         });
       } finally {

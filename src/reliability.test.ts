@@ -1,0 +1,111 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import type { CanonicalAlbum, HostEnv, KindItem, SourceQuery } from "./types.ts";
+import { KVCache } from "./kv.ts";
+import { DeezerClient } from "./deezer.ts";
+import { MusicBrainzClient } from "./musicbrainz.ts";
+import { MusicCatalog } from "./catalog.ts";
+import { AlbumResolver, setMaxBlockingOpsPerCall } from "./resolver.ts";
+
+setMaxBlockingOpsPerCall(1000);
+
+function albumOf(): CanonicalAlbum {
+  return {
+    id: "al-9", deezerAlbumId: 9, artistId: "ar-9", deezerArtistId: 9,
+    artistName: "Some Band", title: "Some Album", releaseDate: "2020-01-01", year: 2020, releaseType: "album",
+    genres: [], label: "", fans: 1, durationSec: 360, trackCount: 2, discCount: 1, coverXL: "", coverBig: "", curation: [],
+    tracks: [1, 2].map((n) => ({
+      id: `tr-${n}`, deezerTrackId: n, title: n === 1 ? "First Song" : "Second Song", disc: 1, trackNumber: n,
+      durationSec: 180, explicit: false, artistName: "Some Band",
+    })),
+  };
+}
+
+function itemOf(album: CanonicalAlbum): KindItem {
+  const tr = album.tracks[0];
+  return {
+    id: tr.id, level: "track", parentId: album.id, index: 1, title: tr.title, playable: true, year: album.year,
+    fields: { artistName: album.artistName, albumTitle: album.title, duration: tr.durationSec, disc: 1 },
+    hints: { albumId: album.id, deezerAlbumId: album.deezerAlbumId, artistName: album.artistName, albumTitle: album.title, year: album.year, releaseType: "album", disc: 1, trackNumber: 1, durationSec: 180 },
+  } as KindItem;
+}
+
+type Handler = (q: SourceQuery) => unknown;
+
+function setup(handler: Handler) {
+  const kv = new Map<string, string>();
+  const calls: SourceQuery[] = [];
+  const env: HostEnv = {
+    now: () => 1_760_000_000_000,
+    log: () => {},
+    kv: {
+      get: (k) => kv.get(k) ?? null,
+      put: (k, v) => { kv.set(k, v); },
+      delete: (k) => { kv.delete(k); },
+      list: (p = "") => Array.from(kv.keys()).filter((k) => k.startsWith(p)),
+    },
+    http: { fetch: () => ({ status: 404, headers: {}, body: "" }) },
+    settings: { get: () => ({}) },
+    sources: { resolve: (q: SourceQuery) => { calls.push(q); return handler(q) as never; } },
+  } as unknown as HostEnv;
+  const cache = new KVCache(env);
+  const album = albumOf();
+  cache.set(`album_v2:${album.id}`, album, 600_000);
+  const settings = {
+    qualityPreference: "flac_preferred" as const, newznabCategories: "3000,3010,3040",
+    videoQualityPreference: "uhd_preferred" as const, concertNewznabCategories: "2000", curatedSize: "standard" as const,
+    enrichMusicBrainz: false,
+  };
+  const resolver = new AlbumResolver(env, cache, new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings as never), settings as never);
+  return { resolver, calls, item: itemOf(album) };
+}
+
+const LISTING = {
+  candidates: [],
+  indexers: [
+    { indexerId: "nzb1", indexer: "NZBgeek", kind: "newznab" },
+    { indexerId: "tor1", indexer: "Tor", kind: "torznab" },
+    { indexerId: "idx-n5o37w", indexer: "Stremio A", kind: "stremio" },
+    { indexerId: "alldebrid", indexer: "AllDebrid", kind: "addon" },
+  ],
+};
+const searches = (calls: SourceQuery[]) => calls.filter((c) => c.kind === "indexer_search");
+
+test("fix1: the queue-time album job skips every non-Newznab/Torznab source, ids from the host listing", () => {
+  const { resolver, calls, item } = setup((q) => (q.kind === "indexers" ? LISTING : { candidates: [] }));
+  resolver.runAlbumResolveJob({ item });
+  const s = searches(calls);
+  assert.ok(s.length > 0);
+  for (const c of s) assert.deepEqual(c.skipIndexers, ["idx-n5o37w", "alldebrid"]);
+  assert.equal(calls.filter((c) => c.kind === "indexers").length, 1, "listed once per call");
+});
+
+test("fix1: a foreground resolve sends no filter and never lists indexers", () => {
+  const { resolver, calls, item } = setup((q) => (q.kind === "indexers" ? LISTING : { candidates: [] }));
+  resolver.resolve({ item });
+  assert.ok(searches(calls).length > 0);
+  assert.equal(calls.filter((c) => c.kind === "indexers").length, 0);
+  for (const c of searches(calls)) assert.equal(c.skipIndexers, undefined);
+});
+
+test("fix1: a listing that fails, is empty or has no Newznab entry sends the unfiltered search", () => {
+  for (const mode of ["throw", "empty", "nonewznab"]) {
+    const { resolver, calls, item } = setup((q) => {
+      if (q.kind !== "indexers") return { candidates: [] };
+      if (mode === "throw") throw new Error("unknown source query kind");
+      if (mode === "empty") return { candidates: [], indexers: [] };
+      return { candidates: [], indexers: [{ indexerId: "a", kind: "stremio" }] };
+    });
+    resolver.runAlbumResolveJob({ item });
+    assert.ok(searches(calls).length > 0, mode);
+    for (const c of searches(calls)) assert.equal(c.skipIndexers, undefined, mode);
+  }
+});
+
+test("fix1: a job followed by a play on the same resolver does not carry the filter over", () => {
+  const { resolver, calls, item } = setup((q) => (q.kind === "indexers" ? LISTING : { candidates: [] }));
+  resolver.runAlbumResolveJob({ item });
+  calls.length = 0;
+  resolver.resolve({ item });
+  for (const c of searches(calls)) assert.equal(c.skipIndexers, undefined);
+});
