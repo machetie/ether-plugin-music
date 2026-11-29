@@ -383,7 +383,7 @@ test("round 4: an unbracketed 'performed by' / 'in the style of' note is refused
 test("round 4 review: a real folder is never glued onto the file name", () => {
   const a = albumOf("AC/DC", "Back in Black", ["Some Song"]);
   const rel = "AC/DC - Back in Black (2025) [FLAC]";
-  for (const name of ["Rock/AC/DC Talk - Some Song.flac", "Music/AC/DC Talk - Some Song.flac", "Rock/AC/DC feat. Guest - Some Song.flac"]) {
+  for (const name of ["Rock/AC/DC Talk - Some Song.flac", "Music/AC/DC Talk - Some Song.flac", "Rock/AC/DC feat. Guest - Some Song.flac", "Music/Best of AC/DC Talk - Some Song.flac", "Music/Rock & AC/DC Talk - Some Song.flac", "Music/[AC/DC Talk - Some Song.flac"]) {
     assert.deepEqual(fallbackIds(a, rel, [name]), [], name);
   }
   // A whole release with one such file is refused.

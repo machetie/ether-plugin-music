@@ -1613,7 +1613,7 @@ function expectedLeadOf(
  * A path with the slash of an artist's own name ("AC/DC") written as "_" where a file name stands that begins with
  * the rest of that name: "01 - AC/DC feat. Guest - Song.flac" reached the code as folder "01 - AC" and file
  * "DC feat. Guest - Song.flac". Only the last separator, and only where the artist's first part ends the folder
- * AFTER something else in it (or the path starts with it): "Rock/AC/DC Talk - Song.flac" has a real folder "AC".
+ * after a track number alone (or the path starts with it): "Rock/AC/DC Talk - Song.flac" has a real folder "AC".
  */
 function neutralizeSlashArtists(path: string, artists: string[]): string {
   const norm = path.replace(/\\/g, "/");
@@ -1630,8 +1630,9 @@ function neutralizeSlashArtists(path: string, artists: string[]): string {
       if (!left || !right || !file.toLowerCase().startsWith(right.toLowerCase()) || alnum.test(file.charAt(right.length))) continue;
       const at = dirs.length - left.length;
       if (at < 0 || dirs.slice(at).toLowerCase() !== left.toLowerCase()) continue;
-      const before = at === 0 ? "" : dirs.charAt(at - 1);
-      if (before === "/" || alnum.test(before)) continue;
+      // Only a track number may stand in front of the artist's part in its folder ("01 - AC"); other words
+      // ("Best of AC", "Rock & AC", "[AC") make it a folder of its own.
+      if (at > 0 && !/^[\(\[]?\d{1,3}[\)\]]?\s*[-._]*\s*$/.test(dirs.slice(dirs.lastIndexOf("/", at - 1) + 1, at))) continue;
       const head = dirs.slice(0, at);
       const folders = head.lastIndexOf("/");
       return `${head.slice(0, folders + 1)}${head.slice(folders + 1)}${left.replace(/\//g, "_")}_${file}`;
