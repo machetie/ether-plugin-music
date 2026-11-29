@@ -565,9 +565,15 @@ const INCONCLUSIVE_RETRY_MS = 500;
  * and bounds a play's wait itself (18 s), so the plugin stores nothing and simply says "not yet".
  */
 const REFUSED_RETRY_MS = 1000;
-/** Sources that answered a music (or concert) search with category_unsupported, per category string. */
+/**
+ * Sources that answered a music (or concert) search with category_unsupported, per category string.
+ * Kept briefly: the host gives the same error for an add-on it cannot reach for a moment (a restart).
+ */
 const NO_CATEGORY_KEY = "src_nocat_v1:";
-const NO_CATEGORY_TTL_MS = 24 * HOUR_MS;
+const NO_CATEGORY_TTL_MS = 30 * 60 * 1000;
+/** Sources that answered a search in a category string: never left out for it on a category_unsupported. */
+const CATEGORY_OK_KEY = "src_catok_v1:";
+const CATEGORY_OK_TTL_MS = 30 * 24 * HOUR_MS;
 /** The host's indexer listing (ids, names, kinds), kept briefly: a play does not ask for it on every call. */
 const INDEXER_LISTING_KEY = "idx_list_v1";
 const INDEXER_LISTING_TTL_MS = 5 * 60 * 1000;
@@ -2551,6 +2557,8 @@ export class AlbumResolver {
   private skipByCategory: Record<string, string[]> = {};
   /** The host refused a search of this call (an unattended search): no answer of it is "nothing exists". */
   private searchRefused = false;
+  /** What this call's kick-off song query wrote, put back when the call ends refused. */
+  private kickUndo: { memoKey: string; trackKey: string; prior: TrackQueryState | null } | null = null;
   /** A search of this call went out with indexers left out: what it finds is no verdict a play may trust. */
   private filteredSearch = false;
   /** A search was refused because the play used its 24: what it would have found is unknown, never a miss. */
@@ -2742,6 +2750,14 @@ export class AlbumResolver {
     // call began is dropped, so that play starts afresh.
     const itemId = String(req.item?.id || "");
     if (itemId && this.play && this.play.first === this.callAt && !this.play.served) this.cache.delete(playKey(itemId));
+    // The kick-off song query sent in this call (its own answer may have been "pending", not refused) is
+    // forgotten too: the play sends it afresh instead of waiting on a memo of a search the host refused.
+    const undo = this.kickUndo;
+    if (undo) {
+      this.cache.delete(undo.memoKey);
+      if (undo.prior) this.cache.set(undo.trackKey, undo.prior, TRACK_QUERY_TTL_MS);
+      else this.cache.delete(undo.trackKey);
+    }
     this.env.log("debug", `resolve: ${itemId} a search was refused by the host (unattended); answering preparing, nothing remembered`);
     return { pending: true, retryInMs: Math.max(res.pending ? res.retryInMs ?? 0 : 0, REFUSED_RETRY_MS), sources: [] };
   }
@@ -2755,6 +2771,7 @@ export class AlbumResolver {
     this.backgroundJob = false;
     this.skipByCategory = {};
     this.searchRefused = false;
+    this.kickUndo = null;
     this.filteredSearch = false;
     this.searchCapped = false;
     this.blockingOps = 0;
@@ -2973,7 +2990,10 @@ export class AlbumResolver {
     // Said only when it was really sent (not when an answer already in the memo was reused).
     if (res.capped || res.fromCache) return;
     const key = trackQueryKey(albumId, item.id);
-    const state = this.cache.get<TrackQueryState>(key) || { tried: [], attempts: {} };
+    const prior = this.cache.get<TrackQueryState>(key);
+    // What to put back if a later search of this call is refused (resolve(): nothing of the call stays).
+    this.kickUndo = { memoKey: searchMemoKey(albumId, query), trackKey: key, prior: prior ? { ...prior } : null };
+    const state = prior || { tried: [], attempts: {} };
     state.sentAt = { ...(state.sentAt || {}), [query]: this.env.now() - res.ageMs };
     this.cache.set(key, state, TRACK_QUERY_TTL_MS);
     this.env.log("debug", `resolve: ${item.id} kick-off song query "${query}" sent beside the album search (not waited for)`);
@@ -3543,6 +3563,7 @@ export class AlbumResolver {
     this.backgroundJob = true;
     this.skipByCategory = {};
     this.searchRefused = false;
+    this.kickUndo = null;
     this.filteredSearch = false;
     this.searchCapped = false;
     this.blockingOps = 0;
@@ -3580,9 +3601,9 @@ export class AlbumResolver {
    * 0.3.25 lets an unattended search reach at most two sources and refuses every source after a recent
    * miss on any one; a source that can only refuse must not take one of those places or record a miss.
    * Left out: Stremio add-ons (the host never sends them a category search), add-ons that answered a
-   * search in these categories with category_unsupported (learned, kept a day, see noteCategorySupport),
-   * and anime-only sources (the host's own rule: it never searches one for anything else). Newznab and
-   * Torznab indexers and add-ons that answer (SlskSource) always stay. A failed or empty listing gives the
+   * search in these categories with category_unsupported and never answered one (learned, kept 30 min,
+   * see noteCategorySupport), and anime-only add-ons (the host's own name rule: it never searches one for
+   * anything else). Newznab and Torznab indexers and add-ons that answer (SlskSource) always stay. A failed or empty listing gives the
    * learned add-ons only; a list that would leave out every listed source is not used.
    */
   skipIndexersFor(category: string): string[] {
@@ -3605,12 +3626,18 @@ export class AlbumResolver {
         this.env.log("debug", `indexers listing failed, searching without the listing's filter: ${String(err).slice(0, 120)}`);
       }
     }
-    const learned = this.cache.get<Record<string, number>>(NO_CATEGORY_KEY + cat);
-    const noCategory = new Set(learned && typeof learned === "object" && !Array.isArray(learned) ? Object.keys(learned) : []);
+    const mapOf = (key: string) => {
+      const v = this.cache.get<Record<string, number>>(key);
+      return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+    };
+    // A source that has answered a search in these categories is never left out on the error alone.
+    const answeredBefore = mapOf(CATEGORY_OK_KEY + cat);
+    const noCategory = new Set(Object.keys(mapOf(NO_CATEGORY_KEY + cat)).filter((id) => !answeredBefore[id]));
     const keepAlways = (k: string) => k === "newznab" || k === "torznab";
     const skip: string[] = [];
     for (const x of listing) {
-      if (x.kind === "stremio" || isAnimeOnlySourceName(x.indexer) || (!keepAlways(x.kind) && noCategory.has(x.indexerId))) skip.push(x.indexerId);
+      if (keepAlways(x.kind)) continue;
+      if (x.kind === "stremio" || isAnimeOnlySourceName(x.indexer) || noCategory.has(x.indexerId)) skip.push(x.indexerId);
     }
     // Learned add-ons the listing did not name (no listing): left out by id.
     for (const id of noCategory) if (!listing.some((x) => x.indexerId === id)) skip.push(id);
@@ -3621,31 +3648,46 @@ export class AlbumResolver {
 
   /**
    * Learns from an answer which sources cannot answer a search in `category` (error
-   * category_unsupported) and forgets one as soon as it answers such a search.
+   * category_unsupported, kept NO_CATEGORY_TTL_MS) and which have answered one (kept for good:
+   * such a source is never left out on the error alone, see skipIndexersFor).
    */
   private noteCategorySupport(category: string, statuses: Array<{ indexerId?: string; status?: string; error?: string }>): void {
-    const key = NO_CATEGORY_KEY + String(category || "");
-    const stored = this.cache.get<Record<string, number>>(key);
-    const map: Record<string, number> = stored && typeof stored === "object" && !Array.isArray(stored) ? { ...stored } : {};
+    const cat = String(category || "");
     const now = this.env.now();
-    let changed = false;
+    const load = (key: string): Record<string, number> => {
+      const v = this.cache.get<Record<string, number>>(key);
+      return v && typeof v === "object" && !Array.isArray(v) ? { ...v } : {};
+    };
+    const save = (key: string, map: Record<string, number>, ttlMs: number) => {
+      for (const id of Object.keys(map)) if (now - map[id] > ttlMs) delete map[id];
+      if (Object.keys(map).length === 0) this.cache.delete(key);
+      else this.cache.set(key, map, ttlMs);
+    };
+    const no = load(NO_CATEGORY_KEY + cat);
+    const ok = load(CATEGORY_OK_KEY + cat);
+    let noChanged = false;
+    let okChanged = false;
     for (const st of statuses) {
       const id = String(st.indexerId || "");
       if (!id) continue;
       if (st.error === "category_unsupported") {
-        if (!(now - (map[id] || 0) < HOUR_MS)) {
-          map[id] = now;
-          changed = true;
+        if (!ok[id] && !(now - (no[id] || 0) < 5 * 60 * 1000)) {
+          no[id] = now;
+          noChanged = true;
         }
-      } else if (st.status === "answered" && map[id]) {
-        delete map[id];
-        changed = true;
+      } else if (st.status === "answered") {
+        if (no[id]) {
+          delete no[id];
+          noChanged = true;
+        }
+        if (!(now - (ok[id] || 0) < HOUR_MS)) {
+          ok[id] = now;
+          okChanged = true;
+        }
       }
     }
-    if (!changed) return;
-    for (const id of Object.keys(map)) if (now - map[id] > NO_CATEGORY_TTL_MS) delete map[id];
-    if (Object.keys(map).length === 0) this.cache.delete(key);
-    else this.cache.set(key, map, NO_CATEGORY_TTL_MS);
+    if (noChanged) save(NO_CATEGORY_KEY + cat, no, NO_CATEGORY_TTL_MS);
+    if (okChanged) save(CATEGORY_OK_KEY + cat, ok, CATEGORY_OK_TTL_MS);
   }
 
   private runMemoizedIndexerSearch(

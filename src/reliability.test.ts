@@ -260,14 +260,15 @@ test("release types: soundtrack, remix and other keep the tribute and live rejec
 // ---- refused-incomplete: an unattended search Ether 0.3.25 refused is never "nothing exists" ----
 // The live fleet of 2026-11-29: five Prowlarr (Newznab) indexers and SlskSource refused ("skipped",
 // ms 0, no reason), AllDebrid, a Stremio add-on and RuSource answering category_unsupported, and Anime
-// Tosho answering every non-anime search with nothing.
+// Tosho (a plugin source) answering every non-anime search with nothing. A kick-off (sent without
+// firstResults, 1 ms) sees the sources still running ("pending") rather than refused.
 const LIVE = [
   ...[1, 2, 3, 4, 5].map((n) => ({ indexerId: `prowlarr-${n}`, indexer: `Prowlarr ${n}`, kind: "newznab" })),
   { indexerId: "slsk", indexer: "SlskSource", kind: "addon" },
   { indexerId: "alldebrid", indexer: "AllDebrid", kind: "addon" },
   { indexerId: "idx-n5o37w", indexer: "Torrentio", kind: "stremio" },
   { indexerId: "rusource", indexer: "RuSource", kind: "addon" },
-  { indexerId: "animetosho", indexer: "Anime Tosho", kind: "newznab" },
+  { indexerId: "animetosho", indexer: "Anime Tosho", kind: "addon" },
 ];
 const NO_CATEGORY = new Set(["alldebrid", "idx-n5o37w", "rusource"]);
 
@@ -285,6 +286,7 @@ function liveHost(state: { attended: boolean; listing: boolean; empty?: boolean 
         if (skip.has(x.indexerId)) return { ...base, status: "skipped", ms: 0 };
         if (x.indexerId === "animetosho") return { ...base, status: "answered", ms: 0 };
         if (NO_CATEGORY.has(x.indexerId)) return { ...base, status: "error", ms: 2, error: "category_unsupported" };
+        if (!q.firstResults) return { ...base, status: "pending", ms: 1 };
         if (!state.attended) return { ...base, status: "skipped", ms: 0 };
         if (!state.empty && /Some Album/.test(String(q.query))) {
           if (x.indexerId === "prowlarr-1") { cands.push(RAR); return { ...base, status: "answered", results: 1, ms: 300 }; }
@@ -292,7 +294,8 @@ function liveHost(state: { attended: boolean; listing: boolean; empty?: boolean 
         }
         return { ...base, status: "answered", ms: 250 };
       });
-      return { candidates: cands, indexers };
+      const pending = indexers.filter((x) => x.status === "pending").map((x) => ({ indexerId: x.indexerId, indexer: x.indexer }));
+      return { candidates: cands, indexers, ...(pending.length > 0 ? { pending } : {}) };
     }
     if (q.kind === "usenet_check") return { candidates: [{ nzbUrl: q.nzbUrl, usenetCheck: { available: true, checked: 3, missing: 0 } }] };
     if (q.kind === "release_files") {
@@ -320,6 +323,7 @@ test("refused: the live log (skipped:6,error:3,answered:1, 0 results) answers pr
     clock.t += 500;
   }
   assert.ok(logs.some((l) => /indexers=skipped:6,error:3,answered:1/.test(l)), "the live answer was reproduced");
+  assert.ok(logs.some((l) => /kick-off song query/.test(l)), "a kick-off was sent (and answered pending) before the refusal");
   assert.ok(!logs.some((l) => /every song query was tried/.test(l)), "never 'every song query was tried'");
   assert.ok(!logs.some((l) => /resolve-album: done/.test(l)), "no album verdict");
   // The queue-time job on the same refusals: not done, nothing stored either.
@@ -380,4 +384,42 @@ test("refused: searchRefused ignores the plugin's own skipped ids and paused ind
   assert.equal(searchRefused(res([{ indexerId: "x", indexer: "Torrentio", status: "skipped" }]), ["torrentio"]), false);
   assert.equal(searchRefused(res([{ indexerId: "a", status: "skipped", reason: "paused_backoff" }]), []), false);
   assert.equal(searchRefused(res([{ indexerId: "a", status: "answered" }, { indexerId: "b", status: "error", error: "category_unsupported" }]), []), false);
+});
+
+test("refused: the skip list keeps Newznab/Torznab (even an anime-only one) and an add-on that has answered", () => {
+  const clock = { t: 1_760_000_000_000 };
+  const fleet = [
+    { indexerId: "nzb-anime", indexer: "AnimeTosho", kind: "newznab" },
+    { indexerId: "tor1", indexer: "Tor", kind: "torznab" },
+    { indexerId: "slsk", indexer: "SlskSource", kind: "addon" },
+    { indexerId: "tosho", indexer: "Anime Tosho", kind: "addon" },
+    { indexerId: "st1", indexer: "Torrentio", kind: "stremio" },
+  ];
+  let slskError = false;
+  const { resolver, calls, item } = setup((q) => {
+    if (q.kind === "indexers") return { candidates: [], indexers: fleet };
+    if (q.kind === "indexer_search") {
+      return {
+        candidates: [],
+        indexers: fleet.map((x) =>
+          x.indexerId === "slsk" && slskError
+            ? { indexerId: x.indexerId, status: "error", error: "category_unsupported" } // the add-on unreachable for a moment
+            : { indexerId: x.indexerId, status: "answered" }
+        ),
+      };
+    }
+    return { candidates: [] };
+  }, clock);
+  resolver.resolve({ item });
+  assert.deepEqual([...(searches(calls)[0].skipIndexers || [])].sort(), ["st1", "tosho"]);
+  slskError = true;
+  clock.t += 60_000;
+  calls.length = 0;
+  resolver.resolve({ item: { ...item, id: "tr-2", title: "Second Song" } as KindItem });
+  assert.ok(searches(calls).length > 0, "a search saw SlskSource's error");
+  calls.length = 0;
+  clock.t += 60_000;
+  resolver.resolve({ item: { ...item, id: "tr-3", title: "Third Song" } as KindItem });
+  assert.ok(searches(calls).length > 0);
+  for (const c of searches(calls)) assert.ok(!(c.skipIndexers || []).includes("slsk"), "SlskSource answered before: never left out on the error alone");
 });
