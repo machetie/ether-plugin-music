@@ -16,7 +16,7 @@ function genreHost(opts: { stubs?: boolean } = {}) {
   kvMap.set("kv:unreleased_seeded:v1", JSON.stringify({ v: 1, exp: Number.MAX_SAFE_INTEGER }));
   let now = Date.UTC(2026, 10, 22, 12, 0, 0);
   const lists: Record<number, number[] | "fail"> = {};
-  const state = { albumCalls: [] as number[], editorial: [] as number[], editorialFail: false, playlistFail: new Set<number>() };
+  const state = { tracksPer: 3, albumCalls: [] as number[], editorial: [] as number[], editorialFail: false, playlistFail: new Set<number>() };
   const env = {
     now: () => now,
     log: () => {},
@@ -33,11 +33,11 @@ function genreHost(opts: { stubs?: boolean } = {}) {
           now += 100;
           const id = Number(m[1]);
           if (state.playlistFail.has(id)) return { status: 500, body: "" };
-          const data = Array.from({ length: 3 }, (_, i) => {
+          const data = Array.from({ length: state.tracksPer }, (_, i) => {
             const n = id * 10 + i;
             return { id: n, title: `Song ${n}`, duration: 200, artist: { id: n + 7, name: `Artist ${n}` }, album: { id: n + 3, title: `Album ${n}`, cover_xl: "https://cdn.test/a.jpg" } };
           });
-          return { status: 200, body: JSON.stringify({ id, title: `List ${id}`, description: "d", nb_tracks: 3, fans: 1000 + id, picture_xl: "https://cdn.test/p.jpg", tracks: { data } }) };
+          return { status: 200, body: JSON.stringify({ id, title: `List ${id}`, description: "d", nb_tracks: state.tracksPer, fans: 1000 + id, picture_xl: "https://cdn.test/p.jpg", tracks: { data } }) };
         }
         m = /\/album\/(\d+)$/.exec(req.url);
         if (m) {
@@ -49,6 +49,10 @@ function genreHost(opts: { stubs?: boolean } = {}) {
             artist: { id: a + 4, name: `Artist ${a}` }, genres: { data: [{ id: 464, name: "Metal" }] },
             tracks: { data: [{ id: a - 3, title: `Song ${a - 3}`, duration: 200, track_position: 1, disk_number: 1, artist: { id: a + 4, name: `Artist ${a}` } }] },
           }) };
+        }
+        m = /\/artist\/(\d+)$/.exec(req.url);
+        if (m) {
+          return { status: 200, body: JSON.stringify({ id: Number(m[1]), name: `Artist ${m[1]}`, nb_fan: 1234, nb_album: 3, picture_xl: "https://cdn.test/ar.jpg", picture_big: "https://cdn.test/ar-b.jpg" }) };
         }
         m = /\/chart\/(\d+)\/playlists/.exec(req.url);
         if (m) {
@@ -280,7 +284,11 @@ test("R2) no stored copy anywhere (evicted) for albums the host holds: no album 
     const page = h.make().changes(`v6-1.${++n}`);
     assert.deepEqual(page.deletes, []);
     sent.push(...page.upserts);
-    for (const u of page.upserts) if (u.level === "playlist") playlists.set(u.id, (u as any).members.length);
+    for (const u of page.upserts) if (u.level === "playlist") {
+      // Deezer lists 3 tracks per playlist: it is never sent with fewer, from the very first call.
+      assert.equal((u as any).members.length, 3, `${u.id} members on call ${i + 1}`);
+      playlists.set(u.id, (u as any).members.length);
+    }
   }
   const itemsOf = (level: string) => sent.filter((u) => u.level === level && /^(al|tr)-/.test(u.id));
   assert.ok(itemsOf("album").length > 0 && itemsOf("track").length > 0, "albums and tracks were sent once their full records were loaded");
@@ -295,8 +303,43 @@ test("R2) no stored copy anywhere (evicted) for albums the host holds: no album 
     assert.ok(t.released && t.released > 0, `${t.id} released`);
     assert.ok(((t.fields as any).genres || []).length > 0, `${t.id} genres`);
   }
+  // Artists are only ever sent with full fields (a read record, genres from the album): never a bare stub.
+  const artists = sent.filter((u) => u.level === "artist");
+  for (const a of artists) {
+    assert.ok(a.art && a.art.length > 0, `${a.id} art`);
+    assert.ok(((a.fields as any).genres || []).includes("Metal"), `${a.id} genres`);
+    assert.equal((a.fields as any).popularity, 1234, `${a.id} popularity`);
+  }
   // Every row is non-empty at the end, with every member listed and sent.
   for (const id of ["pl-5001", "pl-5002", "pl-5003", "pl-5011", "pl-5012"]) assert.equal(playlists.get(id), 3, id);
   const ids = new Set(sent.map((u) => u.id));
   for (const u of sent.filter((x) => x.level === "playlist")) for (const m of (u as any).members) assert.ok(ids.has(m), `${m} member was sent`);
+});
+
+test("R3) a playlist lists all 50 members from the first call; with 30 of them stored the host's list read returns 30 and nothing is sent for the rest but their queued albums", () => {
+  const h = genreHost({ stubs: false });
+  h.state.tracksPer = 50;
+  h.lists[METAL] = [5001];
+  // Playlist 5001's tracks are 50010..50059 on albums 50013..50062. The host stores 30 of them (from earlier syncs); the plugin's copies are gone.
+  const hostStored = new Set<string>(Array.from({ length: 30 }, (_, i) => `tr-${50010 + i}`));
+  // (The genre lists are read 6 per call, Metal is the 8th: it appears on the second call.)
+  let page = h.make().changes("v6-1.1");
+  let n = 1;
+  while (!page.upserts.some((u) => u.id === "pl-5001") && n < 5) { h.advance(7 * 3600_000); page = h.make().changes(`v6-1.${++n}`); }
+  const pl = page.upserts.find((u) => u.id === "pl-5001") as any;
+  assert.equal(pl.members.length, 50, "all 50 member ids");
+  assert.deepEqual(pl.members, Array.from({ length: 50 }, (_, i) => `tr-${50010 + i}`), "in Deezer's order");
+  assert.equal(pl.childCount, 50);
+  // The host joins members with its stored items (pluginitems/members.go): what is not stored is skipped.
+  const read = pl.members.filter((m: string) => hostStored.has(m));
+  assert.equal(read.length, 30);
+  // What was sent for the other members (loaded in this call's own budget) is full: genres, date, index; artists likewise.
+  for (const u of page.upserts.filter((x) => x.level === "album")) assert.ok(((u.fields as any).genres || []).length > 0 && u.released && u.leafCount !== undefined, u.id);
+  for (const u of page.upserts.filter((x) => x.level === "track")) assert.ok(u.index !== undefined && u.released, u.id);
+  for (const u of page.upserts.filter((x) => x.level === "artist")) assert.ok(u.art && u.art.length > 0 && ((u.fields as any).genres || []).length > 0, u.id);
+  // Later calls send them in full, and the playlist stays at 50.
+  const later: KindItem[] = [];
+  for (let i = n + 1; i < n + 11; i++) { h.advance(7 * 3600_000); later.push(...h.make().changes(`v6-1.${i}`).upserts); }
+  assert.ok(later.filter((u) => u.level === "track").length > 0);
+  for (const p of later.filter((u) => u.id === "pl-5001")) assert.equal((p as any).members.length, 50);
 });

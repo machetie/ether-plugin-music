@@ -25,7 +25,6 @@ import {
 } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
 import { UNRELEASED_SEED } from "./unreleased-seed.ts";
-import { STALE_CHARTING_ALBUMS } from "./charting-stale-seed.ts";
 import { DEFAULT_CHART_COUNTRIES, parseChartCountriesEx, type ChartCountry } from "./charts.ts";
 import { GENRE_CHARTS, GENRE_TO_DEEZER_ID, ICONIC_ARTISTS, DECADE_QUERIES } from "./curated.ts";
 import {
@@ -229,19 +228,19 @@ function importTrackOf(t: DeezerTrack): ImportTrack {
   };
 }
 export const PLAYLIST_MEMBERS = 50;
-/** Albums queued for a bounded load per playlist per call (breadth first: every playlist moves on, none hogs the loads). */
-const PLAYLIST_WANT_PER_CALL = 4;
-/** A playlist is first shown once this many of its members are ready (or all, when it has fewer). */
-const PLAYLIST_MIN_READY = 3;
-/** Albums waiting for a load: { q: [{ id, pri, fails }] } (small control key, never evicted), and the playlists missing members: { [id]: lastTry }. */
+/** Albums waiting for a full copy: { q: [{ id, pri, fails, sent }] } (small control key, never evicted). */
 const ALBUM_QUEUE_KEY = "kv:album_queue:v1";
-const PLAYLIST_PARTIAL_KEY = "kv:playlist_partial:v1";
-const ALBUM_QUEUE_MAX = 600;
+const ALBUM_QUEUE_MAX = 3000;
 const ALBUM_QUEUE_MAX_FAILS = 3;
-/** Album loads per /changes call for playlist members, their wall time, and playlists completed per call. */
-const HYDRATE_MAX_LOADS = 24;
-const HYDRATE_BUDGET_MS = 7_000;
-const PARTIAL_MAX_PER_CALL = 12;
+/** Album loads per /changes call for playlist members, albums sent per call, and sends per album. */
+const HYDRATE_MAX_LOADS = 30;
+const HYDRATE_MAX_SENDS = 60;
+const HYDRATE_SENDS = 2;
+const HYDRATE_BUDGET_MS = 6_000;
+/** One /changes call aims to end within this long (the host's limit is 30 s). */
+const CALL_TARGET_MS = 20_000;
+/** Artists sent in full by this plugin from the queue or the chart (so none is sent twice): number[]. */
+const ARTISTS_SENT_KEY = "kv:artists_sent:v1";
 /** A country chart lists all of its (up to 100) songs, in chart order. */
 export const CHART_MEMBERS = 100;
 const PLAYLISTS_BUCKET_KEY = "playlists_bucket";
@@ -514,6 +513,9 @@ export class MusicCatalog {
   private loggedUnknownCharts = "";
   /** Albums a playlist member needed that have no stored copy (filled by playlistTrackItems, taken by playlistItems). */
   private wantedAlbums: number[] = [];
+  private artistReads = 0;
+  /** When this /changes call began (before the curated seed is read): every step's budget counts from here. */
+  private callStartMs = 0;
   private genreMemo: { lists: Record<string, number[]>; unknown: Set<string>; pending: boolean } | null = null;
   /** The response number the host sent back as `since`, and the one this /changes call returns. */
   private sinceSeq = 0;
@@ -1987,6 +1989,7 @@ export class MusicCatalog {
     const callStartMs = this.env.now();
     this.mergeUnreleasedSeed();
     this.genreMemo = null;
+    this.artistReads = 0;
     const page = this.changesRaw(since);
     const hidden = this.hideUnreleased(page.upserts || []);
     const upserts = [...hidden];
@@ -2137,6 +2140,7 @@ export class MusicCatalog {
     // response proves that response was stored; a `since` below it proves it was not (lost).
     const { base: sinceBase, seq: sinceSeq, numbered } = splitCursor(since);
     this.sinceSeq = sinceSeq;
+    this.callStartMs = this.env.now();
     this.sinceNumbered = numbered;
     this.promoteCharts(sinceSeq);
     this.callSeq = Math.max(this.cache.get<number>(CHANGES_SEQ_KEY) || 0, sinceSeq) + 1;
@@ -2153,11 +2157,10 @@ export class MusicCatalog {
           upserts.push(it);
         }
       };
-      this.refreshPlaylists(bucket, 12_000, push);
+      this.refreshPlaylists(bucket, this.roomMs(this.callStartMs, 12_000, 7_000, 3_000), push);
       // Last, with what is left: the albums playlist members wait for, then the playlists they complete.
-      this.hydrateQueuedAlbums(Math.min(HYDRATE_BUDGET_MS, 20_000 - (this.env.now() - sameStart)));
-      this.refreshPartialPlaylists(Math.min(5_000, 22_000 - (this.env.now() - sameStart)), push);
-      for (const it of this.drainStubBackfill(18_000 - (this.env.now() - sameStart))) {
+      this.hydrateQueuedAlbums(this.roomMs(this.callStartMs, HYDRATE_BUDGET_MS, 4_500), push);
+      for (const it of this.drainStubBackfill(this.roomMs(this.callStartMs, 18_000, 1_500))) {
         if (!seen.has(it.id)) upserts.push(it);
       }
       return { upserts, deletes: removed, nextCursor, complete: true };
@@ -2213,7 +2216,7 @@ export class MusicCatalog {
     const refreshedArtists = seed.artists.slice(0, maxArtists);
     for (const ar of refreshedArtists) {
       // Stops early enough to leave the chart refresh below its guaranteed slice.
-      if (this.env.now() - startMs > 15000) break;
+      if (this.env.now() - this.callStartMs > 8000) break;
       pushItem(this.buildArtistItem(ar));
       const concerts = getCuratedConcertsForArtist(ar.deezerId);
       for (let ci = 0; ci < concerts.length; ci++) {
@@ -2246,21 +2249,28 @@ export class MusicCatalog {
     const removed = this.removedCharts();
     // Charts always get a slice of the call: without the floor a slow curated refresh (cold
     // caches expire together) would leave them no time, bucket after bucket.
-    this.refreshPlaylists(bucket, Math.max(14_000 - (this.env.now() - startMs), 5_000), pushItem);
-    // The playlist members' albums get their own slice (7 s), then the partial playlists theirs.
-    this.hydrateQueuedAlbums(Math.min(HYDRATE_BUDGET_MS, 28_000 - (this.env.now() - startMs)));
-    this.refreshPartialPlaylists(Math.min(4_000, 29_000 - (this.env.now() - startMs)), pushItem);
+    // Every step gets what is left of CALL_TARGET_MS minus the longest read it can still start (the whole call stays
+    // about 20 s; the host's limit is 30 s): the playlists keep a floor of 3 s, then the albums their members wait for.
+    this.refreshPlaylists(bucket, this.roomMs(this.callStartMs, 12_000, 7_000, 3_000), pushItem);
+    this.hydrateQueuedAlbums(this.roomMs(this.callStartMs, HYDRATE_BUDGET_MS, 4_500), pushItem);
     this.recordArtlessArtists(upserts);
     // Drain any queued stub artists/albums from prior search()/expand() calls within remaining budget.
-    const remainingBudget = 26_000 - (this.env.now() - startMs);
+    const remainingBudget = this.roomMs(this.callStartMs, 18_000, 1_500);
     for (const bf of this.drainStubBackfill(remainingBudget)) {
       pushItem(bf);
     }
     // Last, and only with time to spare: re-emit stored albums whose "New Release" tag is out of date.
-    const sweepLeft = Math.min(NEW_RELEASE_SWEEP_BUDGET_MS, 24_000 - (this.env.now() - startMs));
+    const sweepLeft = Math.min(NEW_RELEASE_SWEEP_BUDGET_MS, this.roomMs(this.callStartMs, NEW_RELEASE_SWEEP_BUDGET_MS, 500));
     for (const it of this.sweepNewReleaseDrift(sweepLeft, seed.artists)) pushItem(it);
 
     return { upserts, deletes: removed, nextCursor, complete: true };
+  }
+
+  /** What is left of one call's CALL_TARGET_MS for a step that may still start one network read of up to `overshoot` ms: at most `limit`, at least `floor`. */
+  private roomMs(callStartMs: number, limit: number, overshoot: number, floor = 0): number {
+    const elapsed = this.env.now() - callStartMs;
+    // The floor (a guaranteed slice) only holds while the call is still young; a slow curated seed uses the time up.
+    return Math.max(elapsed < 12_000 ? floor : 0, Math.min(limit, CALL_TARGET_MS - elapsed - overshoot));
   }
 
   /** Called first in every /changes call with the response number the host sent back. A staged
@@ -3457,7 +3467,6 @@ export class MusicCatalog {
     // route, where the viewer imports tracks Ether may not hold at all) may describe it as Deezer does.
     const canonical = this.storedAlbum(albumExternalId(albumId));
     if (!canonical && !stubs) {
-      this.wantedAlbums.push(albumId);
       return null;
     }
     const parentArtist = canonical?.deezerArtistId || artistId;
@@ -3563,34 +3572,46 @@ export class MusicCatalog {
     if (!playlist || playlist.tracks.length === 0) return [];
     const out: KindItem[] = [];
     const members: string[] = [];
-    let pendingMembers = 0;
     const artists = new Set<number>();
     const albums = new Set<number>();
     const previous = tracked && incremental ? this.cache.get<string[]>(chartMembersKey(pick.id)) : null;
     const had = new Set(Array.isArray(previous) ? previous : []);
-    // A member is only ever sent from a full stored copy of its album; one without is left out for now, its
-    // album queued (a few per playlist per call, so every playlist moves on) and the playlist re-sent as they load.
+    // The playlist always lists every member Deezer lists (the host skips the ones it does not hold when the
+    // list is read, pluginitems/members.go: members JOIN plugin_items), so it never shrinks. Item rows go out
+    // only from a full stored copy of the album; members without one are queued for a bounded load and
+    // arrive in full later (hydrateQueuedAlbums). No stub is ever sent for them.
     const wanted: number[] = [];
-    let total = 0;
+    let curatedArtists: Set<number> | null = null;
     for (const tr of playlist.tracks.slice(0, chart ? CHART_MEMBERS : PLAYLIST_MEMBERS)) {
-      total++;
-      if (tr?.id && had.has(trackExternalId(tr.id))) {
-        if (!members.includes(trackExternalId(tr.id))) members.push(trackExternalId(tr.id));
+      if (!tr?.id || !tr.album?.id || !tr.artist?.id) continue;
+      const tid = trackExternalId(tr.id);
+      if (members.includes(tid)) continue;
+      const albumKey = albumExternalId(tr.album.id);
+      // Known not out yet: not listed (the host holds no such track).
+      const info = this.knownAlbumInfo(albumKey);
+      if (info.sec > 0 && this.isUnreleased(info.sec)) continue;
+      members.push(tid);
+      if (had.has(tid)) continue;
+      if (testHooks.playlistStubs) {
+        this.playlistTrackItems(tr, artists, albums, out, true);
         continue;
       }
-      this.wantedAlbums = [];
-      const id = this.playlistTrackItems(tr, artists, albums, out);
-      if (id && !members.includes(id)) members.push(id);
-      else if (!id && this.wantedAlbums.length > 0 && wanted.length < PLAYLIST_WANT_PER_CALL && !wanted.includes(this.wantedAlbums[0])) wanted.push(this.wantedAlbums[0]);
-      else if (!id && this.wantedAlbums.length > 0) pendingMembers++;
+      const stored = this.storedAlbum(albumKey);
+      if (!stored) {
+        if (!wanted.includes(tr.album.id)) wanted.push(tr.album.id);
+        continue;
+      }
+      if (albums.has(tr.album.id) || !stored.tracks.some((t) => t.id === tid)) continue;
+      albums.add(tr.album.id);
+      // The artist of a stored album is in the host; only a curated one (a full row) is sent along.
+      curatedArtists ||= new Set(this.getCuratedSeed(false).artists.map((a) => a.deezerId));
+      if (stored.deezerArtistId && curatedArtists.has(stored.deezerArtistId) && !artists.has(stored.deezerArtistId)) {
+        artists.add(stored.deezerArtistId);
+        out.push(this.artistItemFor(stored.deezerArtistId, stored.artistName));
+      }
+      out.push(this.buildAlbumItem(stored), ...this.buildTrackItems(stored));
     }
-    this.wantedAlbums = [];
-    if (wanted.length > 0 || pendingMembers > 0) {
-      this.queueAlbums(wanted, pick.chart ? 0 : Math.min(...(pick.genres?.map((g) => g.pos) || [pick.editorial ? 1 : 9])));
-      this.notePartial(pick.id, true);
-    } else this.notePartial(pick.id, false);
-    // A playlist never sent before shows nothing until a few of its members are ready.
-    if (had.size === 0 && members.length < Math.min(PLAYLIST_MIN_READY, total)) return [];
+    this.queueAlbums(wanted, pick.chart ? 0 : Math.min(...(pick.genres?.map((g) => g.pos) || [pick.editorial ? 1 : 9])));
     // Tracks of albums that are not out yet are neither emitted nor listed: the member record staged
     // below is what the next incremental refresh trusts, so a hidden track in it would never come back.
     const visible = this.hideUnreleasedEx(out);
@@ -3653,7 +3674,7 @@ export class MusicCatalog {
   /** Adds albums to the load queue (once each, best `pri` first when taken, at most ALBUM_QUEUE_MAX). */
   private queueAlbums(ids: number[], pri: number): void {
     if (ids.length === 0) return;
-    const rec = this.cache.get<{ q: Array<{ id: number; pri: number; fails: number }> }>(ALBUM_QUEUE_KEY, { fresh: true }) || { q: [] };
+    const rec = this.cache.get<{ q: Array<{ id: number; pri: number; fails: number; sent?: number }> }>(ALBUM_QUEUE_KEY, { fresh: true }) || { q: [] };
     const q = Array.isArray(rec.q) ? rec.q : [];
     const have = new Set(q.map((e) => e.id));
     let changed = false;
@@ -3666,90 +3687,88 @@ export class MusicCatalog {
     if (changed) this.cache.set(ALBUM_QUEUE_KEY, { q }, 3650 * DAY_MS);
   }
 
-  /** Notes whether a playlist went out with members missing (so a later call completes it). */
-  private notePartial(playlistId: number, partial: boolean): void {
-    const rec = this.cache.get<Record<string, number>>(PLAYLIST_PARTIAL_KEY, { fresh: true }) || {};
-    const key = String(playlistId);
-    if (partial === (key in rec)) return;
-    if (partial) rec[key] = 0;
-    else delete rec[key];
-    this.cache.set(PLAYLIST_PARTIAL_KEY, rec, 3650 * DAY_MS);
+  /**
+   * An artist row for a newly seen album, only from full fields: a curated artist in full, else (an artist
+   * the plugin has never loaded and has not sent) Deezer's artist record loaded within the caller's budget,
+   * with the album's genres and era. Never a bare stub, never for an artist the host most likely holds.
+   */
+  private fullArtistItem(album: CanonicalAlbum): KindItem | null {
+    const id = album.deezerArtistId;
+    if (!id) return null;
+    const curated = this.getCuratedSeed(false).artists.find((a) => a.deezerId === id);
+    if (curated) return this.buildArtistItem(curated);
+    const sent = this.cache.get<number[]>(ARTISTS_SENT_KEY) || [];
+    if (sent.includes(id) || this.dz.getCachedArtist(id) || album.genres.length === 0) return null;
+    // A few reads per call, so they never starve the album loads of the rate gate.
+    if (this.artistReads >= 4 || this.dz.freeRateSlots() < 12) return null;
+    this.artistReads++;
+    const a = this.dz.getArtist(id);
+    if (!a || !a.name || !(a.picture_xl || a.picture_big)) return null;
+    const { year, unixSec } = parseReleaseDate(album.releaseDate);
+    this.cache.set(ARTISTS_SENT_KEY, [...sent, id].slice(-4000), 3650 * DAY_MS);
+    return this.buildArtistItem({
+      deezerId: id, name: a.name, pictureXL: a.picture_xl || "", pictureBig: a.picture_big || a.picture_medium || "",
+      fans: a.nb_fan || 0, nbAlbum: a.nb_album || 0, genres: album.genres.slice(0, 3), curation: [], chartAlbumIds: [], newReleaseAlbumIds: [],
+      classic: false, era: decadeOfYear(album.year || year), chartBonus: 0, latestReleaseSec: unixSec, latestYear: album.year || year,
+    });
   }
 
   /**
-   * Loads queued albums (best playlist place first) through the canonical loader, which stores their full
-   * copies: at most HYDRATE_MAX_LOADS and `budgetMs` per call, only while the rate gate has room. A load that
-   * fails is retried on later calls and dropped after ALBUM_QUEUE_MAX_FAILS.
+   * The member albums no full copy exists for are loaded here, in this call's own budget (at most
+   * HYDRATE_MAX_LOADS loads and `budgetMs`, rate gate respected), best playlist place first, and sent in full
+   * (album, its tracks, and the artist when new), on HYDRATE_SENDS calls (a lost response must not lose them).
+   * Playlists already list all their members; the host skips those it does not hold until these arrive.
+   * A load that fails is retried and dropped after ALBUM_QUEUE_MAX_FAILS.
    */
-  private hydrateQueuedAlbums(budgetMs: number): number {
+  private hydrateQueuedAlbums(budgetMs: number, push: (it: KindItem) => void): number {
     if (budgetMs < 800) return 0;
-    const rec = this.cache.get<{ q: Array<{ id: number; pri: number; fails: number }> }>(ALBUM_QUEUE_KEY, { fresh: true });
+    const rec = this.cache.get<{ q: Array<{ id: number; pri: number; fails: number; sent?: number }> }>(ALBUM_QUEUE_KEY, { fresh: true });
     if (!rec || !Array.isArray(rec.q) || rec.q.length === 0) return 0;
     const startMs = this.env.now();
-    const order = rec.q.map((e, i) => ({ e, i })).sort((a, b) => a.e.pri - b.e.pri || a.i - b.i).map((x) => x.e);
-    const done = new Set<number>();
+    const order = rec.q.map((e, i) => ({ e, i })).sort((a, b) => (b.e.sent || 0) - (a.e.sent || 0) || a.e.pri - b.e.pri || a.i - b.i).map((x) => x.e);
+    const gone = new Set<number>();
     let loads = 0;
+    let sentAlbums = 0;
+    const parents = this.cache.get<Record<string, number>>("exp:alb_parent:v1") || {};
     for (const e of order) {
-      if (this.storedAlbum(albumExternalId(e.id))) { done.add(e.id); continue; }
-      if (loads >= HYDRATE_MAX_LOADS || this.env.now() - startMs >= budgetMs || this.dz.freeRateSlots() < CHART_REFRESH_MIN_SLOTS) break;
-      loads++;
-      try {
-        const res = this.loadCanonicalAlbumResult(e.id, {
-          allowMusicBrainz: false,
-          timeoutMs: Math.max(500, Math.min(2_000, budgetMs - (this.env.now() - startMs))),
-        });
-        if (res.album && !res.album.incomplete && res.album.tracks.length > 0) done.add(e.id);
-        else if (++e.fails >= ALBUM_QUEUE_MAX_FAILS) done.add(e.id);
-      } catch (err) {
-        rethrowHostFault(err);
-        if (err instanceof RateLimitError) break;
-        if (++e.fails >= ALBUM_QUEUE_MAX_FAILS) done.add(e.id);
+      if (sentAlbums >= HYDRATE_MAX_SENDS) break;
+      let album = this.storedAlbum(albumExternalId(e.id));
+      let loadedNow = false;
+      if (!album) {
+        if (loads >= HYDRATE_MAX_LOADS || this.env.now() - startMs >= budgetMs - 2_500 || this.dz.freeRateSlots() < CHART_REFRESH_MIN_SLOTS) continue;
+        loads++;
+        try {
+          const res = this.loadCanonicalAlbumResult(e.id, {
+            allowMusicBrainz: false,
+            timeoutMs: Math.max(500, Math.min(2_000, budgetMs - (this.env.now() - startMs))),
+          });
+          if (res.album && !res.album.incomplete && res.album.tracks.length > 0) {
+            album = res.album;
+            loadedNow = true;
+          } else if (++e.fails >= ALBUM_QUEUE_MAX_FAILS) gone.add(e.id);
+        } catch (err) {
+          rethrowHostFault(err);
+          if (err instanceof RateLimitError) break;
+          if (++e.fails >= ALBUM_QUEUE_MAX_FAILS) gone.add(e.id);
+        }
+        if (!album) continue;
       }
+      const item = this.buildAlbumItem(album);
+      const override = parents[String(e.id)];
+      if (override && override > 0) item.parentId = artistExternalId(override);
+      // The artist of an album that is new to the plugin, from full fields only (it may cost one bounded read).
+      if (loadedNow && this.env.now() - startMs < budgetMs - 2_500) {
+        const artist = this.fullArtistItem(album);
+        if (artist) push(artist);
+      }
+      push(item);
+      for (const t of this.buildTrackItems(album)) push(t);
+      sentAlbums++;
+      e.sent = (e.sent || 0) + 1;
+      if (e.sent >= HYDRATE_SENDS) gone.add(e.id);
     }
-    this.cache.set(ALBUM_QUEUE_KEY, { q: rec.q.filter((e) => !done.has(e.id)) }, 3650 * DAY_MS);
+    this.cache.set(ALBUM_QUEUE_KEY, { q: rec.q.filter((e) => !gone.has(e.id)) }, 3650 * DAY_MS);
     return loads;
-  }
-
-  /** Re-sends playlists that went out with members missing, oldest try first, now that more albums are stored. */
-  private refreshPartialPlaylists(budgetMs: number, push: (it: KindItem) => void): void {
-    if (budgetMs < 800) return;
-    const rec = this.cache.get<Record<string, number>>(PLAYLIST_PARTIAL_KEY, { fresh: true });
-    if (!rec || Object.keys(rec).length === 0) return;
-    let picks: PlaylistPick[];
-    try {
-      picks = this.playlistPicksEx().picks;
-    } catch (err) {
-      rethrowHostFault(err);
-      return;
-    }
-    const byId = new Map(picks.map((p) => [p.id, p]));
-    const startMs = this.env.now();
-    const ids = Object.keys(rec).sort((a, b) => rec[a] - rec[b]).slice(0, PARTIAL_MAX_PER_CALL);
-    for (const key of ids) {
-      if (this.env.now() - startMs >= budgetMs || this.dz.freeRateSlots() < CHART_REFRESH_MIN_SLOTS) break;
-      const pick = byId.get(Number(key));
-      if (!pick) {
-        this.notePartial(Number(key), false);
-        continue;
-      }
-      let items: KindItem[] = [];
-      try {
-        items = this.playlistItems(pick, true);
-      } catch (err) {
-        rethrowHostFault(err);
-        if (err instanceof RateLimitError) break;
-        continue;
-      }
-      const again = this.cache.get<Record<string, number>>(PLAYLIST_PARTIAL_KEY, { fresh: true }) || {};
-      if (key in again) {
-        again[key] = this.env.now();
-        this.cache.set(PLAYLIST_PARTIAL_KEY, again, 3650 * DAY_MS);
-      }
-      if (items.length > 0) {
-        this.noteOffered(pick);
-        for (const it of items) push(it);
-      }
-    }
   }
 
   /** Tracks which playlists carry the genre tag on the host, so one that left every list is re-sent without it. */
