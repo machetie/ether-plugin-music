@@ -242,6 +242,10 @@ const HYDRATE_BUDGET_MS = 6_000;
 const CALL_TARGET_MS = 20_000;
 /** Artists sent in full by this plugin from the queue or the chart (so none is sent twice): number[]. */
 const ARTISTS_SENT_KEY = "kv:artists_sent:v1";
+const ARTISTS_SENT_MAX = 20_000;
+/** Artist reads per /changes call (cached or not), and the entry age after which a queued album that never got its artist is dropped. */
+const HYDRATE_MAX_ARTIST_READS = 24;
+const ALBUM_QUEUE_MAX_AGE_MS = 14 * DAY_MS;
 /** A country chart lists all of its (up to 100) songs, in chart order. */
 export const CHART_MEMBERS = 100;
 const PLAYLISTS_BUCKET_KEY = "playlists_bucket";
@@ -3921,65 +3925,85 @@ export class MusicCatalog {
     if (changed) this.cache.set(ALBUM_QUEUE_KEY, { q }, 3650 * DAY_MS);
   }
 
+  /** The artists this plugin has sent in full in an earlier response (one compact KV key: base-36 ids, comma separated). */
+  private artistsSent(): Set<number> {
+    const raw = this.cache.get<string>(ARTISTS_SENT_KEY, { fresh: true });
+    const out = new Set<number>();
+    if (typeof raw === "string") for (const t of raw.split(",")) { const n = parseInt(t, 36); if (n > 0) out.add(n); }
+    return out;
+  }
+
+  private saveArtistsSent(ids: Set<number>): boolean {
+    const list = Array.from(ids).slice(-ARTISTS_SENT_MAX);
+    return this.cache.set(ARTISTS_SENT_KEY, list.map((n) => n.toString(36)).join(","), 3650 * DAY_MS);
+  }
+
   /**
-   * An artist row for a newly seen album, only from full fields: a curated artist in full, else (an artist
-   * the plugin has never loaded and has not sent) Deezer's artist record loaded within the caller's budget,
-   * with the album's genres and era. Never a bare stub, never for an artist the host most likely holds.
+   * The artist row an album's parent needs, always from full fields: a curated artist as the seed builds it, else
+   * the artist's Deezer record (cached or read; a cached record is a reason to send, not to skip) with the album's
+   * genres (the way an artist expansion fills them; none known gives the same default every full artist row had).
+   * Null when the record cannot be had in this call's read budget, so the caller keeps the album queued.
    */
-  private fullArtistItem(album: CanonicalAlbum): KindItem | null {
-    const id = album.deezerArtistId;
-    if (!id) return null;
-    const curated = this.getCuratedSeed(false).artists.find((a) => a.deezerId === id);
+  private fullArtistItem(album: CanonicalAlbum, artistId: number): KindItem | null {
+    const curated = this.getCuratedSeed(false).artists.find((a) => a.deezerId === artistId);
     if (curated) return this.buildArtistItem(curated);
-    const sent = this.cache.get<number[]>(ARTISTS_SENT_KEY) || [];
-    if (sent.includes(id) || this.dz.getCachedArtist(id) || album.genres.length === 0) return null;
-    // A few reads per call, so they never starve the album loads of the rate gate.
-    if (this.artistReads >= 4 || this.dz.freeRateSlots() < 12) return null;
+    if (this.artistReads >= HYDRATE_MAX_ARTIST_READS || this.dz.freeRateSlots() < CHART_REFRESH_MIN_SLOTS) return null;
     this.artistReads++;
-    const a = this.dz.getArtist(id);
-    if (!a || !a.name || !(a.picture_xl || a.picture_big)) return null;
+    const a = this.dz.getArtist(artistId);
+    if (!a || !a.name) return null;
     const { year, unixSec } = parseReleaseDate(album.releaseDate);
-    this.cache.set(ARTISTS_SENT_KEY, [...sent, id].slice(-4000), 3650 * DAY_MS);
     return this.buildArtistItem({
-      deezerId: id, name: a.name, pictureXL: a.picture_xl || "", pictureBig: a.picture_big || a.picture_medium || "",
+      deezerId: artistId, name: a.name, pictureXL: a.picture_xl || "", pictureBig: a.picture_big || a.picture_medium || "",
       fans: a.nb_fan || 0, nbAlbum: a.nb_album || 0, genres: album.genres.slice(0, 3), curation: [], chartAlbumIds: [], newReleaseAlbumIds: [],
       classic: false, era: decadeOfYear(album.year || year), chartBonus: 0, latestReleaseSec: unixSec, latestYear: album.year || year,
     });
   }
 
   /**
-   * The member albums no full copy exists for are loaded here, in this call's own budget (at most
-   * HYDRATE_MAX_LOADS loads and `budgetMs`, rate gate respected), best playlist place first, and sent in full
-   * (album, its tracks, and the artist when new), on HYDRATE_SENDS calls (a lost response must not lose them).
-   * Playlists already list all their members; the host skips those it does not hold until these arrive.
-   * A load that fails is retried and dropped after ALBUM_QUEUE_MAX_FAILS.
+   * The member albums no full copy exists for are loaded here, in this call's own budget (at most HYDRATE_MAX_LOADS
+   * loads and `budgetMs`, rate gate respected), best playlist place first, and sent in full on HYDRATE_SENDS calls
+   * (a lost response must not lose them). Playlists already list all their members; the host skips those it does
+   * not hold until these arrive.
+   *
+   * An album (and its tracks) goes out only together with a full row for its parent artist, in the same response,
+   * or when the plugin has a durable record that it sent that artist in full in an earlier response
+   * (kv:artists_sent:v1). The artist row travels with both sends of the album's first artist and is recorded after
+   * the second. Albums whose artist is not yet available stay queued (artists first: entries already stored are served
+   * before new loads, and a load starts only while artist reads are left), and are dropped, never sent bare, after
+   * ALBUM_QUEUE_MAX_AGE_MS. A load that fails is retried and dropped after ALBUM_QUEUE_MAX_FAILS.
    */
   private hydrateQueuedAlbums(budgetMs: number, push: (it: KindItem) => void): number {
     if (budgetMs < 800) return 0;
-    const rec = this.cache.get<{ q: Array<{ id: number; pri: number; fails: number; sent?: number }> }>(ALBUM_QUEUE_KEY, { fresh: true });
+    type Entry = { id: number; pri: number; fails: number; sent?: number; at?: number };
+    const rec = this.cache.get<{ q: Entry[] }>(ALBUM_QUEUE_KEY, { fresh: true });
     if (!rec || !Array.isArray(rec.q) || rec.q.length === 0) return 0;
     const startMs = this.env.now();
-    const order = rec.q.map((e, i) => ({ e, i })).sort((a, b) => (b.e.sent || 0) - (a.e.sent || 0) || a.e.pri - b.e.pri || a.i - b.i).map((x) => x.e);
+    const nowMs = startMs;
+    const known = this.artistsSent();
+    const sentNow = new Set<number>();
     const gone = new Set<number>();
     let loads = 0;
     let sentAlbums = 0;
     const parents = this.cache.get<Record<string, number>>("exp:alb_parent:v1") || {};
-    for (const e of order) {
+    // Entries whose album is already stored come first (they cost no load), the rest by playlist place.
+    const order = rec.q.map((e, i) => ({ e, i, stored: Boolean(this.storedAlbum(albumExternalId(e.id))) }))
+      .sort((a, b) => Number(b.stored) - Number(a.stored) || (b.e.sent || 0) - (a.e.sent || 0) || a.e.pri - b.e.pri || a.i - b.i);
+    for (const { e } of order) {
+      if (!e.at) e.at = nowMs;
+      if (nowMs - e.at > ALBUM_QUEUE_MAX_AGE_MS) { gone.add(e.id); continue; }
       if (sentAlbums >= HYDRATE_MAX_SENDS) break;
       let album = this.storedAlbum(albumExternalId(e.id));
-      let loadedNow = false;
       if (!album) {
-        if (loads >= HYDRATE_MAX_LOADS || this.env.now() - startMs >= budgetMs - 2_500 || this.dz.freeRateSlots() < CHART_REFRESH_MIN_SLOTS) continue;
+        // A new load starts only if its artist can still be read afterwards.
+        if (loads >= HYDRATE_MAX_LOADS || this.artistReads >= HYDRATE_MAX_ARTIST_READS || this.env.now() - startMs >= budgetMs - 2_500 || this.dz.freeRateSlots() < CHART_REFRESH_MIN_SLOTS) continue;
         loads++;
         try {
           const res = this.loadCanonicalAlbumResult(e.id, {
             allowMusicBrainz: false,
             timeoutMs: Math.max(500, Math.min(2_000, budgetMs - (this.env.now() - startMs))),
           });
-          if (res.album && !res.album.incomplete && res.album.tracks.length > 0) {
-            album = res.album;
-            loadedNow = true;
-          } else if (++e.fails >= ALBUM_QUEUE_MAX_FAILS) gone.add(e.id);
+          if (res.album && !res.album.incomplete && res.album.tracks.length > 0) album = res.album;
+          else if (++e.fails >= ALBUM_QUEUE_MAX_FAILS) gone.add(e.id);
         } catch (err) {
           rethrowHostFault(err);
           if (err instanceof RateLimitError) break;
@@ -3990,17 +4014,26 @@ export class MusicCatalog {
       const item = this.buildAlbumItem(album);
       const override = parents[String(e.id)];
       if (override && override > 0) item.parentId = artistExternalId(override);
-      // The artist of an album that is new to the plugin, from full fields only (it may cost one bounded read).
-      if (loadedNow && this.env.now() - startMs < budgetMs - 2_500) {
-        const artist = this.fullArtistItem(album);
-        if (artist) push(artist);
+      const artistNum = parseNumericId(item.parentId || "", "ar-") || album.deezerArtistId;
+      // The parent: sent in an earlier response, or sent now (with both sends of this album).
+      let artist: KindItem | null = null;
+      if (!known.has(artistNum) && !sentNow.has(artistNum)) {
+        artist = this.fullArtistItem(album, artistNum);
+        if (!artist) continue;
+        push(artist);
+        sentNow.add(artistNum);
       }
       push(item);
       for (const t of this.buildTrackItems(album)) push(t);
       sentAlbums++;
       e.sent = (e.sent || 0) + 1;
-      if (e.sent >= HYDRATE_SENDS) gone.add(e.id);
+      if (e.sent >= HYDRATE_SENDS) {
+        gone.add(e.id);
+        // After the second send the parent counts as sent in an earlier response.
+        if (sentNow.has(artistNum)) known.add(artistNum);
+      }
     }
+    if (known.size > 0) this.saveArtistsSent(known);
     this.cache.set(ALBUM_QUEUE_KEY, { q: rec.q.filter((e) => !gone.has(e.id)) }, 3650 * DAY_MS);
     return loads;
   }
