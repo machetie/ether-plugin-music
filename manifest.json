@@ -363,6 +363,8 @@
                 "level": "track",
                 "sort": "rating",
                 "direction": "desc",
+                "facet": "curation",
+                "value": "Charting",
                 "layout": "tracks"
               },
               {
@@ -376,7 +378,7 @@
               },
               {
                 "key": "popular-charts",
-                "label": "Popular & charts",
+                "label": "Popular albums right now",
                 "level": "album",
                 "sort": "rating",
                 "direction": "desc",
@@ -723,6 +725,13 @@
               "key": "imdbId",
               "type": "string",
               "label": "IMDb ID",
+              "fact": false
+            },
+            {
+              "key": "chartScore",
+              "type": "float",
+              "label": "Chart score",
+              "indexed": true,
               "fact": false
             }
           ],

@@ -1548,12 +1548,13 @@ test("new release: a stored copy that carries the tag loses it on emit while the
   const album = h.catalog.loadCanonicalAlbum(77, { allowMusicBrainz: false })!;
   const stored = { ...album, curation: ["Charting", "New Release"] };
   const before = h.catalog.buildAlbumItem(stored);
-  assert.deepEqual((before.fields as any).curation, ["Charting"]);
-  assert.match(before.etag!, /^al4-77-1-1-/);
+  // "Charting" is decided by the current chart, not by a stored copy: it is not emitted.
+  assert.deepEqual((before.fields as any).curation, []);
+  assert.match(before.etag!, /^al4-77-1-0-/);
   h.setNow(Date.UTC(2026, 11, 5, 12, 0, 0));
   const after = h.catalog.buildAlbumItem(stored);
-  assert.deepEqual((after.fields as any).curation, ["Charting", "New Release"]);
-  assert.match(after.etag!, /^al4-77-1-2-/);
+  assert.deepEqual((after.fields as any).curation, ["New Release"]);
+  assert.match(after.etag!, /^al4-77-1-1-/);
   assert.notEqual(before.etag, after.etag);
 });
 
@@ -1600,12 +1601,12 @@ test("new release: a copy cached before its release gets the tag on emit once th
   const h = releaseCatalog("2026-12-04");
   const stored = storedAlbum(8, "2026-12-04", ["Charting"]) as any;
   const before = h.catalog.buildAlbumItem(stored);
-  assert.deepEqual(emittedCuration(before), ["Charting"]);
+  assert.deepEqual(emittedCuration(before), []);
   h.setNow(Date.UTC(2026, 11, 4, 12, 0, 0));
   const after = h.catalog.buildAlbumItem(stored);
-  assert.deepEqual(emittedCuration(after), ["Charting", "New Release"]);
-  assert.match(after.etag!, /^al4-8-1-2-/);
-  assert.match(before.etag!, /^al4-8-1-1-/);
+  assert.deepEqual(emittedCuration(after), ["New Release"]);
+  assert.match(after.etag!, /^al4-8-1-1-/);
+  assert.match(before.etag!, /^al4-8-1-0-/);
   // The stored copy is not changed by emitting.
   assert.deepEqual(stored.curation, ["Charting"]);
 });
@@ -1625,7 +1626,7 @@ test("new release: the 6-hour refresh re-emits stored albums whose tag is out of
   put(storedAlbum(102, "2026-11-20", ["Charting"]));                  // out since, untagged: gains it
   put(storedAlbum(103, "2026-11-20", ["New Release"]));               // in step
   put(storedAlbum(104, "2026-12-04", ["Charting"]));                  // in step
-  put(storedAlbum(105, "2020-01-01", ["Charting"]));                  // old, in step
+  put(storedAlbum(105, "2020-01-01", ["Charting"]));                  // old, stale Charting (not on the chart): re-emitted without it
   put(storedAlbum(106, "2026-10-01", ["New Release"], "compilation")); // compilation tagged: drops it
   put(storedAlbum(107, "2026-12-04", ["New Release"]));               // unreleased, no known parent: held, not emitted
   put(storedAlbum(108, "2026-11-20", ["Charting"]));                  // out since, untagged, override says artist 55
@@ -1635,7 +1636,8 @@ test("new release: the 6-hour refresh re-emits stored albums whose tag is out of
   const ids = (page: { upserts: KindItem[] }) => page.upserts.filter((u) => /^al-10\d$/.test(u.id)).map((u) => u.id).sort();
   const page = h.catalog.changes("v6-1.0");
   // The unreleased ones (101, 107) are no longer emitted at all: Ether does not hold them until their day.
-  assert.deepEqual(ids(page), ["al-102", "al-106", "al-108"]);
+  assert.deepEqual(ids(page), ["al-102", "al-105", "al-106", "al-108"]);
+  assert.ok(!emittedCuration(page.upserts.find((u) => u.id === "al-105")!).includes("Charting"));
   const by = (id: string) => page.upserts.find((u) => u.id === id)!;
   assert.ok(emittedCuration(by("al-102")).includes("New Release"));
   assert.ok(!emittedCuration(by("al-106")).includes("New Release"));
