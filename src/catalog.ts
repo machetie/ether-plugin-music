@@ -309,6 +309,9 @@ const RELEASE_TYPE_LABEL: Record<ReleaseType, string> = {
   live: "Live album",
   compilation: "Compilation",
   single: "Single",
+  soundtrack: "Soundtrack",
+  remix: "Remix",
+  other: "Other",
 };
 
 function discographyBaseKey(title: string): string {
@@ -707,7 +710,9 @@ export class MusicCatalog {
    * caching CanonicalAlbum in KV so Wave 2 (/browse tracks) and /resolve hit KV instantly.
    */
   /** Official releases carrying a recording (MusicBrainz, by ISRC). */
-  recordingReleases(isrc: string) {
+  recordingReleases(isrc: string): ReturnType<MusicBrainzClient["lookupRecordingReleases"]> {
+    // The setting switches off every MusicBrainz call. "failed" is no answer: the resolver remembers nothing from it.
+    if (!this.settings.enrichMusicBrainz) return { status: "failed" };
     return this.mb.lookupRecordingReleases(isrc);
   }
 
@@ -742,6 +747,11 @@ export class MusicCatalog {
           existing.curation = merged;
           this.cache.set(metaKey, existing, 7 * DAY_MS);
         }
+      }
+      // A copy stored without MusicBrainz (browse and search never ask) gets it when a caller that may ask loads it.
+      if (extra.allowMusicBrainz && this.settings.enrichMusicBrainz && !existing.incomplete && !existing.releaseGroupMbid && !existing.mbChecked) {
+        this.addMusicBrainz(existing);
+        this.cache.set(metaKey, existing, 7 * DAY_MS);
       }
       return { album: existing, status: "ok" };
     }
@@ -809,6 +819,8 @@ export class MusicCatalog {
 
     // Optional non-blocking MusicBrainz enrichment (respects <= 1 req/s KV gate).
     let releaseGroupMbid: string | undefined;
+    let artistMbid: string | undefined;
+    let releaseMbid: string | undefined;
     let mbPrimary: string | undefined;
     let mbSecondary: string[] | undefined;
     let coverXL = detail.cover_xl || detail.cover_big || "";
@@ -819,6 +831,8 @@ export class MusicCatalog {
       const mbInfo = this.mb.lookupReleaseGroup(artistName, detail.title);
       if (mbInfo) {
         releaseGroupMbid = mbInfo.releaseGroupMbid;
+        artistMbid = mbInfo.artistMbid;
+        releaseMbid = mbInfo.releaseMbid;
         mbPrimary = mbInfo.primaryType;
         mbSecondary = mbInfo.secondaryTypes;
         // Prefer MusicBrainz's original first-release-date when Deezer has a remaster reissue date.
@@ -933,6 +947,8 @@ export class MusicCatalog {
       coverXL,
       coverBig,
       releaseGroupMbid,
+      ...(releaseMbid ? { releaseMbid } : {}),
+      ...(artistMbid ? { artistMbid } : {}),
       curation: uniqueStrings(curation),
       tracks,
     };
@@ -943,6 +959,40 @@ export class MusicCatalog {
     }
     this.cache.set(metaKey, canonical, 7 * DAY_MS);
     return { album: canonical, status: "ok" };
+  }
+
+  /**
+   * Adds MusicBrainz to a stored album that was saved without it, in place. A busy gate or pause and a failed
+   * call are no answer (asked again by the next caller that may ask); "no such release group" is remembered
+   * on the copy so it is not asked again while the copy lives. Deezer data stays; MusicBrainz only adds.
+   */
+  private addMusicBrainz(album: CanonicalAlbum): void {
+    const res = this.mb.lookupReleaseGroupResult(album.artistName, album.title);
+    if (res.status === "miss") {
+      album.mbChecked = true;
+      return;
+    }
+    if (res.status !== "ok") return;
+    const info = res.info;
+    album.releaseGroupMbid = info.releaseGroupMbid;
+    if (info.artistMbid) album.artistMbid = info.artistMbid;
+    if (info.releaseMbid) album.releaseMbid = info.releaseMbid;
+    // Deezer's own "album" is the default bucket: a compilation, live album, EP or single stays as Deezer said.
+    if (album.releaseType === "album") {
+      album.releaseType = classifyReleaseType(undefined, album.title, info.primaryType, info.secondaryTypes);
+    }
+    if (info.firstReleaseDate) {
+      const mbParsed = parseReleaseDate(info.firstReleaseDate);
+      if (mbParsed.year > 0 && (album.year === 0 || mbParsed.year < album.year)) {
+        album.year = mbParsed.year;
+        album.releaseDate = info.firstReleaseDate;
+      }
+    }
+    if (!album.coverXL) {
+      const caa = this.mb.getCoverArt(info.releaseGroupMbid);
+      if (caa?.front1200) album.coverXL = caa.front1200;
+      if (caa?.front500) album.coverBig = caa.front500;
+    }
   }
 
   /**
@@ -1057,6 +1107,8 @@ export class MusicCatalog {
     if (album.label) fields.label = album.label;
     if (album.upc) fields.upc = album.upc;
     if (album.releaseGroupMbid) fields.releaseGroupMbid = album.releaseGroupMbid;
+    if (album.releaseMbid) fields.releaseMbid = album.releaseMbid;
+    if (album.artistMbid) fields.artistMbid = album.artistMbid;
 
     return {
       id: album.id,

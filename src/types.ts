@@ -272,7 +272,7 @@ export interface HostEnv {
 export type QualityPreference = "flac_preferred" | "lossless_only" | "high_bitrate";
 export type VideoQualityPreference = "uhd_preferred" | "1080p_preferred" | "balanced";
 export type CuratedSize = "compact" | "standard" | "large";
-export type ReleaseType = "album" | "ep" | "single" | "live" | "compilation";
+export type ReleaseType = "album" | "ep" | "single" | "live" | "compilation" | "soundtrack" | "remix" | "other";
 
 export interface PluginSettings {
   qualityPreference: QualityPreference;
@@ -320,6 +320,9 @@ export interface CanonicalAlbum {
   coverBig: string;
   releaseGroupMbid?: string;
   releaseMbid?: string;
+  artistMbid?: string;
+  /** MusicBrainz answered "no such release group" for this album: it is not asked again while this copy lives. */
+  mbChecked?: boolean;
   curation: string[];
   tracks: CanonicalTrack[];
   /** Set when this "album" is one song looked for on another release that carries it (a single,

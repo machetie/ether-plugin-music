@@ -3203,7 +3203,7 @@ function harness(
     videoQualityPreference: "uhd_preferred" as const,
     concertNewznabCategories: "2000,2040,2045,3020,5000",
     curatedSize: "standard" as const,
-    enrichMusicBrainz: false,
+    enrichMusicBrainz: true,
   };
   const catalog = new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings);
   const resolver = new AlbumResolver(env, cache, catalog, settings);
@@ -3547,7 +3547,7 @@ function review3Settings() {
     videoQualityPreference: "uhd_preferred" as const,
     concertNewznabCategories: "2000,2040,2045,3020,5000",
     curatedSize: "standard" as const,
-    enrichMusicBrainz: false,
+    enrichMusicBrainz: true,
   };
 }
 

@@ -815,6 +815,8 @@ export class KVCache {
    */
   tryAcquireInterval(bucketKey: string, minIntervalMs: number): boolean {
     const now = this.env.now();
+    // A pause set after a 503/429 (setCooldown) holds this gate too, not only the windowed one.
+    if (now < this.getNumber(bucketKey + ":cooldown")) return false;
     const nextAt = this.getNumber(bucketKey + ":nextAt");
     if (now < nextAt) return false;
     this.putPersisted(bucketKey + ":nextAt", String(now + minIntervalMs));

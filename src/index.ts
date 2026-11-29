@@ -9,7 +9,7 @@ import type {
 } from "./types.ts";
 import { defaultHostEnv, KVCache, readSettings, rethrowHostFault } from "./kv.ts";
 import { DeezerClient, RateLimitError } from "./deezer.ts";
-import { MusicBrainzClient } from "./musicbrainz.ts";
+import { MusicBrainzClient, setMusicBrainzClientVersion } from "./musicbrainz.ts";
 import { LrclibClient } from "./lrclib.ts";
 import { MusicCatalog } from "./catalog.ts";
 import { AlbumResolver } from "./resolver.ts";
@@ -17,6 +17,7 @@ import { SUBSONIC_PREFIX, SubsonicAdapter, hostedSubsonicHost, setServerVersion 
 
 export const PLUGIN_VERSION = "0.3.1";
 setServerVersion(PLUGIN_VERSION);
+setMusicBrainzClientVersion(PLUGIN_VERSION);
 
 function parseBody(req: EtherRequest): Record<string, any> {
   if (typeof req.body === "string") {

@@ -218,6 +218,9 @@ export function canonicalizeGenre(raw?: string): string | null {
 /**
  * Normalize Deezer record_type + MusicBrainz primary/secondary types into manifest enum.
  */
+/** MusicBrainz secondary types that are neither a studio release nor one of the named kinds. */
+const OTHER_SECONDARY_TYPES: ReadonlySet<string> = new Set(["spokenword", "interview", "audiobook", "audio drama", "demo", "mixtape/street", "broadcast", "field recording"]);
+
 export function classifyReleaseType(
   recordType?: string,
   title?: string,
@@ -231,6 +234,9 @@ export function classifyReleaseType(
 
   if (sec.includes("compilation")) return "compilation";
   if (sec.includes("live")) return "live";
+  if (sec.includes("soundtrack")) return "soundtrack";
+  if (sec.includes("remix") || sec.includes("dj-mix")) return "remix";
+  if (sec.some((s) => OTHER_SECONDARY_TYPES.has(s))) return "other";
   if (rt === "compile" || rt === "compilation") return "compilation";
   if (/\b(?:greatest\s+hits|best\s+of|the\s+very\s+best|anthology|complete\s+collection|essential\s+collection|hits\s+collection|discography|platinum\s+collection|singles\s+collection)\b/i.test(t) || /:\s*the\s+singles\b/i.test(t)) {
     return "compilation";
@@ -300,9 +306,9 @@ export function computeAlbumOrderIndex(
   const remixOrBSide = isRemixOrBSideEdition(album.title);
   const reissue = isReissueEdition(album.title);
   let tierBase = 0;
-  if (remixOrBSide || album.releaseType === "single") {
+  if (remixOrBSide || album.releaseType === "single" || album.releaseType === "remix" || album.releaseType === "other") {
     tierBase = 500;
-  } else if (album.releaseType === "compilation") {
+  } else if (album.releaseType === "compilation" || album.releaseType === "soundtrack") {
     tierBase = 400;
   } else if (album.releaseType === "live") {
     tierBase = 300;

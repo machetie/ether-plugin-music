@@ -4,7 +4,14 @@ import { normalizeText, stripEditionSuffix, textSimilarity } from "./normalize.t
 
 const MB_BASE = "https://musicbrainz.org/ws/2";
 const CAA_BASE = "https://coverartarchive.org";
-const MB_USER_AGENT = "EtherMusic/0.1.0 (https://ether.media)";
+let mbPluginVersion = "0.0.0";
+/** The plugin's real version for the User-Agent MusicBrainz asks for (set once by the entry point). */
+export function setMusicBrainzClientVersion(v: string): void {
+  if (v) mbPluginVersion = v;
+}
+export function musicBrainzUserAgent(): string {
+  return `EtherMusic/${mbPluginVersion} (https://ether.media)`;
+}
 const MB_RATE_BUCKET = "rl:musicbrainz";
 
 export interface MBReleaseGroupInfo {
@@ -14,7 +21,14 @@ export interface MBReleaseGroupInfo {
   secondaryTypes: string[];
   firstReleaseDate?: string;
   artistMbid?: string;
+  /** One release of the group (the one named like it, else the first listed). Not necessarily the listener's edition. */
+  releaseMbid?: string;
 }
+
+/** What a release-group lookup said. "busy" and "failed" are no answer: nothing is remembered from them. */
+export type MBReleaseGroupLookup =
+  | { status: "ok"; info: MBReleaseGroupInfo }
+  | { status: "miss" | "busy" | "failed" };
 
 export interface CoverArtUrls {
   front1200?: string;
@@ -29,6 +43,15 @@ export interface MBRecordingRelease {
   primaryType: string;
   secondaryTypes: string[];
   trackCount: number;
+}
+
+/** The release of a group to name: an official one titled like the group, else the first listed. */
+function pickReleaseMbid(releases: Array<{ id?: string; title?: string; status?: string }> | undefined, title: string): string | undefined {
+  const list = (Array.isArray(releases) ? releases : []).filter((r) => r && typeof r.id === "string" && r.id);
+  if (list.length === 0) return undefined;
+  const want = normalizeText(title);
+  const exact = list.find((r) => (!r.status || r.status === "Official") && normalizeText(stripEditionSuffix(String(r.title || ""))) === want);
+  return (exact || list[0]).id;
 }
 
 export class MusicBrainzClient {
@@ -46,15 +69,21 @@ export class MusicBrainzClient {
    * Never blocks/sleeps; if the 1 req/s slot isn't free right now, returns null cleanly.
    */
   lookupReleaseGroup(artistName: string, albumTitle: string): MBReleaseGroupInfo | null {
+    const res = this.lookupReleaseGroupResult(artistName, albumTitle);
+    return res.status === "ok" ? res.info : null;
+  }
+
+  /** Same lookup, saying why there is no answer: "miss" is an answer, "busy" (gate or pause) and "failed" are not. */
+  lookupReleaseGroupResult(artistName: string, albumTitle: string): MBReleaseGroupLookup {
     const cleanTitle = stripEditionSuffix(albumTitle);
     const cacheKey = `mb:rg:${normalizeText(artistName)}::${normalizeText(cleanTitle)}`;
     const cached = this.cache.get<MBReleaseGroupInfo | { miss: true }>(cacheKey);
     if (cached !== null) {
-      return "miss" in cached ? null : cached;
+      return "miss" in cached ? { status: "miss" } : { status: "ok", info: cached };
     }
 
     if (!this.cache.tryAcquireInterval(MB_RATE_BUCKET, 1100)) {
-      return null;
+      return { status: "busy" };
     }
 
     const esc = (s: string) => s.replace(/["\\]/g, " ").trim();
@@ -67,16 +96,16 @@ export class MusicBrainzClient {
         url,
         headers: {
           "Accept": "application/json",
-          "User-Agent": MB_USER_AGENT,
+          "User-Agent": musicBrainzUserAgent(),
         },
         timeoutMs: 3500,
       });
       if (resp.status === 503 || resp.status === 429) {
         this.cache.setCooldown(MB_RATE_BUCKET, 10_000);
-        return null;
+        return { status: "busy" };
       }
       if (resp.status < 200 || resp.status >= 300 || !resp.body) {
-        return null;
+        return { status: "failed" };
       }
       const data = JSON.parse(resp.body) as {
         "release-groups"?: Array<{
@@ -87,6 +116,7 @@ export class MusicBrainzClient {
           "secondary-types"?: string[];
           "first-release-date"?: string;
           "artist-credit"?: Array<{ name?: string; artist?: { id?: string; name?: string } }>;
+          releases?: Array<{ id?: string; title?: string; status?: string }>;
         }>;
       };
       const list = data?.["release-groups"] || [];
@@ -113,19 +143,20 @@ export class MusicBrainzClient {
             secondaryTypes: sec,
             firstReleaseDate: rg["first-release-date"] || undefined,
             artistMbid: rg["artist-credit"]?.[0]?.artist?.id || undefined,
+            releaseMbid: pickReleaseMbid(rg.releases, cleanTitle),
           };
         }
       }
 
       if (best) {
         this.cache.set(cacheKey, best, 30 * DAY_MS);
-        return best;
+        return { status: "ok", info: best };
       }
       this.cache.set(cacheKey, { miss: true }, 7 * DAY_MS);
-      return null;
+      return { status: "miss" };
     } catch (err) {
       rethrowHostFault(err);
-      return null;
+      return { status: "failed" };
     }
   }
 
@@ -151,7 +182,7 @@ export class MusicBrainzClient {
       const resp = this.env.http.fetch({
         method: "GET",
         url: `${MB_BASE}/recording?query=${encodeURIComponent(`isrc:${code}`)}&fmt=json&limit=5`,
-        headers: { "Accept": "application/json", "User-Agent": MB_USER_AGENT },
+        headers: { "Accept": "application/json", "User-Agent": musicBrainzUserAgent() },
         timeoutMs: 3500,
       });
       if (resp.status === 503 || resp.status === 429) {
@@ -222,7 +253,7 @@ export class MusicBrainzClient {
         url: `${CAA_BASE}/release-group/${encodeURIComponent(releaseGroupMbid)}`,
         headers: {
           "Accept": "application/json",
-          "User-Agent": MB_USER_AGENT,
+          "User-Agent": musicBrainzUserAgent(),
         },
         timeoutMs: 3000,
       });
