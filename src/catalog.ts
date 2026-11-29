@@ -3463,17 +3463,35 @@ export class MusicCatalog {
     const albumId = tr.album?.id;
     const artistId = tr.artist?.id;
     if (!tr.id || !albumId || !artistId) return null;
-    const canonical = this.cache.get<CanonicalAlbum>(`album_v2:${albumExternalId(albumId)}`);
+    // A stored copy, expired or not: the host replaces a whole row on upsert, so a bare stub must never go
+    // out for an album the plugin has stored in full (genres, curation, dates, ratings and track order would be lost).
+    const metaKey = `album_v2:${albumExternalId(albumId)}`;
+    const fresh = this.cache.get<CanonicalAlbum>(metaKey);
+    const stale = fresh ? null : this.cache.getStale<CanonicalAlbum>(metaKey);
+    const canonical = fresh || (stale && Array.isArray(stale.tracks) && stale.tracks.length > 0 && !stale.incomplete ? stale : null);
     const parentArtist = canonical?.deezerArtistId || artistId;
     if (!artists.has(parentArtist)) {
       artists.add(parentArtist);
-      out.push(this.artistItemFor(parentArtist, canonical?.artistName || tr.artist?.name || ""));
+      // A bare artist stub only where no album copy shows the plugin has sent this artist before.
+      const curatedArtist = this.getCuratedSeed(false).artists.some((a) => a.deezerId === parentArtist);
+      if (!canonical || curatedArtist) out.push(this.artistItemFor(parentArtist, canonical?.artistName || tr.artist?.name || ""));
     }
     if (canonical && canonical.tracks.some((t) => t.id === trackExternalId(tr.id))) {
       if (!albums.has(albumId)) {
         albums.add(albumId);
         out.push(this.buildAlbumItem(canonical), ...this.buildTrackItems(canonical));
       }
+      return trackExternalId(tr.id);
+    }
+    // A copy that lacks this track: the album goes out in full, only the track is described by the playlist.
+    if (canonical && !albums.has(albumId)) {
+      albums.add(albumId);
+      out.push(this.buildAlbumItem(canonical), ...this.buildTrackItems(canonical));
+    }
+    // No copy of the album at all. If the plugin has loaded it before (Deezer's record is cached) the host
+    // most likely holds it in full: no stub goes over it.
+    if (!canonical && this.dz.peek<DeezerAlbumDetail>(this.dz.albumSpec(albumId))) {
+      albums.add(albumId);
       return trackExternalId(tr.id);
     }
     if (!albums.has(albumId)) {
