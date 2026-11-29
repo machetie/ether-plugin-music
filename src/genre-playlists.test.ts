@@ -224,3 +224,33 @@ test("f) with at most 6 Deezer fetches per call every genre is reached, and a ch
   for (let i = 0; i < 3; i++) step();
   assert.deepEqual(stored()["Reggae"], [8888]);
 });
+
+test("A1) a genre playlist member whose album copy expired keeps its full record: genres, curation, date, rating, track order", () => {
+  const h = genreHost();
+  h.lists[METAL] = [5001];
+  // Playlist 5001 lists tracks 50010..50012 on albums 50013..50015.
+  const cache = new KVCache(h.env);
+  cache.set("album_v2:al-50013", {
+    id: "al-50013", deezerAlbumId: 50013, artistId: "ar-50017", deezerArtistId: 50017, artistName: "Artist 50010", title: "Album 50010",
+    releaseDate: "1985-03-01", year: 1985, releaseType: "album", genres: ["Metal"], label: "L", fans: 2_000_000, durationSec: 400, trackCount: 2, discCount: 1,
+    coverXL: "", coverBig: "", curation: ["Classic"],
+    tracks: [
+      { id: "tr-50011", deezerTrackId: 50011, title: "first", disc: 1, trackNumber: 1, durationSec: 200, explicit: false, artistName: "Artist 50010" },
+      { id: "tr-50010", deezerTrackId: 50010, title: "Song 50010", disc: 1, trackNumber: 2, durationSec: 200, explicit: false, artistName: "Artist 50010" },
+    ],
+  }, 7 * 86400_000);
+  h.advance(8 * 86400_000); // the copy is now expired, but still stored
+  const { upserts } = h.pass();
+  const album = upserts.filter((u) => u.id === "al-50013");
+  assert.ok(album.length >= 1);
+  const f = album[0].fields as any;
+  assert.deepEqual(f.genres, ["Metal"]);
+  assert.deepEqual(f.curation, ["Classic"]);
+  assert.equal(f.decade, "1980s");
+  assert.ok(album[0].released && album[0].rating && album[0].leafCount === 2);
+  const track = upserts.filter((u) => u.id === "tr-50010")[0];
+  assert.equal(track.index, 2);
+  assert.ok(track.rating);
+  // A bare artist stub is not sent for an artist whose album is stored.
+  assert.equal(upserts.filter((u) => u.id === "ar-50017").length, 0);
+});
