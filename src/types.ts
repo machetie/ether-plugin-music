@@ -392,6 +392,8 @@ export interface CachedAlbumResolution {
   excludedSig?: string;
   /** No lossless release yet and the search not exhausted: a press from this time on resumes it, looking for one. */
   upgradeAt?: number;
+  /** The listing and match of a candidate whose check an upgrade press put off: the next press starts with it. */
+  upgradeListed?: { ref: string; files: ReleaseFile[]; cached: boolean; match?: unknown };
 }
 
 export interface VerifiedConcertRelease {

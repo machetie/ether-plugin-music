@@ -159,6 +159,10 @@ const MAX_VERIFIED_TO_STOP = 3;
 const MAX_ALBUM_RESUMES = 3;
 /** A candidate's usenet_check is put off to the next slice at most this often; then it is verified with health unknown. */
 const MAX_CHECK_DEFERRALS = 2;
+/** An upgrade press (it answers the known copy) works on the search for no longer than this in its own call. */
+const UPGRADE_STEP_BUDGET_MS = 600;
+/** The listing of a deferred candidate is kept on the record only up to this many files. */
+const MAX_KEPT_LISTING_FILES = 80;
 /** A stage with nothing verified this many slices old may serve a plugin (peer) copy ahead of the Usenet ones. */
 const STALL_SLICES = 2;
 /** A record whose releases hold no lossless copy while the search was not finished: a press this long after it resumes the search for FLAC (the record, and the copy it plays, stay). */
@@ -745,6 +749,8 @@ interface ResolveStage {
   trackPhase?: boolean;
   /** A resume of a record holding no lossless release: the stage goes on (the known copy answers meanwhile) until a lossless one is verified or MORE_PROBING_MAX_MS has passed. */
   upgrading?: boolean;
+  /** The plugin copy was promoted ahead of the queued candidates once: not again for this stage. */
+  promoted?: boolean;
   /** Slices this stage has run (a play call continuing it each time). */
   slices?: number;
   /** How often each candidate's usenet_check was deferred to the next slice: after MAX_CHECK_DEFERRALS it is verified unchecked. */
@@ -2723,6 +2729,33 @@ export class AlbumResolver {
     return !stage.trackPhase && serving === 0 && this.env.now() - (this.play?.first ?? this.callAt) >= ALBUM_VERDICT_WAIT_MS;
   }
 
+  /**
+   * A resume press that answers the known copy ends its slice with the stage unfinished, and the next press may
+   * come after the stage has expired (STAGE_CACHE_TTL_MS): what the slice did is written to the album's record, so
+   * that press goes on with the next candidate instead of starting over. Resumes count once per press, the probed
+   * candidates are skipped, a release verified meanwhile is kept, a deferred candidate's listing and match with it.
+   */
+  private persistUpgradeProgress(albumId: string): void {
+    const stage = this.cache.get<ResolveStage>(this.stageKeyOf(albumId));
+    const rec = this.cache.get<CachedAlbumResolution>(this.recordKeyOf(albumId));
+    if (!stage || !stage.upgrading || !rec || rec.negative) return;
+    const probed = new Set([...(rec.probedRefs || []), ...(stage.skipRefs || []), ...stage.preRanked.slice(0, stage.nextIdx).map((x) => candidateRefOf(x.cand))]);
+    const releases = [...rec.releases];
+    for (const v of stage.verified) if (!releases.some((r) => r.releaseId === v.releaseId)) releases.push(v);
+    releases.sort((a, b) => Number(Boolean(a.partial)) - Number(Boolean(b.partial)) || b.score - a.score);
+    const resumes = Math.max(rec.resumes || 0, stage.resumes || 0);
+    const kept = stage.listed;
+    const next: CachedAlbumResolution = {
+      ...rec,
+      releases: releases.slice(0, MAX_CACHED_RELEASES),
+      probedRefs: [...probed].slice(-80),
+      resumes,
+      ...(resumes >= MAX_ALBUM_RESUMES ? { exhausted: true } : {}),
+      upgradeListed: kept && kept.files.length <= MAX_KEPT_LISTING_FILES ? (kept as unknown as CachedAlbumResolution["upgradeListed"]) : undefined,
+    };
+    this.cache.set(this.recordKeyOf(albumId), next, Math.max(60_000, rec.expiresAt - this.env.now()));
+  }
+
   private stageKeyOf(albumId: string): string {
     return albumStageKey(albumId) + this.holdKey;
   }
@@ -2965,8 +2998,9 @@ export class AlbumResolver {
     }
     if (cold) this.mutatePlay((p) => { p.albumAt = this.env.now(); });
 
-    const step = this.stepResolveAlbum(albumId, item, excluded, RESOLVE_STEP_BUDGET_MS, true);
+    const step = this.stepResolveAlbum(albumId, item, excluded, known ? UPGRADE_STEP_BUDGET_MS : RESOLVE_STEP_BUDGET_MS, true);
     if (!step.done) {
+      if (known) this.persistUpgradeProgress(albumId);
       if (known) return this.offerSources(item, known.sources, known.releases, known.again, albumId, excluded);
       if (step.unsettled && cold) {
         this.mutatePlay((p) => { p.unsettled = true; });
@@ -4198,6 +4232,9 @@ export class AlbumResolver {
         usenetCheckDisabled: false,
         startedAt: this.env.now(),
       };
+      // The listing and match a deferred candidate of the last upgrade press left: its check starts first.
+      const keptListing = earlier?.upgradeListed as ListedCandidate | undefined;
+      if (stage.upgrading && keptListing && stage.preRanked[0] && candidateRefOf(stage.preRanked[0].cand) === keptListing.ref) stage.listed = keptListing;
       this.cache.set(this.stageKeyOf(albumId), stage, STAGE_CACHE_TTL_MS);
 
       if (stage.preRanked.length === 0) {
@@ -4235,6 +4272,7 @@ export class AlbumResolver {
       // quality first, a lossless copy found later still sorts ahead of it.
       if (
         serving.length === 0 &&
+        !stage.promoted &&
         !isPluginCandidate(stage.preRanked[stage.nextIdx].cand) &&
         (this.env.now() - (stage.startedAt ?? this.env.now()) >= ALBUM_VERDICT_WAIT_MS ||
           // Two slices without a verdict, but not while a deferred usenet_check is about to run first thing in this one.
@@ -4244,6 +4282,7 @@ export class AlbumResolver {
         if (at > 0) {
           const [moved] = stage.preRanked.splice(at, 1);
           stage.preRanked.splice(stage.nextIdx, 0, moved);
+          stage.promoted = true;
           this.env.log("debug", `resolve-album: stalled ${albumId} nothing verified after ${stage.slices} slice(s), trying the plugin copy "${(moved.cand.title || "").slice(0, 60)}" first`);
         }
       }
