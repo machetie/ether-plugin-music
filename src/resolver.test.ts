@@ -6064,3 +6064,191 @@ test("a pack of other versions is refused however many files carry the note", ()
   assert.equal(matchAlbumReleaseFiles(ep, "Rel", packFiles("Remix").slice(0, 3), FLAC).matched, false, "3-remix EP");
   assert.equal(matchAlbumReleaseFiles(album, "Rel", packFiles("Live"), FLAC).matched, false, "live pack on a studio album");
 });
+
+// ---------------------------------------------------------------------------------------------
+// A press plays any copy at once, and the search goes on for FLAC (Californication / "Around the World").
+// ---------------------------------------------------------------------------------------------
+
+const RHCP_TITLES = ["Around the World", "Parallel Universe", "Scar Tissue", "Otherside", "Get on Top", "Californication", "Easily", "Porcelain", "Emit Remmus", "I Like Dirt", "This Velvet Glove", "Savior", "Purple Stain", "Right on Time", "Road Trippin'"];
+/** The 26 files of the live release "Red Hot Chili Peppers - Californication (1999) FLAC" (scene names, group tag -eos). */
+const RHCP_SCENE_FILES = [
+  "00-red_hot_chili_peppers-californication-flac-1999-eos.m3u", "00-red_hot_chili_peppers-californication-flac-1999-eos.nfo", "00-red_hot_chili_peppers-californication-flac-1999-eos.sfv",
+  "01-red_hot_chili_peppers-around_the_world-eos.flac", "02-red_hot_chili_peppers-parallel_universe-eos.flac", "03-red_hot_chili_peppers-scar_tissue-eos.flac",
+  "04-red_hot_chili_peppers-otherside-eos.flac", "05-red_hot_chili_peppers-get_on_top-eos.flac", "06-red_hot_chili_peppers-californication-eos.flac",
+  "07-red_hot_chili_peppers-easily-eos.flac", "08-red_hot_chili_peppers-porcelain-eos.flac", "09-red_hot_chili_peppers-emit_remmus-eos.flac",
+  "10-red_hot_chili_peppers-i_like_dirt-eos.flac", "11-red_hot_chili_peppers-this_velvet_glove-eos.flac", "12-red_hot_chili_peppers-savior-eos.flac",
+  "13-red_hot_chili_peppers-purple_stain-eos.flac", "14-red_hot_chili_peppers-right_on_time-eos.flac", "15-red_hot_chili_peppers-road_trippin-eos.flac",
+  "Red_Hot_Chili_Peppers-Californication-FLAC-1999-EOS.par2", "Red_Hot_Chili_Peppers-Californication-FLAC-1999-EOS.vol000+01.PAR2",
+  "Red_Hot_Chili_Peppers-Californication-FLAC-1999-EOS.vol001+02.PAR2", "Red_Hot_Chili_Peppers-Californication-FLAC-1999-EOS.vol003+04.PAR2",
+  "Red_Hot_Chili_Peppers-Californication-FLAC-1999-EOS.vol007+08.PAR2", "Red_Hot_Chili_Peppers-Californication-FLAC-1999-EOS.vol015+16.PAR2",
+  "Red_Hot_Chili_Peppers-Californication-FLAC-1999-EOS.vol031+27.PAR2", "Red_Hot_Chili_Peppers-Californication-FLAC-1999-EOS.vol058+53.PAR2",
+];
+
+/** The harness with a settable clock (the fake host's own never moves). */
+function clockedHarness(album: CanonicalAlbum, onResolve: (q: SourceQuery, clock: { now: number }) => { candidates?: SourceCandidate[] }) {
+  const clock = { now: 1_760_000_000_000 };
+  const h = harness(album, (q) => onResolve(q, clock));
+  h.env.now = () => clock.now;
+  return { ...h, clock };
+}
+
+/** Runs the resolver's slices (the host re-calls a pending answer); returns the answer and the slice count. */
+function runSlices(h: { resolver: AlbumResolver; clock: { now: number } }, item: KindItem, max = 10) {
+  let slices = 1;
+  let res = h.resolver.resolve({ item });
+  while (res.pending && slices < max) {
+    h.clock.now += 250;
+    res = h.resolver.resolve({ item });
+    slices++;
+  }
+  return { res, slices };
+}
+
+/** Matching takes `ms` of the clock in the plugin runtime (the real one is the slow fuzzy album mapping, 2.7 s for the 26 files). */
+function slowMatching<T>(clock: { now: number }, ms: number, fn: (matches: { n: number }) => T): T {
+  const proto = AlbumResolver.prototype as unknown as { matchRelease: (...a: unknown[]) => unknown };
+  const orig = proto.matchRelease;
+  const matches = { n: 0 };
+  proto.matchRelease = function (this: unknown, ...a: unknown[]) {
+    matches.n++;
+    const r = orig.apply(this, a);
+    clock.now += ms;
+    return r;
+  };
+  try { return fn(matches); } finally { proto.matchRelease = orig; }
+}
+
+function californicationUsenet() {
+  const album = albumOf("al-90875", "Red Hot Chili Peppers", "Californication", 1999, RHCP_TITLES, {}, 220);
+  const cand: SourceCandidate = { title: "Red Hot Chili Peppers - Californication (1999) FLAC", indexer: "NZBgeek", nzbUrl: "https://nzb.test/rhcp-californication", size: 430_000_000 };
+  return { album, cand };
+}
+
+test("any-copy 1: a match that takes 2.7 s does not loop the stage: the usenet_check starts in the next slice and the release is served", () => {
+  const { album, cand } = californicationUsenet();
+  const h = clockedHarness(album, (q, clock) => {
+    if (q.kind === "indexer_search") return { candidates: [cand] };
+    if (q.kind === "release_files") { clock.now += 300; return { candidates: [{ ...cand, files: filesOf(RHCP_SCENE_FILES, 30_000_000) }] }; }
+    if (q.kind === "usenet_check") { clock.now += 500; return usenetOk(cand); }
+    return { candidates: [] };
+  });
+  const { res, slices } = slowMatching(h.clock, 2700, () => runSlices(h, trackItemFor(album, 0), 8));
+  assert.equal(res.pending, undefined, `still pending after ${slices} slices\n${h.logs.join("\n")}`);
+  assert.ok(slices <= 3, `${slices} slices`);
+  assert.equal(h.calls.filter((q) => q.kind === "usenet_check").length, 1);
+  assert.equal(h.calls.filter((q) => q.kind === "release_files").length, 1, "the kept listing is not asked again");
+  assert.equal(res.sources[0]?.release?.candidate?.nzbUrl, cand.nzbUrl);
+});
+
+test("any-copy 2: the kept match is reused: the deferring slice matches, the next one does not", () => {
+  const { album, cand } = californicationUsenet();
+  const h = clockedHarness(album, (q, clock) => {
+    if (q.kind === "indexer_search") return { candidates: [cand] };
+    if (q.kind === "release_files") return { candidates: [{ ...cand, files: filesOf(RHCP_SCENE_FILES, 30_000_000) }] };
+    if (q.kind === "usenet_check") return usenetOk(cand);
+    return { candidates: [] };
+  });
+  const { res, matches } = slowMatching(h.clock, 2700, (m) => ({ ...runSlices(h, trackItemFor(album, 0), 8), matches: m }));
+  assert.equal(res.pending, undefined);
+  assert.equal(matches.n, 1, "matched once for the whole album");
+  const probes = h.logs.filter((l) => /^resolve-album: probe al-90875/.test(l));
+  assert.equal(probes.length, 2, h.logs.join("\n"));
+  assert.match(probes[1], /matched in 0ms/);
+});
+
+test("any-copy 3: a usenet_check put off twice is verified unchecked in the third slice; the stage moves on", () => {
+  const { album, cand } = californicationUsenet();
+  const h = clockedHarness(album, (q) => {
+    if (q.kind === "indexer_search") return { candidates: [cand] };
+    if (q.kind === "release_files") return { candidates: [{ ...cand, files: filesOf(RHCP_SCENE_FILES, 30_000_000) }] };
+    if (q.kind === "usenet_check") return usenetOk(cand);
+    return { candidates: [] };
+  });
+  // The check never fits a slice (the first long operation, the listing, is the one that does).
+  const proto = AlbumResolver.prototype as unknown as { canStart: (kind: string, worstMs: number) => boolean };
+  const orig = proto.canStart;
+  let longAsks = 0;
+  proto.canStart = function (this: unknown, kind: string, worstMs: number) {
+    if (kind === "long" && worstMs === 3000 && ++longAsks > 1) return false;
+    return orig.call(this, kind, worstMs);
+  };
+  let out: ReturnType<typeof runSlices>;
+  try { out = runSlices(h, trackItemFor(album, 0), 8); } finally { proto.canStart = orig; }
+  assert.equal(out.res.pending, undefined, h.logs.join("\n"));
+  assert.equal(out.slices, 3, "two deferrals, then verified unchecked");
+  assert.equal(h.calls.filter((q) => q.kind === "usenet_check").length, 0);
+  assert.ok(h.logs.some((l) => /put off 2 times, verified unchecked/.test(l)));
+  assert.equal(out.res.sources[0]?.release?.candidate?.nzbUrl, cand.nzbUrl);
+});
+
+/** Two Usenet releases (a slow listing each) and a Soulseek copy, as in the live album stage. */
+function stalledAlbumFixture(listMs: { current: number }) {
+  const album = albumOf("al-90875", "Red Hot Chili Peppers", "Californication", 1999, RHCP_TITLES, {}, 220);
+  const junk: SourceCandidate = { title: "Red Hot Chili Peppers - Californication (1999) FLAC", indexer: "NZBgeek", nzbUrl: "https://nzb.test/rhcp-junk", size: 430_000_000 };
+  const flac: SourceCandidate = { title: "Red.Hot.Chili.Peppers.Californication.1999.CD.FLAC-GRP", indexer: "NZBgeek", nzbUrl: "https://nzb.test/rhcp-flac", size: 420_000_000 };
+  const slsk: SourceCandidate = { title: "Red Hot Chili Peppers - Californication (1999) [MP3]", indexer: "SlskSource", size: 120_000_000, pluginRelease: { plugin: "community.slsksource", id: "folder-mp3" } };
+  const h = clockedHarness(album, (q, clock) => {
+    if (q.kind === "indexer_search") return { candidates: [junk, flac, slsk] };
+    if (q.kind === "release_files") {
+      if (q.candidate?.pluginRelease) return { candidates: [{ ...slsk, files: filesOf(RHCP_TITLES.map((t, i) => `${pad2(i + 1)} ${t}.mp3`), 8_000_000) }] };
+      clock.now += listMs.current;
+      if (q.candidate?.nzbUrl === junk.nzbUrl) return { candidates: [{ ...junk, files: filesOf(["readme.nfo", "cover.jpg"], 1000) }] };
+      return { candidates: [{ ...flac, files: filesOf(RHCP_TITLES.map((t, i) => `${pad2(i + 1)} ${t}.flac`), 30_000_000) }] };
+    }
+    if (q.kind === "usenet_check") return usenetOk(q.candidate as SourceCandidate);
+    return { candidates: [] };
+  });
+  return { album, junk, flac, slsk, h };
+}
+
+test("any-copy 4: a stalled album stage lets a plugin copy serve on the first press, ahead of the Usenet candidates still queued", () => {
+  const listMs = { current: 3000 };
+  const { album, flac, slsk, h } = stalledAlbumFixture(listMs);
+  const { res, slices } = runSlices(h, trackItemFor(album, 0), 10);
+  assert.equal(res.pending, undefined, h.logs.join("\n"));
+  assert.ok(slices <= 3, `${slices} slices`);
+  assert.ok(h.logs.some((l) => /resolve-album: stalled al-90875/.test(l)), h.logs.join("\n"));
+  assert.equal(res.sources[0]?.release?.candidate?.pluginRelease?.id, slsk.pluginRelease!.id);
+  assert.equal(res.sources[0]?.release?.candidate?.nzbUrl, undefined);
+  const listed = h.calls.filter((q) => q.kind === "release_files").map((q) => q.candidate?.pluginRelease ? "plugin" : q.candidate?.nzbUrl);
+  assert.ok(listed.indexOf("plugin") >= 0 && listed.indexOf("plugin") < listed.indexOf(flac.nzbUrl), `plugin listed ahead of the queued FLAC: ${listed.join(", ")}`);
+});
+
+test("any-copy 5: a slice that defers a usenet_check with a release verified already serves that release at once", () => {
+  const album = albumOf("al-90875", "Red Hot Chili Peppers", "Californication", 1999, RHCP_TITLES, {}, 220);
+  const partial: SourceCandidate = { title: "Red Hot Chili Peppers - Californication (1999) FLAC", indexer: "NZBgeek", nzbUrl: "https://nzb.test/rhcp-partial", size: 300_000_000 };
+  const whole: SourceCandidate = { title: "Red.Hot.Chili.Peppers.Californication.1999.CD.FLAC-GRP", indexer: "NZBgeek", nzbUrl: "https://nzb.test/rhcp-whole", size: 430_000_000 };
+  const h = clockedHarness(album, (q, clock) => {
+    if (q.kind === "indexer_search") return { candidates: [partial, whole] };
+    if (q.kind === "release_files") {
+      clock.now += 1500;
+      const n = q.candidate?.nzbUrl === partial.nzbUrl ? 11 : 15;
+      return { candidates: [{ ...(q.candidate as SourceCandidate), files: filesOf(RHCP_TITLES.slice(0, n).map((t, i) => `${pad2(i + 1)} ${t}.flac`), 30_000_000) }] };
+    }
+    if (q.kind === "usenet_check") { clock.now += 500; return usenetOk(q.candidate as SourceCandidate); }
+    return { candidates: [] };
+  });
+  const { res, slices } = runSlices(h, trackItemFor(album, 0), 6);
+  assert.equal(res.pending, undefined, h.logs.join("\n"));
+  assert.ok(slices <= 3, `${slices} slices`);
+  assert.ok(res.sources.length >= 1);
+});
+
+test("any-copy 6: a record with no lossless release and an unfinished search is kept 90 s; the next press looks on and serves the FLAC first", () => {
+  const listMs = { current: 3000 };
+  const { album, flac, slsk, h } = stalledAlbumFixture(listMs);
+  const item = trackItemFor(album, 0);
+  const first = runSlices(h, item, 10);
+  assert.equal(first.res.sources[0]?.release?.candidate?.pluginRelease?.id, slsk.pluginRelease!.id);
+  const rec = h.cache.get<{ expiresAt: number; exhausted: boolean; releases: Array<{ qualityTier: string }> }>(albumCacheKey(album.id));
+  assert.ok(rec, "a record was written");
+  assert.equal(rec!.exhausted, false);
+  assert.ok(rec!.releases.every((r) => r.qualityTier !== "flac"), "no lossless release in it");
+  assert.ok(rec!.expiresAt <= h.clock.now + 120_000, `expires in ${rec!.expiresAt - h.clock.now} ms`);
+  // The same press within the 90 s still gets the copy; after them the search goes on and the FLAC leads.
+  listMs.current = 50;
+  h.clock.now += 100_000;
+  const second = runSlices(h, item, 10);
+  assert.equal(second.res.pending, undefined, h.logs.join("\n"));
+  assert.equal(second.res.sources[0]?.release?.candidate?.nzbUrl, flac.nzbUrl, second.res.sources.map((s) => s.label).join(" | "));
+});

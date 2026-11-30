@@ -157,6 +157,12 @@ const MAX_SOURCES_PER_TRACK = 5;
 const MAX_VERIFIED_TO_STOP = 3;
 /** How often an album's search goes on for a track the cached releases do not serve. */
 const MAX_ALBUM_RESUMES = 3;
+/** A candidate's usenet_check is put off to the next slice at most this often; then it is verified with health unknown. */
+const MAX_CHECK_DEFERRALS = 2;
+/** A stage with nothing verified this many slices old may serve a plugin (peer) copy ahead of the Usenet ones. */
+const STALL_SLICES = 2;
+/** A record whose releases hold no lossless copy while the search was not finished: kept this long, so a later press looks on for FLAC. */
+const LOSSY_RECORD_TTL_MS = 90_000;
 /** An album with more audio files than this in one release is not listed track by track. */
 const MAX_AUDIO_FILES_PER_RELEASE = 400;
 const MAX_USENET_PROBES = 10;
@@ -685,6 +691,8 @@ interface ListedCandidate {
   ref: string;
   files: ReleaseFile[];
   cached: boolean;
+  /** The mapping onto the album, kept with the listing: the slice that resumes the deferred check does not match again (it is slow in the plugin runtime). */
+  match?: AlbumFileMatchResult;
 }
 
 interface ConcertResolveStage {
@@ -735,6 +743,10 @@ interface ResolveStage {
   hadUnscored?: boolean;
   /** A song-query stage: it adds to the album's record without ending the album's own search. */
   trackPhase?: boolean;
+  /** Slices this stage has run (a play call continuing it each time). */
+  slices?: number;
+  /** How often each candidate's usenet_check was deferred to the next slice: after MAX_CHECK_DEFERRALS it is verified unchecked. */
+  deferrals?: Record<string, number>;
   /** The album record's `exhausted` as the song query found it (that search says nothing of the album's shortlist). */
   priorExhausted?: boolean;
 }
@@ -2700,6 +2712,15 @@ export class AlbumResolver {
     return this.env.now() - (this.play?.first ?? this.callAt) >= ALBUM_VERDICT_WAIT_MS;
   }
 
+  /**
+   * A slice that ends with nothing verified once the play has waited ALBUM_VERDICT_WAIT_MS: the play's
+   * song query (started beside the album's search) may answer meanwhile (resolveAlbumItem sends an
+   * unsettled cold slice to missOnAlbum). Sooner than that the album's verdict is waited for.
+   */
+  private stalledForSong(stage: ResolveStage, serving: number): boolean {
+    return !stage.trackPhase && serving === 0 && this.env.now() - (this.play?.first ?? this.callAt) >= ALBUM_VERDICT_WAIT_MS;
+  }
+
   private stageKeyOf(albumId: string): string {
     return albumStageKey(albumId) + this.holdKey;
   }
@@ -4183,9 +4204,10 @@ export class AlbumResolver {
       }
     }
 
+    stage.slices = (stage.slices || 0) + 1;
     // Probe candidate file lists within remaining step budget.
     while (stage.nextIdx < stage.preRanked.length) {
-      const serving = stage.verified.filter((v) => !stage.wantedId || v.tracks[stage.wantedId]);
+      let serving = stage.verified.filter((v) => !stage.wantedId || v.tracks[stage.wantedId]);
       const hasLossless = serving.some((v) => v.qualityTier === "flac" || v.qualityTier === "flac24");
       if (serving.length >= MAX_VERIFIED_TO_STOP && hasLossless) {
         break;
@@ -4199,7 +4221,25 @@ export class AlbumResolver {
           break;
         }
         this.cache.set(this.stageKeyOf(albumId), stage, STAGE_CACHE_TTL_MS);
-        return { done: false, verifiedCount: 0 };
+        return { done: false, verifiedCount: 0, unsettled: this.stalledForSong(stage, serving.length) };
+      }
+
+      // Nothing verified for a while: a peer (Soulseek) copy of any quality is tried next, ahead of the
+      // Usenet candidates still queued, so the first press plays something. Ordering elsewhere stays
+      // quality first, a lossless copy found later still sorts ahead of it.
+      if (
+        serving.length === 0 &&
+        !isPluginCandidate(stage.preRanked[stage.nextIdx].cand) &&
+        (this.env.now() - (stage.startedAt ?? this.env.now()) >= ALBUM_VERDICT_WAIT_MS ||
+          // Two slices without a verdict, but not while a deferred usenet_check is about to run first thing in this one.
+          ((stage.slices || 0) >= STALL_SLICES && stage.listed?.ref !== candidateRefOf(stage.preRanked[stage.nextIdx].cand)))
+      ) {
+        const at = stage.preRanked.findIndex((x, i) => i > stage.nextIdx && isPluginCandidate(x.cand));
+        if (at > 0) {
+          const [moved] = stage.preRanked.splice(at, 1);
+          stage.preRanked.splice(stage.nextIdx, 0, moved);
+          this.env.log("debug", `resolve-album: stalled ${albumId} nothing verified after ${stage.slices} slice(s), trying the plugin copy "${(moved.cand.title || "").slice(0, 60)}" first`);
+        }
       }
 
       const { cand, score: preScore, volume } = stage.preRanked[stage.nextIdx];
@@ -4210,7 +4250,7 @@ export class AlbumResolver {
       if (!listingKept && !this.canStart("long", usenetCand ? NZB_LISTING_WORST_MS : SLOW_LISTING_WORST_MS)) {
         if (this.enoughServing(stage, serving)) break;
         this.cache.set(this.stageKeyOf(albumId), stage, STAGE_CACHE_TTL_MS);
-        return { done: false, verifiedCount: 0 };
+        return { done: false, verifiedCount: 0, unsettled: this.stalledForSong(stage, serving.length) };
       }
       // Usenet release_files fetches an NZB over HTTP (1-3s), and unconfirmed Debrid probes
       // (Real-Debrid / AllDebrid / Debrid-Link) may invoke acquireOn (~0.5-1.5s); yield
@@ -4218,19 +4258,20 @@ export class AlbumResolver {
       if (usenetCand && this.env.now() - startMs >= 900) {
         if (this.enoughServing(stage, serving)) break;
         this.cache.set(this.stageKeyOf(albumId), stage, STAGE_CACHE_TTL_MS);
-        return { done: false, verifiedCount: 0 };
+        return { done: false, verifiedCount: 0, unsettled: this.stalledForSong(stage, serving.length) };
       }
       if (!usenetCand && !cand.cached && this.env.now() - startMs >= 1500) {
         if (this.enoughServing(stage, serving)) break;
         this.cache.set(this.stageKeyOf(albumId), stage, STAGE_CACHE_TTL_MS);
-        return { done: false, verifiedCount: 0 };
+        return { done: false, verifiedCount: 0, unsettled: this.stalledForSong(stage, serving.length) };
       }
       stage.nextIdx++;
       if (this.probeSingleCandidate(stage, cand, preScore, allowUsenetCheck, startMs, Boolean(volume))) {
         // Its usenet_check did not fit this slice: it runs first in the next one.
+        serving = stage.verified.filter((v) => !stage.wantedId || v.tracks[stage.wantedId]);
         if (this.enoughServing(stage, serving)) break;
         this.cache.set(this.stageKeyOf(albumId), stage, STAGE_CACHE_TTL_MS);
-        return { done: false, verifiedCount: 0 };
+        return { done: false, verifiedCount: 0, unsettled: this.stalledForSong(stage, serving.length) };
       }
 
       // Fast-finish as soon as we have a FULL-coverage verified release matching quality preference
@@ -4379,10 +4420,18 @@ export class AlbumResolver {
     const exhausted = stage.trackPhase
       ? Boolean(stage.priorExhausted)
       : !stage.searchIncomplete && ((stage.nextIdx >= stage.preRanked.length && !stage.hadUnscored) || (stage.resumes || 0) >= MAX_ALBUM_RESUMES);
+    // Only a lossy copy so far and the search not at its end: kept briefly, so a press after that looks on
+    // for a lossless one (and serves it first once verified) instead of repeating this copy for a day.
+    const lossyOnly =
+      !stage.trackPhase &&
+      finalReleases.length > 0 &&
+      !(stage.filtered ? false : exhausted) &&
+      !finalReleases.some((v) => !v.isArchiveFallback && !v.isUnconfirmedDebridFallback && (v.qualityTier === "flac" || v.qualityTier === "flac24"));
+    const recordTtlMs = lossyOnly ? Math.min(ttlMs, LOSSY_RECORD_TTL_MS) : ttlMs;
     const record: CachedAlbumResolution = {
       albumId,
       resolvedAt: now,
-      expiresAt: now + ttlMs,
+      expiresAt: now + recordTtlMs,
       releases: finalReleases,
       negative: finalReleases.length === 0,
       exhausted,
@@ -4394,7 +4443,7 @@ export class AlbumResolver {
       // A filtered search never ends a search: the first play that needs more goes on, unfiltered.
       ...(stage.filtered ? { filtered: true, exhausted: false } : {}),
     };
-    this.cache.set(this.recordKeyOf(albumId), record, ttlMs);
+    this.cache.set(this.recordKeyOf(albumId), record, recordTtlMs);
     this.cache.delete(this.stageKeyOf(albumId));
 
     this.env.log(
@@ -4914,7 +4963,17 @@ export class AlbumResolver {
     const used = stage.usenetChecksUsed || 0;
     if (used >= MAX_USENET_CHECKS_PER_ALBUM) return "unknown";
     // Too late in this slice to fit inside Ether's 5 s deadline: check first thing next slice.
-    if (this.env.now() - startMs >= USENET_CHECK_START_CUTOFF_MS || !this.canStart("long", USENET_CHECK_WORST_MS)) return "defer";
+    if (this.env.now() - startMs >= USENET_CHECK_START_CUTOFF_MS || !this.canStart("long", USENET_CHECK_WORST_MS)) {
+      // A candidate is put off at most MAX_CHECK_DEFERRALS times: then it is verified unchecked (no health bonus).
+      const ref = candidateRefOf(cand);
+      const deferrals = stage.deferrals || (stage.deferrals = {});
+      if ((deferrals[ref] || 0) >= MAX_CHECK_DEFERRALS) {
+        this.env.log("debug", `resolve-album: usenet_check for ${albumId} "${(cand.title || "").slice(0, 60)}" put off ${deferrals[ref]} times, verified unchecked`);
+        return "unknown";
+      }
+      deferrals[ref] = (deferrals[ref] || 0) + 1;
+      return "defer";
+    }
     const checkAt = this.beginBlocking("long");
 
     stage.usenetChecksUsed = used + 1;
@@ -4960,8 +5019,10 @@ export class AlbumResolver {
   private listReleaseFiles(stage: { listed?: ListedCandidate }, cand: SourceCandidate): ListedCandidate | null {
     const ref = candidateRefOf(cand);
     const kept = stage.listed;
-    stage.listed = undefined;
-    if (kept && kept.ref === ref) return kept;
+    if (kept && kept.ref === ref) {
+      stage.listed = undefined;
+      return kept;
+    }
     let files: ReleaseFile[] = [];
     let cached = Boolean(cand.cached);
     const listAt = this.fast ? this.beginBlocking("long") : 0;
@@ -4994,8 +5055,8 @@ export class AlbumResolver {
   }
 
   /** Keeps a candidate's listing and rewinds to it: its usenet_check runs first next slice. */
-  private deferProbe(stage: { listed?: ListedCandidate; nextIdx: number }, listed: ListedCandidate): true {
-    stage.listed = listed;
+  private deferProbe(stage: { listed?: ListedCandidate; nextIdx: number }, listed: ListedCandidate, match: AlbumFileMatchResult): true {
+    stage.listed = { ...listed, match };
     stage.nextIdx--;
     return true;
   }
@@ -5015,6 +5076,7 @@ export class AlbumResolver {
     const debridFallbacks = stage.debridFallbacks || (stage.debridFallbacks = []);
 
     const listAt = this.env.now();
+    const listingKept = stage.listed?.ref === candidateRefOf(cand);
     const listed = this.listReleaseFiles(stage, cand);
     if (!listed) return false;
     const files = listed.files;
@@ -5056,7 +5118,8 @@ export class AlbumResolver {
     }
 
     const matchAt = this.env.now();
-    let match = this.matchRelease(album, cand.title || "", files);
+    const rawMatch = listed.match ?? this.matchRelease(album, cand.title || "", files);
+    let match = rawMatch;
     this.env.log(
       "debug",
       `resolve-album: probe ${album.id} "${(cand.title || "").slice(0, 60)}" files=${files.length} listed in ${listedMs}ms matched in ${this.env.now() - matchAt}ms at=${this.env.now() - startMs}ms`
@@ -5067,6 +5130,9 @@ export class AlbumResolver {
         ? { ...match, partial: true, tracks: { [stage.wantedId!]: wanted } }
         : { ...match, matched: false, partial: false, tracks: {}, reason: "another volume: the wanted track is not there by an exact title" };
     }
+    // A kept listing's slice does not charge the (kept) listing and the match to the check's start cutoff:
+    // the check was put off for time already, it starts now.
+    const checkStartMs = listingKept ? matchAt : startMs;
     const archiveFiles = files.filter((f) => isArchivePath(f.path));
     const expandedAudioFiles = files.flatMap((f) =>
       Array.isArray(f.members)
@@ -5116,8 +5182,8 @@ export class AlbumResolver {
       // A release that does not hold the wanted track is kept for the album's other tracks
       // without spending one of the few availability checks on it.
       if (isUsenet && servesWanted) {
-        const health = this.checkUsenetAvailability(album.id, cand, stage, allowUsenetCheck, startMs);
-        if (health === "defer") return this.deferProbe(stage, listed);
+        const health = this.checkUsenetAvailability(album.id, cand, stage, allowUsenetCheck, checkStartMs);
+        if (health === "defer") return this.deferProbe(stage, listed, rawMatch);
         if (health === "dead") {
           return false;
         }
@@ -5178,8 +5244,8 @@ export class AlbumResolver {
     ) {
       const qual = classifyReleaseQuality(cand.title || "", undefined, this.settings.qualityPreference);
       if (qual.points >= 0) {
-        const health = this.checkUsenetAvailability(album.id, cand, stage, allowUsenetCheck, startMs);
-        if (health === "defer") return this.deferProbe(stage, listed);
+        const health = this.checkUsenetAvailability(album.id, cand, stage, allowUsenetCheck, checkStartMs);
+        if (health === "defer") return this.deferProbe(stage, listed, rawMatch);
         if (health === "dead") {
           return false;
         }
