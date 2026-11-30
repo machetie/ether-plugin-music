@@ -4292,6 +4292,128 @@ test("fix 1b: when the album search is not finished, a repeat goes on searching 
   assertAllChecked(again.sources);
 });
 
+/** A track whose album record serves it from one release only (the "Under the Bridge" case); another release of the song exists on MusicBrainz. */
+function rejectedCopyHarness(withOtherCopy: boolean) {
+  const album = albumOf("al-9601", "Test Band", "Greatest Hits", 2003, trackTitles("Hit Song", 4), {}, 264);
+  const item = trackItemFor(album, 0);
+  item.hints = { ...(item.hints || {}), isrc: "USABC1200004", trackArtistName: "Test Band" };
+  const other: SourceCandidate = { title: "Test Band - Blood Sugar (1991) [FLAC]", indexer: "NZBgeek", nzbUrl: "https://nzb.test/bloodsugar", size: 90_000_000 };
+  const searches: string[] = [];
+  const h = harness(album, (q) => {
+    if (q.kind === "indexer_search") { searches.push(q.query || ""); return { candidates: withOtherCopy ? [other] : [] }; }
+    if (q.kind === "release_files") return { candidates: [{ ...q.candidate!, files: filesOf([`01 Hit Song 1.flac`], 40_000_000) }] };
+    if (q.kind === "usenet_check") return usenetOk(q.candidate as SourceCandidate);
+    return { candidates: [] };
+  }, { mbBody: JSON.stringify({ recordings: [{ "artist-credit": [{ name: "Test Band" }], releases: [
+    { title: "Blood Sugar", status: "Official", "track-count": 17, "artist-credit": [{ name: "Test Band" }], "release-group": { "primary-type": "Album" } },
+  ] }] }) });
+  const put = (releases: VerifiedAlbumRelease[]) =>
+    h.cache.set(albumCacheKey(album.id), { albumId: album.id, resolvedAt: 0, expiresAt: Date.now() + 3_600_000, releases, exhausted: true }, 3_600_000);
+  put([verifiedFor(album, "gh", { all: true })]);
+  const ghId = "nzb:https://nzb.test/gh";
+  const rejKey = `trk_rej_v1:${item.id}`;
+  return { album, item, h, put, ghId, rejKey, searches, otherUrl: other.nzbUrl };
+}
+
+test("rejected copy: a single source the host came back for is remembered; the next answer leads with the other release of the song", () => {
+  const { item, h, ghId, rejKey, otherUrl } = rejectedCopyHarness(true);
+  const first = h.play(item);
+  assert.deepEqual(first.sources.map((s) => s.id), [ghId], h.logs.join("\n"));
+  assert.equal(h.cache.get(rejKey), null, "a first answer records nothing");
+  // The host refused it (length off) and asks again with nothing excluded.
+  advance(h, 10_000);
+  const again = h.play(item);
+  assert.deepEqual(h.cache.get<{ ids: string[] }>(rejKey)?.ids, [ghId]);
+  assert.equal(again.sources.length, 2, h.logs.join("\n"));
+  assert.equal(again.sources[0].release?.candidate?.nzbUrl, otherUrl, "the other release leads");
+  assert.equal(again.sources[1].id, ghId, "the refused copy stays, last");
+  assertAllChecked(again.sources);
+  assert.ok(h.logs.some((l) => /^rejected-copy tr-\d+ ".*" demoted \(n=1\)$/.test(l)), h.logs.join("\n"));
+  // Long after (not a repeat) it is still demoted: the memory is the track's, not the answer's.
+  advance(h, 400_000);
+  const later = h.play(item);
+  assert.equal(later.sources[0].release?.candidate?.nzbUrl, otherUrl);
+  assert.equal(later.sources[later.sources.length - 1].id, ghId);
+});
+
+test("rejected copy: when no other copy exists the refused one is still answered alone, and the search is not run again within FRESH_SEARCH_TTL_MS", () => {
+  const { item, h, ghId, rejKey, searches } = rejectedCopyHarness(false);
+  h.play(item);
+  advance(h, 10_000);
+  const again = h.play(item);
+  assert.deepEqual(again.sources.map((s) => s.id), [ghId], "never zero sources when one exists");
+  assertAllChecked(again.sources);
+  assert.deepEqual(h.cache.get<{ ids: string[] }>(rejKey)?.ids, [ghId]);
+  assert.ok(searches.some((q) => /blood sugar/i.test(q)), `the other release was searched: ${searches.join(" | ")}`);
+  assert.ok(h.logs.some((l) => /no other copy found/.test(l)), h.logs.join("\n"));
+  // Presses within the TTL do not search the other releases again (the album's own repeat search is the older rule's).
+  const other = () => searches.filter((q) => /blood sugar/i.test(q)).length;
+  const sent = other();
+  assert.ok(sent >= 1);
+  for (let i = 0; i < 3; i++) {
+    advance(h, 10_000);
+    assert.deepEqual(h.play(item).sources.map((s) => s.id), [ghId]);
+  }
+  assert.equal(other(), sent, "no further search of the other releases inside the TTL");
+});
+
+test("rejected copy: an answer of two sources followed by a repeat records nothing", () => {
+  const album = albumOf("al-9602", "Test Band", "Test Album", 2001, trackTitles("Disc Song", 3), {}, 254);
+  const item = trackItemFor(album, 0);
+  const h = harness(album, () => ({ candidates: [] }));
+  h.cache.set(albumCacheKey(album.id), { albumId: album.id, resolvedAt: 0, expiresAt: Date.now() + 3_600_000, exhausted: true, releases: [verifiedFor(album, "a", { all: true, score: 200 }), verifiedFor(album, "b", { all: true, score: 100 })] }, 3_600_000);
+  const labels = (r: { sources: Array<{ label?: string }> }) => r.sources.map((s) => s.label);
+  assert.deepEqual(labels(h.play(item)), ["FLAC a", "FLAC b"]);
+  for (let i = 0; i < 3; i++) {
+    advance(h, 10_000);
+    assert.deepEqual(labels(h.play(item)), ["FLAC a", "FLAC b"], `repeat ${i + 1}`);
+  }
+  assert.equal(h.cache.get(`trk_rej_v1:${item.id}`), null);
+  assert.ok(h.logs.every((l) => !/rejected-copy/.test(l)));
+});
+
+test("rejected copy: a press outside the 5-60 s repeat window records nothing", () => {
+  const { item, h, rejKey } = rejectedCopyHarness(true);
+  h.play(item);
+  advance(h, 2_000);
+  h.play(item);
+  assert.equal(h.cache.get(rejKey), null, "under 5 s is not a repeat");
+  advance(h, 70_000);
+  h.play(item);
+  assert.equal(h.cache.get(rejKey), null, "over 60 s is not a repeat");
+});
+
+test("rejected copy: an explicit client.exclude still removes sources and starts no search for other copies", () => {
+  const { item, h, ghId, rejKey, searches, put, album } = rejectedCopyHarness(true);
+  put([verifiedFor(album, "gh", { all: true }), verifiedFor(album, "gh2", { all: true, score: 50 })]);
+  h.play(item);
+  advance(h, 10_000);
+  const ex = h.play(item, [ghId]);
+  assert.deepEqual(ex.sources.map((s) => s.id), ["nzb:https://nzb.test/gh2"], "only client.exclude removes a source");
+  assertAllChecked(ex.sources);
+  assert.equal(h.cache.get(rejKey), null);
+  assert.equal(searches.length, 0, "no search of other releases");
+});
+
+test("rejected copy: an entry older than 24 h no longer demotes; at most 8 ids are kept, newest last", () => {
+  const { item, h, put, album, ghId, rejKey } = rejectedCopyHarness(false);
+  put([verifiedFor(album, "gh", { all: true }), verifiedFor(album, "other", { all: true, score: 50 })]);
+  const labels = (r: { sources: Array<{ label?: string }> }) => r.sources.map((s) => s.label);
+  h.cache.set(rejKey, { ids: [ghId], at: h.env.now() }, 48 * 3_600_000);
+  assert.deepEqual(labels(h.play(item)), ["FLAC other", "FLAC gh"], "inside 24 h the refused copy is last");
+  advance(h, 25 * 3_600_000);
+  h.cache.set(albumCacheKey(album.id), { albumId: album.id, resolvedAt: 0, expiresAt: h.env.now() + 3_600_000, releases: [verifiedFor(album, "gh", { all: true }), verifiedFor(album, "other", { all: true, score: 50 })], exhausted: true }, 3_600_000);
+  assert.deepEqual(labels(h.play(item)), ["FLAC gh", "FLAC other"], "older than 24 h: the order is the ranking's again");
+  // The cap: the ninth id pushes the oldest out.
+  const ten = Array.from({ length: 10 }, (_, i) => `nzb:https://nzb.test/r${i}`);
+  h.cache.set(rejKey, { ids: ten.slice(0, 8), at: h.env.now() }, 48 * 3_600_000);
+  put([verifiedFor(album, "r8", { all: true })]);
+  h.cache.delete(`served_v1:${item.id}`);
+  h.cache.set(`served_v1:${item.id}`, { at: h.env.now() - 10_000, offered: ["nzb:https://nzb.test/r8"], refused: [] }, 300_000);
+  h.play(item);
+  assert.deepEqual(h.cache.get<{ ids: string[] }>(rejKey)?.ids, [...ten.slice(1, 8), "nzb:https://nzb.test/r8"]);
+});
+
 test("fix 2: probing does not stop at a lone archive member or partial release; whole plain files lead", () => {
   const album = albumOf("al-9504", "Test Band", "Test Album", 2001, trackTitles("Disc Song", 8), {}, 240);
   const item = trackItemFor(album, 2);

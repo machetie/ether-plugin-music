@@ -21,6 +21,8 @@ export const KV_KEYS = {
   searchRetryLegacy: "search_retry:",
   served: "served_v1:",
   freshSearch: "fresh_search_v1:",
+  /** Copies of a track the host came back from with nothing else to play (24 h): offered last. */
+  trackRejected: "trk_rej_v1:",
   unscored: "unscored_v1:",
   concertRelease: "concert_rel_v2:",
   concertStage: "concert_stage_v2:",
