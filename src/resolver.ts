@@ -173,6 +173,9 @@ const MORE_PROBING_MAX_MS = 20_000;
 const REPEAT_MIN_GAP_MS = 5000;
 const REPEAT_WINDOW_MS = 60_000;
 const SERVED_TTL_MS = 5 * 60 * 1000;
+/** A copy the host came back from with nothing else to play is offered last for this long (short, so a copy lost to a transient error returns soon). */
+const REJECTED_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_REJECTED_PER_TRACK = 8;
 interface TrackQueryState {
   tried: string[];
   attempts: Record<string, number>;
@@ -250,6 +253,14 @@ function unscoredKey(albumId: string): string {
 }
 function servedKey(itemId: string): string {
   return `${KV_KEYS.served}${itemId}`;
+}
+function rejectedKey(itemId: string): string {
+  return `${KV_KEYS.trackRejected}${itemId}`;
+}
+interface RejectedRecord {
+  /** Source ids, oldest first. */
+  ids: string[];
+  at: number;
 }
 interface ServedRecord {
   at: number;
@@ -2870,7 +2881,7 @@ export class AlbumResolver {
         let resumable = excluded.size === 0 && !cached.exhausted && cached.releases.length > 0 && (cached.resumes || 0) < MAX_ALBUM_RESUMES;
         const again = this.repeatOf(item, excluded);
         if (!again || sources.some((s) => !again.refused.has(s.id))) {
-          return this.offerSources(item, sources, cached.releases, again, albumId);
+          return this.offerSources(item, sources, cached.releases, again, albumId, excluded);
         }
         // Asked again and nothing new to offer. If the search cannot go on, it starts afresh, once
         // per album per FRESH_SEARCH_TTL_MS: the record keeps its releases (they are listed already)
@@ -2930,7 +2941,7 @@ export class AlbumResolver {
 
     const step = this.stepResolveAlbum(albumId, item, excluded, RESOLVE_STEP_BUDGET_MS, true);
     if (!step.done) {
-      if (known) return this.offerSources(item, known.sources, known.releases, known.again, albumId);
+      if (known) return this.offerSources(item, known.sources, known.releases, known.again, albumId, excluded);
       if (step.unsettled && cold) {
         this.mutatePlay((p) => { p.unsettled = true; });
         return this.missOnAlbum(item, excluded, albumId, INCOMPLETE_EMPTY_TTL_SEC, true);
@@ -2943,7 +2954,7 @@ export class AlbumResolver {
     }
     if (cold) this.mutatePlay((p) => { p.unsettled = Boolean(step.inconclusive); });
     if (step.inconclusive) {
-      if (known) return this.offerSources(item, known.sources, known.releases, known.again, albumId);
+      if (known) return this.offerSources(item, known.sources, known.releases, known.again, albumId, excluded);
       // The search stayed unfinished through its tries. Releases found earlier hold other tracks
       // but not this one: the song is looked for by its own queries and on its other releases,
       // briefly and without remembering a miss.
@@ -2956,14 +2967,14 @@ export class AlbumResolver {
 
     const fresh = this.cache.get<CachedAlbumResolution>(albumCacheKey(albumId));
     if (!fresh || fresh.releases.length === 0) {
-      if (known) return this.offerSources(item, known.sources, known.releases, known.again, albumId);
+      if (known) return this.offerSources(item, known.sources, known.releases, known.again, albumId, excluded);
       return this.missOnAlbum(item, excluded, albumId, fresh ? this.negativeResponseTtlSec(fresh) : NEGATIVE_RESPONSE_EMPTY_TTL_SEC, false, true);
     }
     const built = this.buildTrackSources(item, fresh.releases, excluded, fresh.usenetExtra);
     // The sources known before stay, even when this search did not find them again.
     const sources = known ? [...built, ...known.sources.filter((k) => !built.some((b) => b.id === k.id))] : built;
     if (sources.length === 0) {
-      if (known) return this.offerSources(item, known.sources, known.releases, known.again, albumId);
+      if (known) return this.offerSources(item, known.sources, known.releases, known.again, albumId, excluded);
       // A fresh album search ran in this call (and a resumed one has more to list): the song's
       // own search follows on the next call.
       return this.missOnAlbum(
@@ -2975,7 +2986,7 @@ export class AlbumResolver {
         true
       );
     }
-    return this.offerSources(item, sources, fresh.releases, this.repeatOf(item, excluded), albumId);
+    return this.offerSources(item, sources, fresh.releases, this.repeatOf(item, excluded), albumId, excluded);
   }
 
   /**
@@ -3137,7 +3148,7 @@ export class AlbumResolver {
   ): KindResolveResponse {
     const answer = (sources: PlayableSource[], releases: VerifiedAlbumRelease[]) => {
       const all = [...sources, ...known.sources.filter((k) => !sources.some((b) => b.id === k.id))];
-      return this.offerSources(item, all, releases, known.again, albumId);
+      return this.offerSources(item, all, releases, known.again, albumId, excluded);
     };
     const inFlight = this.cache.get<ResolveStage>(albumStageKey(albumId));
     const next = inFlight?.trackPhase ? "" : this.pendingTrackQueries(item, albumId)[0];
@@ -3320,6 +3331,61 @@ export class AlbumResolver {
     return { refused: new Set([...rec.refused, ...rec.offered]), offered: rec.offered };
   }
 
+  /** The copies of this track the host refused (24 h), as source ids. */
+  private rejectedIds(item: KindItem): Set<string> {
+    const rec = this.cache.get<RejectedRecord>(rejectedKey(item.id));
+    if (!rec || typeof rec.at !== "number" || !Array.isArray(rec.ids)) return new Set();
+    if (this.env.now() - rec.at > REJECTED_TTL_MS) return new Set();
+    return new Set(rec.ids.filter((x) => typeof x === "string"));
+  }
+
+  private isRejected(rejected: Set<string>, s: PlayableSource): boolean {
+    return rejected.size > 0 && isReleaseExcluded(rejected, s.id, s.release?.candidate);
+  }
+
+  /** Rejected copies after the others, each group in its order; never drops one. */
+  private demoteRejected(item: KindItem, sources: PlayableSource[]): PlayableSource[] {
+    if (sources.length < 2) return sources;
+    const rej = this.rejectedIds(item);
+    if (rej.size === 0) return sources;
+    const good = sources.filter((s) => !this.isRejected(rej, s));
+    if (good.length === 0 || good.length === sources.length) return sources;
+    return [...good, ...sources.filter((s) => this.isRejected(rej, s))];
+  }
+
+  /**
+   * The host saves a resolution only when what it opened plays, and a plain press asks the plugin
+   * again only after it refused (length off and the like). So a repeat of an answer that offered
+   * one source, with that source still on offer, means that copy was refused: it is remembered per
+   * track and offered last (see demoteRejected). An answer of several sources says nothing about
+   * which one failed.
+   */
+  private noteRejected(item: KindItem, again: { refused: Set<string>; offered: string[] } | null, sources: PlayableSource[]): void {
+    if (!again || again.offered.length !== 1) return;
+    const id = again.offered[0];
+    if (!sources.some((s) => s.id === id)) return;
+    const ids = [...this.rejectedIds(item)].filter((x) => x !== id);
+    ids.push(id);
+    this.cache.set<RejectedRecord>(rejectedKey(item.id), { ids: ids.slice(-MAX_REJECTED_PER_TRACK), at: this.env.now() }, REJECTED_TTL_MS);
+  }
+
+  /**
+   * The song's other releases, searched for a copy to put before the refused ones. A pending answer
+   * only while that search runs; a search that ends without a copy is not started again for
+   * FRESH_SEARCH_TTL_MS (the refused copy is answered alone meanwhile).
+   */
+  private otherCopiesFor(item: KindItem): { sources: PlayableSource[]; pending?: KindResolveResponse } {
+    const guard = freshSearchKey(`rej:${item.id}`);
+    if (this.cache.get<number>(guard)) return { sources: [] };
+    if (this.env.now() - this.callAt >= CALL_SOFT_BUDGET_MS) return { sources: [] };
+    const res = this.resolveRecording(item, new Set(), NEGATIVE_RESPONSE_EMPTY_TTL_SEC);
+    if (res.pending) return { sources: [], pending: res };
+    if (res.sources.length > 0) return { sources: res.sources };
+    this.cache.set(guard, 1, FRESH_SEARCH_TTL_MS);
+    this.env.log("debug", `rejected-copy ${item.id} "${item.title}": no other copy found; the refused one is answered alone`);
+    return { sources: [] };
+  }
+
   /**
    * The answer for a track that has sources: all of them, always with their tolerance. On a repeat
    * the ones not offered before come first, then the earlier ones in the order they were offered in.
@@ -3330,8 +3396,12 @@ export class AlbumResolver {
     sources: PlayableSource[],
     _releases: VerifiedAlbumRelease[],
     again: { refused: Set<string>; offered: string[] } | null,
-    _albumId: string
+    _albumId: string,
+    /** The exclusions of the request; given only where the answer may go looking for another copy (see otherCopiesFor). */
+    excluded?: Set<string>
   ): KindResolveResponse {
+    // Noted before the order is made: this very answer must already put the copy last.
+    this.noteRejected(item, again, sources);
     let out = sources;
     let refused: string[] = [];
     if (again) {
@@ -3341,6 +3411,14 @@ export class AlbumResolver {
       const before = sources.filter((s) => again.refused.has(s.id)).sort((x, y) => (rank(x.id) < 0 ? 1e9 : rank(x.id)) - (rank(y.id) < 0 ? 1e9 : rank(y.id)));
       out = [...fresh, ...before];
     }
+    out = this.demoteRejected(item, out);
+    // Every copy there is was refused by the host: the song's other releases are looked at, and a copy found there leads.
+    const rej = this.rejectedIds(item);
+    if (excluded && excluded.size === 0 && out.length > 0 && out.every((s) => this.isRejected(rej, s))) {
+      const other = this.otherCopiesFor(item);
+      if (other.pending) return other.pending;
+      if (other.sources.length > 0) out = [...other.sources, ...out.filter((o) => !other.sources.some((a) => a.id === o.id))];
+    }
     // The same cut on every call: what was not offered before first, then the earlier answer in its order.
     out = out.slice(0, MAX_SOURCES_PER_TRACK);
     this.cache.set<ServedRecord>(servedKey(item.id), {
@@ -3348,6 +3426,11 @@ export class AlbumResolver {
       offered: out.map((s) => s.id),
       refused,
     }, SERVED_TTL_MS);
+    if (rej.size > 0 && out.length > 1) {
+      for (const s of out) {
+        if (this.isRejected(rej, s)) this.env.log("debug", `rejected-copy ${item.id} "${String(s.release?.candidate?.title || s.id).slice(0, 50)}" demoted (n=${rej.size})`);
+      }
+    }
     const tag = again ? "repeat" : "first";
     out.forEach((s, i) => {
       const rel = s.release;
@@ -5235,7 +5318,7 @@ export class AlbumResolver {
       if (rel.sourceKind === "usenet") offeredUsenet = true;
     }
 
-    return sources;
+    return this.demoteRejected(item, sources);
   }
 
   /**

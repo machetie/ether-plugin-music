@@ -158,6 +158,8 @@ function liveStoreHost() {
   add("alb_stage_v13:al-", 3);
   add("play_v1:tr-", 5);
   add("served_v1:tr-", 5);
+  add("trk_rej_v1:tr-", 4);
+  add("trk_rej_v0:tr-", 3);
   add("rec_plan_v2:", 3);
   add("dz:search:x", 15);
   for (const k of ["rl:deezer:win", "rl:musicbrainz:nextAt", "kv:bloat_swept:v1", "ss:genres:v1"]) put(k);
@@ -218,6 +220,8 @@ test("kv at the limit: dead versions go first; current resolver records and cont
   assert.equal(keysWith(h.store, "alb_stage_v13:").length, 3);
   assert.equal(keysWith(h.store, "play_v1:").length, 5 + 1);
   assert.equal(keysWith(h.store, "served_v1:").length, 5);
+  assert.equal(keysWith(h.store, "trk_rej_v1:").length, 4, "the rejected-copy family is current: kept");
+  assert.deepEqual(keysWith(h.store, "trk_rej_v0:"), [], "an older version of it is dead: removed first");
   assert.equal(keysWith(h.store, "rec_plan_v2:").length, 3);
   for (const k of ["rl:deezer:win", "rl:musicbrainz:nextAt", "kv:bloat_swept:v1", "ss:genres:v1"]) assert.ok(h.store.has(k), k);
   // The ephemeral class went before the catalogue copies; the catalogue copies paid for the rest.
