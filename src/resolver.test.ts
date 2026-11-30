@@ -6234,21 +6234,98 @@ test("any-copy 5: a slice that defers a usenet_check with a release verified alr
   assert.ok(res.sources.length >= 1);
 });
 
-test("any-copy 6: a record with no lossless release and an unfinished search is kept 90 s; the next press looks on and serves the FLAC first", () => {
+type AnyCopyRecord = { expiresAt: number; exhausted: boolean; upgradeAt?: number; resumes?: number; releases: Array<{ qualityTier: string }> };
+
+/** The first press of the stalled album: the Soulseek mp3 plays, the Usenet FLAC is still unlisted. */
+function lossyFirstPress() {
   const listMs = { current: 3000 };
-  const { album, flac, slsk, h } = stalledAlbumFixture(listMs);
+  const fx = stalledAlbumFixture(listMs);
+  const item = trackItemFor(fx.album, 0);
+  const first = runSlices(fx.h, item, 10);
+  assert.equal(first.res.sources[0]?.release?.candidate?.pluginRelease?.id, fx.slsk.pluginRelease!.id);
+  const rec = fx.h.cache.get<AnyCopyRecord>(albumCacheKey(fx.album.id))!;
+  return { ...fx, listMs, item, rec, t0: fx.h.clock.now };
+}
+const searchesOf = (h: { calls: SourceQuery[] }) => h.calls.filter((q) => q.kind === "indexer_search").length;
+const listingsOf = (h: { calls: SourceQuery[] }) => h.calls.filter((q) => q.kind === "release_files").length;
+
+test("any-copy 6a: the record keeps its day and gets an upgradeAt 90 s out; a press after it resumes from the kept probes, the FLAC leads and the lossy copy follows", () => {
+  const f = lossyFirstPress();
+  const { h, rec } = f;
+  assert.equal(rec.exhausted, false);
+  assert.ok(rec.releases.every((r) => r.qualityTier !== "flac"));
+  assert.ok(rec.expiresAt > h.clock.now + 3_600_000, "the record keeps its normal TTL");
+  assert.ok(rec.upgradeAt && rec.upgradeAt <= h.clock.now + 90_000 + 1000 && rec.upgradeAt > h.clock.now + 60_000, `upgradeAt ${rec.upgradeAt! - h.clock.now}`);
+  f.listMs.current = 50;
+  h.clock.now = rec.upgradeAt! + 1000;
+  const junkListings = h.calls.filter((q) => q.kind === "release_files" && q.candidate?.nzbUrl === f.junk.nzbUrl).length;
+  // The press plays at once (the known copy), then the search finds the FLAC.
+  const press = h.resolver.resolve({ item: f.item });
+  assert.equal(press.pending, undefined, "the press still plays");
+  assert.ok(press.sources.length >= 1);
+  let res = press;
+  for (let i = 0; i < 6 && res.sources[0]?.release?.candidate?.nzbUrl !== f.flac.nzbUrl; i++) { h.clock.now += 250; res = h.resolver.resolve({ item: f.item }); }
+  assert.equal(res.sources[0]?.release?.candidate?.nzbUrl, f.flac.nzbUrl, h.logs.join("\n"));
+  assert.equal(res.sources[1]?.release?.candidate?.pluginRelease?.id, f.slsk.pluginRelease!.id, "the lossy copy stays, after the FLAC");
+  assert.equal(h.calls.filter((q) => q.kind === "release_files" && q.candidate?.nzbUrl === f.junk.nzbUrl).length, junkListings, "a probed release is not listed again");
+  // A lossless copy is verified: no more upgrading.
+  const after = h.cache.get<AnyCopyRecord>(albumCacheKey(f.album.id))!;
+  assert.equal(after.upgradeAt, undefined);
+});
+
+test("any-copy 6b: a press before upgradeAt answers the lossy copy at once, with no search", () => {
+  const f = lossyFirstPress();
+  const { h } = f;
+  const [searches, listings] = [searchesOf(h), listingsOf(h)];
+  h.clock.now = f.t0 + 75_000; // past the repeat window, before upgradeAt
+  const res = h.resolver.resolve({ item: f.item });
+  assert.equal(res.pending, undefined);
+  assert.equal(res.sources[0]?.release?.candidate?.pluginRelease?.id, f.slsk.pluginRelease!.id);
+  assert.equal(searchesOf(h), searches, h.calls.filter((q) => q.kind === "indexer_search").map((q) => q.query).join(" | ") + "\n" + h.logs.slice(-6).join("\n"));
+  assert.equal(listingsOf(h), listings, h.calls.filter((q) => q.kind === "release_files").map((q) => q.candidate?.nzbUrl || q.candidate?.pluginRelease?.id).join(" | ") + "\n" + h.logs.slice(-8).join("\n"));
+});
+
+test("any-copy 6c: a search at its end, or at its resume limit, is not gone on with by later presses", () => {
+  // Resume limit: the record says three resumes were made.
+  const f = lossyFirstPress();
+  f.h.cache.set(albumCacheKey(f.album.id), { ...f.rec, resumes: 3 }, 3_600_000);
+  const [searches, listings] = [searchesOf(f.h), listingsOf(f.h)];
+  f.h.clock.now = f.t0 + 200_000;
+  const res = f.h.resolver.resolve({ item: f.item });
+  assert.equal(res.sources[0]?.release?.candidate?.pluginRelease?.id, f.slsk.pluginRelease!.id);
+  assert.equal(searchesOf(f.h), searches, "no search at the resume limit");
+  assert.equal(listingsOf(f.h), listings);
+  // Exhausted: every candidate was listed (only a plugin copy and a junk release): no upgradeAt, no search.
+  const album = albumOf("al-90876", "Red Hot Chili Peppers", "Californication", 1999, RHCP_TITLES, {}, 220);
+  const slsk: SourceCandidate = { title: "Red Hot Chili Peppers - Californication (1999) [MP3]", indexer: "SlskSource", size: 120_000_000, pluginRelease: { plugin: "community.slsksource", id: "only-mp3" } };
+  const h = clockedHarness(album, (q) => {
+    if (q.kind === "indexer_search") return { candidates: [slsk] };
+    if (q.kind === "release_files") return { candidates: [{ ...slsk, files: filesOf(RHCP_TITLES.map((t, i) => `${pad2(i + 1)} ${t}.mp3`), 8_000_000) }] };
+    return { candidates: [] };
+  });
   const item = trackItemFor(album, 0);
-  const first = runSlices(h, item, 10);
-  assert.equal(first.res.sources[0]?.release?.candidate?.pluginRelease?.id, slsk.pluginRelease!.id);
-  const rec = h.cache.get<{ expiresAt: number; exhausted: boolean; releases: Array<{ qualityTier: string }> }>(albumCacheKey(album.id));
-  assert.ok(rec, "a record was written");
-  assert.equal(rec!.exhausted, false);
-  assert.ok(rec!.releases.every((r) => r.qualityTier !== "flac"), "no lossless release in it");
-  assert.ok(rec!.expiresAt <= h.clock.now + 120_000, `expires in ${rec!.expiresAt - h.clock.now} ms`);
-  // The same press within the 90 s still gets the copy; after them the search goes on and the FLAC leads.
-  listMs.current = 50;
-  h.clock.now += 100_000;
-  const second = runSlices(h, item, 10);
-  assert.equal(second.res.pending, undefined, h.logs.join("\n"));
-  assert.equal(second.res.sources[0]?.release?.candidate?.nzbUrl, flac.nzbUrl, second.res.sources.map((s) => s.label).join(" | "));
+  assert.equal(runSlices(h, item, 6).res.sources.length, 1);
+  const rec = h.cache.get<AnyCopyRecord>(albumCacheKey(album.id))!;
+  assert.equal(rec.exhausted, true);
+  assert.equal(rec.upgradeAt, undefined);
+  const n = searchesOf(h);
+  h.clock.now += 500_000;
+  assert.equal(h.resolver.resolve({ item }).sources.length, 1);
+  assert.equal(searchesOf(h), n, "no search for an exhausted album");
+});
+
+test("any-copy 6d: the stall rule does not put the plugin copy ahead of a FLAC that is verified; a resume keeps looking within the slice and answers the known copy", () => {
+  const f = lossyFirstPress();
+  const { h } = f;
+  const stalledBefore = h.logs.filter((l) => /resolve-album: stalled/.test(l)).length;
+  assert.equal(stalledBefore, 1);
+  f.listMs.current = 3000; // the FLAC's listing is slow: it takes its own slice
+  h.clock.now = f.rec.upgradeAt! + 1000;
+  const press = h.resolver.resolve({ item: f.item });
+  assert.equal(press.pending, undefined, "the known copy answers while the search goes on");
+  assert.equal(press.sources[0]?.release?.candidate?.pluginRelease?.id, f.slsk.pluginRelease!.id);
+  let res = press;
+  for (let i = 0; i < 8 && res.sources[0]?.release?.candidate?.nzbUrl !== f.flac.nzbUrl; i++) { h.clock.now += 250; res = h.resolver.resolve({ item: f.item }); }
+  assert.equal(res.sources[0]?.release?.candidate?.nzbUrl, f.flac.nzbUrl, h.logs.join("\n"));
+  assert.equal(h.logs.filter((l) => /resolve-album: stalled/.test(l)).length, stalledBefore, "the plugin copy was not promoted again");
 });

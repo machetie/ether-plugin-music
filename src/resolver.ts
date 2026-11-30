@@ -161,8 +161,8 @@ const MAX_ALBUM_RESUMES = 3;
 const MAX_CHECK_DEFERRALS = 2;
 /** A stage with nothing verified this many slices old may serve a plugin (peer) copy ahead of the Usenet ones. */
 const STALL_SLICES = 2;
-/** A record whose releases hold no lossless copy while the search was not finished: kept this long, so a later press looks on for FLAC. */
-const LOSSY_RECORD_TTL_MS = 90_000;
+/** A record whose releases hold no lossless copy while the search was not finished: a press this long after it resumes the search for FLAC (the record, and the copy it plays, stay). */
+const LOSSY_UPGRADE_AFTER_MS = 90_000;
 /** An album with more audio files than this in one release is not listed track by track. */
 const MAX_AUDIO_FILES_PER_RELEASE = 400;
 const MAX_USENET_PROBES = 10;
@@ -743,6 +743,8 @@ interface ResolveStage {
   hadUnscored?: boolean;
   /** A song-query stage: it adds to the album's record without ending the album's own search. */
   trackPhase?: boolean;
+  /** A resume of a record holding no lossless release: the stage goes on (the known copy answers meanwhile) until a lossless one is verified or MORE_PROBING_MAX_MS has passed. */
+  upgrading?: boolean;
   /** Slices this stage has run (a play call continuing it each time). */
   slices?: number;
   /** How often each candidate's usenet_check was deferred to the next slice: after MAX_CHECK_DEFERRALS it is verified unchecked. */
@@ -2901,7 +2903,10 @@ export class AlbumResolver {
         // while the search can go on, else the sources are offered again (see offerSources).
         let resumable = excluded.size === 0 && !cached.exhausted && cached.releases.length > 0 && (cached.resumes || 0) < MAX_ALBUM_RESUMES;
         const again = this.repeatOf(item, excluded);
-        if (!again || sources.some((s) => !again.refused.has(s.id))) {
+        // Only a lossy copy kept so far: after upgradeAt a press goes on looking for FLAC (the known copy answers meanwhile).
+        const upgradeDue = resumable && cached.upgradeAt !== undefined && this.env.now() >= cached.upgradeAt;
+        if (upgradeDue) this.env.log("debug", `resolve: ${item.id} the record holds no lossless copy; searching on for one (resume ${(cached.resumes || 0) + 1})`);
+        if (!upgradeDue && (!again || sources.some((s) => !again.refused.has(s.id)))) {
           return this.offerSources(item, sources, cached.releases, again, albumId, excluded);
         }
         // Asked again and nothing new to offer. If the search cannot go on, it starts afresh, once
@@ -4188,6 +4193,7 @@ export class AlbumResolver {
         ...(this.filteredSearch ? { filtered: true } : {}),
         ...(searched.unscored ? { hadUnscored: true } : {}),
         ...(earlier ? { earlierReleases: earlier.releases.map((r) => ({ ...r })) } : {}),
+        ...(earlier && !trackQuery && !earlier.releases.some((r) => r.qualityTier === "flac" || r.qualityTier === "flac24") ? { upgrading: true } : {}),
         usenetChecksUsed: 0,
         usenetCheckDisabled: false,
         startedAt: this.env.now(),
@@ -4311,6 +4317,12 @@ export class AlbumResolver {
    */
   private enoughServing(stage: ResolveStage, serving: VerifiedAlbumRelease[]): boolean {
     if (serving.length === 0) return false;
+    // Looking for a lossless copy beside a lossy one already known: not enough until one is verified or the time is up.
+    if (
+      stage.upgrading &&
+      !serving.some((v) => v.qualityTier === "flac" || v.qualityTier === "flac24") &&
+      this.env.now() - (stage.startedAt ?? this.env.now()) < MORE_PROBING_MAX_MS
+    ) return false;
     const wanted = stage.wantedId;
     const trackCount = stage.album.tracks.length;
     // Solid: a whole album as plain files, or a plain-file partial release holding most of the album
@@ -4420,18 +4432,19 @@ export class AlbumResolver {
     const exhausted = stage.trackPhase
       ? Boolean(stage.priorExhausted)
       : !stage.searchIncomplete && ((stage.nextIdx >= stage.preRanked.length && !stage.hadUnscored) || (stage.resumes || 0) >= MAX_ALBUM_RESUMES);
-    // Only a lossy copy so far and the search not at its end: kept briefly, so a press after that looks on
-    // for a lossless one (and serves it first once verified) instead of repeating this copy for a day.
+    // Only a lossy copy so far and the search not at its end: the record stands (it plays at once), and a press
+    // after `upgradeAt` resumes the search for a lossless one (served first once verified, this copy after it).
+    // A record with a lossless release, or an exhausted search, carries no upgradeAt: no more searching.
     const lossyOnly =
       !stage.trackPhase &&
       finalReleases.length > 0 &&
       !(stage.filtered ? false : exhausted) &&
       !finalReleases.some((v) => !v.isArchiveFallback && !v.isUnconfirmedDebridFallback && (v.qualityTier === "flac" || v.qualityTier === "flac24"));
-    const recordTtlMs = lossyOnly ? Math.min(ttlMs, LOSSY_RECORD_TTL_MS) : ttlMs;
     const record: CachedAlbumResolution = {
       albumId,
       resolvedAt: now,
-      expiresAt: now + recordTtlMs,
+      expiresAt: now + ttlMs,
+      ...(lossyOnly ? { upgradeAt: now + LOSSY_UPGRADE_AFTER_MS } : {}),
       releases: finalReleases,
       negative: finalReleases.length === 0,
       exhausted,
@@ -4443,7 +4456,7 @@ export class AlbumResolver {
       // A filtered search never ends a search: the first play that needs more goes on, unfiltered.
       ...(stage.filtered ? { filtered: true, exhausted: false } : {}),
     };
-    this.cache.set(this.recordKeyOf(albumId), record, recordTtlMs);
+    this.cache.set(this.recordKeyOf(albumId), record, ttlMs);
     this.cache.delete(this.stageKeyOf(albumId));
 
     this.env.log(

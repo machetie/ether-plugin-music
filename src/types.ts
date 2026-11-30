@@ -390,6 +390,8 @@ export interface CachedAlbumResolution {
   searchIncomplete?: boolean;
   /** The exclude set (sorted, joined) the record was resolved under; "" or absent: none. */
   excludedSig?: string;
+  /** No lossless release yet and the search not exhausted: a press from this time on resumes it, looking for one. */
+  upgradeAt?: number;
 }
 
 export interface VerifiedConcertRelease {
