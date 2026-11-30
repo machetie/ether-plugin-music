@@ -2743,15 +2743,22 @@ export class AlbumResolver {
     const releases = [...rec.releases];
     for (const v of stage.verified) if (!releases.some((r) => r.releaseId === v.releaseId)) releases.push(v);
     releases.sort((a, b) => Number(Boolean(a.partial)) - Number(Boolean(b.partial)) || b.score - a.score);
-    const resumes = Math.max(rec.resumes || 0, stage.resumes || 0);
+    // A slice that only searched did no probe work: it neither counts as a resume nor ends the search.
+    const worked = stage.nextIdx > 0 || Boolean(stage.listed);
+    const resumes = worked ? Math.max(rec.resumes || 0, stage.resumes || 0) : rec.resumes || 0;
     const kept = stage.listed;
+    const lossless = stage.verified.some((v) => (v.qualityTier === "flac" || v.qualityTier === "flac24") && !v.isArchiveFallback && !v.isUnconfirmedDebridFallback);
+    const queue = stage.preRanked.slice(stage.nextIdx).map((x) => ({ cand: compactCandidateForMemo(x.cand), score: x.score, ...(x.volume ? { volume: true } : {}) }));
+    const { upgradeAt, ...rest } = rec;
     const next: CachedAlbumResolution = {
-      ...rec,
+      ...rest,
+      ...(lossless || !upgradeAt ? {} : { upgradeAt }),
       releases: releases.slice(0, MAX_CACHED_RELEASES),
       probedRefs: [...probed].slice(-80),
       resumes,
-      ...(resumes >= MAX_ALBUM_RESUMES ? { exhausted: true } : {}),
+      ...(worked && resumes >= MAX_ALBUM_RESUMES ? { exhausted: true } : {}),
       upgradeListed: kept && kept.files.length <= MAX_KEPT_LISTING_FILES ? (kept as unknown as CachedAlbumResolution["upgradeListed"]) : undefined,
+      upgradeQueue: queue.length > 0 && !lossless ? queue.slice(0, MAX_FILE_LIST_PROBES) : undefined,
     };
     this.cache.set(this.recordKeyOf(albumId), next, Math.max(60_000, rec.expiresAt - this.env.now()));
   }
@@ -2925,6 +2932,8 @@ export class AlbumResolver {
     let known: { sources: PlayableSource[]; releases: VerifiedAlbumRelease[]; again: { refused: Set<string>; offered: string[] } | null } | null = null;
     let cached = this.cache.get<CachedAlbumResolution>(albumCacheKey(albumId));
     const cold = !cached;
+    /** This press is an upgrade press: it answers the known lossy copy and does at most one host operation looking for FLAC. */
+    let upgradeMode = false;
     if (cached) {
       if (cached.negative) {
         return this.missOnAlbum(item, excluded, albumId, this.negativeResponseTtlSec(cached), false);
@@ -2938,6 +2947,7 @@ export class AlbumResolver {
         const again = this.repeatOf(item, excluded);
         // Only a lossy copy kept so far: after upgradeAt a press goes on looking for FLAC (the known copy answers meanwhile).
         const upgradeDue = resumable && cached.upgradeAt !== undefined && this.env.now() >= cached.upgradeAt;
+        if (upgradeDue) upgradeMode = true;
         if (upgradeDue) this.env.log("debug", `resolve: ${item.id} the record holds no lossless copy; searching on for one (resume ${(cached.resumes || 0) + 1})`);
         if (!upgradeDue && (!again || sources.some((s) => !again.refused.has(s.id)))) {
           return this.offerSources(item, sources, cached.releases, again, albumId, excluded);
@@ -2998,7 +3008,12 @@ export class AlbumResolver {
     }
     if (cold) this.mutatePlay((p) => { p.albumAt = this.env.now(); });
 
-    const step = this.stepResolveAlbum(albumId, item, excluded, known ? UPGRADE_STEP_BUDGET_MS : RESOLVE_STEP_BUDGET_MS, true);
+    // A press that answers a known copy: the upgrade work is skipped when the call has no time to spare, and is one
+    // host operation otherwise (the next press carries on from the persisted progress).
+    if (known && upgradeMode && this.env.now() - this.callAt >= UPGRADE_STEP_BUDGET_MS) {
+      return this.offerSources(item, known.sources, known.releases, known.again, albumId, excluded);
+    }
+    const step = this.stepResolveAlbum(albumId, item, excluded, known ? UPGRADE_STEP_BUDGET_MS : RESOLVE_STEP_BUDGET_MS, true, undefined, upgradeMode);
     if (!step.done) {
       if (known) this.persistUpgradeProgress(albumId);
       if (known) return this.offerSources(item, known.sources, known.releases, known.again, albumId, excluded);
@@ -4120,7 +4135,9 @@ export class AlbumResolver {
     budgetMs: number,
     allowUsenetCheck: boolean,
     /** The song query phase: only this query is sent; releases found are added to the album's. */
-    trackQuery?: string
+    trackQuery?: string,
+    /** A press that answers a known copy and looks for a better one meanwhile: at most one host operation (the search, or one probe). */
+    upgradePress = false
   ): { done: boolean; verifiedCount: number; retryInMs?: number; inconclusive?: boolean; unsettled?: boolean; deferred?: boolean } {
     const startMs = this.env.now();
     const excludedSig = excludedSigOf(excluded);
@@ -4169,7 +4186,22 @@ export class AlbumResolver {
       const earlier = prior && !prior.negative && prior.releases.length > 0 ? prior : null;
       const queryState = trackQuery ? this.cache.get<TrackQueryState>(trackQueryKey(albumId, item.id)) : null;
       const skipRefs = trackQuery ? [...(priorRec?.probedRefs || []), ...(queryState?.probed || [])] : earlier?.probedRefs || [];
-      const searched = this.searchAndRankCandidates(album, excluded, startMs, budgetMs, new Set(skipRefs), item.id, trackQuery, this.placeHintOf(item, priorRec));
+      // An upgrade press goes on with the shortlist the last one kept (no search): one probe is its one operation.
+      const queued = upgradePress && !trackQuery && earlier?.upgradeQueue
+        ? earlier.upgradeQueue.filter((q) => !skipRefs.includes(candidateRefOf(q.cand)))
+        : [];
+      const searched = queued.length > 0
+        ? {
+            ordered: queued.map((q) => ({ ...q })),
+            rawCount: queued.length,
+            deferredInFlight: false,
+            incomplete: false,
+            ageMs: 0,
+            unscored: 0,
+            refused: false,
+          }
+        : this.searchAndRankCandidates(album, excluded, startMs, budgetMs, new Set(skipRefs), item.id, trackQuery, this.placeHintOf(item, priorRec));
+      const searchedNow = queued.length === 0;
       if (searched.deferredInFlight) {
         // Another worker is currently running the same album search; yield briefly without
         // firing a duplicate parallel search or caching a premature negative result.
@@ -4240,6 +4272,8 @@ export class AlbumResolver {
       if (stage.preRanked.length === 0) {
         return this.finalizeAlbumResolution(albumId, stage);
       }
+      // The search was this upgrade press's one host operation: the shortlist is kept for the next press.
+      if (upgradePress && stage.upgrading && searchedNow) return { done: false, verifiedCount: 0 };
       // If search + debrid_check already spent most of the 5s route budget, pause cleanly
       // and probe release_files on the very next 250ms poll with a fresh 5s deadline.
       if (this.env.now() - startMs >= budgetMs) {
@@ -4311,12 +4345,20 @@ export class AlbumResolver {
         return { done: false, verifiedCount: 0, unsettled: this.stalledForSong(stage, serving.length) };
       }
       stage.nextIdx++;
-      if (this.probeSingleCandidate(stage, cand, preScore, allowUsenetCheck, startMs, Boolean(volume))) {
+      const probeDeferred = this.probeSingleCandidate(stage, cand, preScore, allowUsenetCheck, startMs, Boolean(volume));
+      if (probeDeferred) {
         // Its usenet_check did not fit this slice: it runs first in the next one.
         serving = stage.verified.filter((v) => !stage.wantedId || v.tracks[stage.wantedId]);
         if (this.enoughServing(stage, serving)) break;
         this.cache.set(this.stageKeyOf(albumId), stage, STAGE_CACHE_TTL_MS);
         return { done: false, verifiedCount: 0, unsettled: this.stalledForSong(stage, serving.length) };
+      }
+
+      // An upgrade press does one probe: a lossless release verified by it ends the stage, else the next press goes on.
+      if (upgradePress) {
+        if (stage.verified.some((v) => (v.qualityTier === "flac" || v.qualityTier === "flac24") && !v.isArchiveFallback && !v.isUnconfirmedDebridFallback && (!stage.wantedId || v.tracks[stage.wantedId]))) break;
+        this.cache.set(this.stageKeyOf(albumId), stage, STAGE_CACHE_TTL_MS);
+        return { done: false, verifiedCount: 0 };
       }
 
       // Fast-finish as soon as we have a FULL-coverage verified release matching quality preference

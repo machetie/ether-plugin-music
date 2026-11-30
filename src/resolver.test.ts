@@ -6287,26 +6287,30 @@ function walkingFixture(withFlac = true, junkCount = 2) {
   return { album, junk, flac, slsk, h, item, nzbListed, press };
 }
 
-test("any-copy 6a: presses 4 minutes apart each play the lossy copy at once and walk on through new candidates, until the FLAC leads", () => {
+test("any-copy 6a: presses 4 minutes apart each play the lossy copy after at most one host operation, walk on through new candidates, and the FLAC leads once reached", () => {
   const f = walkingFixture();
-  const seenAfterFirst = new Set(f.nzbListed());
+  const seen = new Set(f.nzbListed());
   let flacPress = 0;
   let prevListed = f.nzbListed().length;
-  for (let n = 1; n <= 3 && !flacPress; n++) {
-    const { res, rec } = f.press();
+  let lastResumes = 0;
+  for (let n = 1; n <= 6 && !flacPress; n++) {
+    const { res, rec, newCalls } = f.press();
     assert.equal(res.pending, undefined, `press ${n} answers at once`);
+    assert.ok(newCalls.length <= 1, `press ${n}: ${newCalls.length} host operations (${newCalls.map((q) => q.kind).join(",")})`);
     const top = res.sources[0]?.release?.candidate;
     if (top?.nzbUrl === f.flac.nzbUrl) { flacPress = n; break; }
     assert.equal(top?.pluginRelease?.id, f.slsk.pluginRelease!.id, `press ${n} plays the known lossy copy`);
-    assert.equal(rec.resumes, n, "resumes counted once per press even though the stage was gone");
+    assert.ok((rec.resumes || 0) >= lastResumes && (rec.resumes || 0) <= 3);
+    lastResumes = rec.resumes || 0;
     const listed = f.nzbListed();
-    assert.ok(listed.length > prevListed, `press ${n} went on to a new candidate`);
     const fresh = listed.slice(prevListed);
-    assert.ok(fresh.every((u) => !seenAfterFirst.has(u)), `press ${n} listed only candidates not probed before: ${fresh.join(",")}`);
-    fresh.forEach((u) => seenAfterFirst.add(u));
+    assert.ok(fresh.every((u) => !seen.has(u)), `press ${n} listed only candidates not probed before: ${fresh.join(",")}`);
+    fresh.forEach((u) => seen.add(u));
     prevListed = listed.length;
+    if (n === 1) assert.ok(newCalls.every((q) => q.kind === "indexers" || q.kind === "indexer_search"), "the first upgrade press only searches and keeps the shortlist");
   }
-  assert.ok(flacPress > 0, "the FLAC was reached within the resume limit\n" + f.h.logs.slice(-12).join("\n"));
+  assert.ok(flacPress > 1, "the FLAC was reached within the resume limit\n" + f.h.logs.slice(-12).join("\n"));
+  assert.ok(seen.size >= 2, "presses walked through several candidates");
   // From then on the FLAC leads, with the lossy copy second and no more searching.
   const searches = searchesOf(f.h);
   const next = f.press();
@@ -6314,6 +6318,15 @@ test("any-copy 6a: presses 4 minutes apart each play the lossy copy at once and 
   assert.equal(next.res.sources[1]?.release?.candidate?.pluginRelease?.id, f.slsk.pluginRelease!.id);
   assert.equal(next.rec.upgradeAt, undefined);
   assert.equal(searchesOf(f.h), searches);
+});
+
+test("any-copy 6f: an upgrade press does at most one host operation before answering, whatever the stage holds", () => {
+  const f = walkingFixture(true, 3);
+  for (let n = 1; n <= 5; n++) {
+    const { res, newCalls } = f.press();
+    assert.equal(res.pending, undefined);
+    assert.ok(newCalls.length <= 1, `press ${n}: ${newCalls.map((q) => q.kind).join(",")}`);
+  }
 });
 
 test("any-copy 6b: a press before upgradeAt answers the lossy copy at once, with no search", () => {
@@ -6368,13 +6381,16 @@ test("any-copy 6d: the stall rule promotes the plugin copy once per stage, and n
   assert.equal(stalled(), 1, "never again on the resume presses");
 });
 
-test("any-copy 6e: with no FLAC anywhere the search stops after MAX_ALBUM_RESUMES presses and the lossy copy keeps playing", () => {
+test("any-copy 6e: with no FLAC anywhere the search stops after MAX_ALBUM_RESUMES resumes that did their work, and the lossy copy keeps playing", () => {
   const f = walkingFixture(false, 8);
-  for (let n = 1; n <= 3; n++) {
+  // Press 1 only searches (no resume counted); presses 2-4 probe: resumes 1, 2, 3, exhausted only after the third did its probe.
+  const expected: Array<[number, boolean]> = [[0, false], [1, false], [2, false], [3, true]];
+  expected.forEach(([resumes, exhausted], idx) => {
     const r = f.press();
     assert.equal(r.res.pending, undefined);
-    assert.equal(r.rec.resumes, n);
-  }
+    assert.equal(r.rec.resumes || 0, resumes, `press ${idx + 1}`);
+    assert.equal(Boolean(r.rec.exhausted), exhausted, `press ${idx + 1}`);
+  });
   const [searches, listings] = [searchesOf(f.h), listingsOf(f.h)];
   for (let n = 0; n < 3; n++) {
     const r = f.press();

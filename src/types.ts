@@ -393,6 +393,8 @@ export interface CachedAlbumResolution {
   /** No lossless release yet and the search not exhausted: a press from this time on resumes it, looking for one. */
   upgradeAt?: number;
   /** The listing and match of a candidate whose check an upgrade press put off: the next press starts with it. */
+  /** The shortlist an upgrade press left unprobed (compact candidates, ranked): the next press probes the next one without searching. */
+  upgradeQueue?: Array<{ cand: SourceCandidate; score: number; volume?: boolean }>;
   upgradeListed?: { ref: string; files: ReleaseFile[]; cached: boolean; match?: unknown };
 }
 
