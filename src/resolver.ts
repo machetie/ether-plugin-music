@@ -3364,7 +3364,10 @@ export class AlbumResolver {
     if (!again || again.offered.length !== 1) return;
     const id = again.offered[0];
     if (!sources.some((s) => s.id === id)) return;
-    const ids = [...this.rejectedIds(item)].filter((x) => x !== id);
+    const known = [...this.rejectedIds(item)];
+    // Already the newest: no rewrite on every poll of the same play.
+    if (known[known.length - 1] === id) return;
+    const ids = known.filter((x) => x !== id);
     ids.push(id);
     this.cache.set<RejectedRecord>(rejectedKey(item.id), { ids: ids.slice(-MAX_REJECTED_PER_TRACK), at: this.env.now() }, REJECTED_TTL_MS);
   }
@@ -3378,9 +3381,12 @@ export class AlbumResolver {
     const guard = freshSearchKey(`rej:${item.id}`);
     if (this.cache.get<number>(guard)) return { sources: [] };
     if (this.env.now() - this.callAt >= CALL_SOFT_BUDGET_MS) return { sources: [] };
-    const res = this.resolveRecording(item, new Set(), NEGATIVE_RESPONSE_EMPTY_TTL_SEC);
+    // The refused copies are excluded: the recording's memo may hold the very release the host refused.
+    const res = this.resolveRecording(item, this.rejectedIds(item), NEGATIVE_RESPONSE_EMPTY_TTL_SEC);
     if (res.pending) return { sources: [], pending: res };
     if (res.sources.length > 0) return { sources: res.sources };
+    // No verdict (MusicBrainz gave no answer, the play's searches used up, a search refused): asked again on a later press.
+    if (this.searchRefused || this.searchCapped || (res.ttlSec ?? 0) <= INCOMPLETE_EMPTY_TTL_SEC) return { sources: [] };
     this.cache.set(guard, 1, FRESH_SEARCH_TTL_MS);
     this.env.log("debug", `rejected-copy ${item.id} "${item.title}": no other copy found; the refused one is answered alone`);
     return { sources: [] };

@@ -4293,14 +4293,14 @@ test("fix 1b: when the album search is not finished, a repeat goes on searching 
 });
 
 /** A track whose album record serves it from one release only (the "Under the Bridge" case); another release of the song exists on MusicBrainz. */
-function rejectedCopyHarness(withOtherCopy: boolean) {
+function rejectedCopyHarness(withOtherCopy: boolean, onlyViaRecording = false) {
   const album = albumOf("al-9601", "Test Band", "Greatest Hits", 2003, trackTitles("Hit Song", 4), {}, 264);
   const item = trackItemFor(album, 0);
   item.hints = { ...(item.hints || {}), isrc: "USABC1200004", trackArtistName: "Test Band" };
   const other: SourceCandidate = { title: "Test Band - Blood Sugar (1991) [FLAC]", indexer: "NZBgeek", nzbUrl: "https://nzb.test/bloodsugar", size: 90_000_000 };
   const searches: string[] = [];
   const h = harness(album, (q) => {
-    if (q.kind === "indexer_search") { searches.push(q.query || ""); return { candidates: withOtherCopy ? [other] : [] }; }
+    if (q.kind === "indexer_search") { searches.push(q.query || ""); return { candidates: withOtherCopy && (!onlyViaRecording || /blood sugar/i.test(q.query || "")) ? [other] : [] }; }
     if (q.kind === "release_files") return { candidates: [{ ...q.candidate!, files: filesOf([`01 Hit Song 1.flac`], 40_000_000) }] };
     if (q.kind === "usenet_check") return usenetOk(q.candidate as SourceCandidate);
     return { candidates: [] };
@@ -4338,6 +4338,7 @@ test("rejected copy: a single source the host came back for is remembered; the n
 
 test("rejected copy: when no other copy exists the refused one is still answered alone, and the search is not run again within FRESH_SEARCH_TTL_MS", () => {
   const { item, h, ghId, rejKey, searches } = rejectedCopyHarness(false);
+  const guardKey = (id: string) => `fresh_search_v1:rej:${id}`;
   h.play(item);
   advance(h, 10_000);
   const again = h.play(item);
@@ -4346,6 +4347,7 @@ test("rejected copy: when no other copy exists the refused one is still answered
   assert.deepEqual(h.cache.get<{ ids: string[] }>(rejKey)?.ids, [ghId]);
   assert.ok(searches.some((q) => /blood sugar/i.test(q)), `the other release was searched: ${searches.join(" | ")}`);
   assert.ok(h.logs.some((l) => /no other copy found/.test(l)), h.logs.join("\n"));
+  assert.equal(h.cache.get(guardKey(item.id)), 1, "the once-per-TTL guard is set where the search ended with nothing");
   // Presses within the TTL do not search the other releases again (the album's own repeat search is the older rule's).
   const other = () => searches.filter((q) => /blood sugar/i.test(q)).length;
   const sent = other();
@@ -4355,6 +4357,18 @@ test("rejected copy: when no other copy exists the refused one is still answered
     assert.deepEqual(h.play(item).sources.map((s) => s.id), [ghId]);
   }
   assert.equal(other(), sent, "no further search of the other releases inside the TTL");
+});
+
+test("rejected copy: the recording's remembered answer holds only the refused release: it is not answered as the other copy, the other releases are searched", () => {
+  const { item, h, album, ghId, otherUrl, searches } = rejectedCopyHarness(true, true);
+  h.cache.set(albumCacheKey("rec-USABC1200004"), { albumId: "rec-USABC1200004", resolvedAt: 0, expiresAt: Date.now() + 3_600_000, releases: [verifiedFor(album, "gh", { all: true })] }, 3_600_000);
+  h.play(item);
+  advance(h, 10_000);
+  const again = h.play(item);
+  assert.equal(again.sources[0].release?.candidate?.nzbUrl, otherUrl, h.logs.join("\n"));
+  assert.equal(again.sources[again.sources.length - 1].id, ghId);
+  assert.equal(again.sources.filter((s) => s.id === ghId).length, 1, "the refused copy once");
+  assert.ok(searches.some((q) => /blood sugar/i.test(q)), searches.join(" | "));
 });
 
 test("rejected copy: an answer of two sources followed by a repeat records nothing", () => {
