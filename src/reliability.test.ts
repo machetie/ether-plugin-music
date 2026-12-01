@@ -517,3 +517,52 @@ test("refused: one category_unsupported answer teaches nothing; two a minute apa
   resolver.resolve({ item: { ...item, id: "tr-e", parentId: "al-e" } as KindItem });
   assert.deepEqual(jobSkip("f"), [], "an answer wipes what was learned");
 });
+
+// ---- resolveHttp: a refused search answers 404 + pending so the host does not poll it for 25 s ----
+
+test("resolveHttp: a refused search answers 404 with pending:true, retryInMs and no sources, and remembers nothing", () => {
+  const clock = { t: 1_760_000_000_000 };
+  const state = { attended: false, listing: false };
+  const { resolver, item, kv } = setup(liveHost(state), clock);
+  const before = new Set(verdictKeys(kv));
+  for (let i = 0; i < 5; i++) {
+    const r = resolver.resolveHttp({ item });
+    assert.equal(r.status, 404, `call ${i}: ${JSON.stringify(r)}`);
+    assert.equal(r.body.pending, true);
+    assert.ok((r.body.retryInMs ?? 0) >= 1000);
+    assert.deepEqual(r.body.sources, []);
+    clock.t += 500;
+  }
+  assert.deepEqual(verdictKeys(kv).filter((k) => !before.has(k)), [], "no play record, memo or verdict");
+});
+
+test("resolveHttp: a play 2 s after a refused call, with searches allowed, searches and serves a source (200)", () => {
+  const clock = { t: 1_760_000_000_000 };
+  const state = { attended: false, listing: true };
+  const { resolver, calls, item } = setup(liveHost(state), clock);
+  assert.equal(resolver.resolveHttp({ item }).status, 404);
+  state.attended = true;
+  clock.t += 2000;
+  calls.length = 0;
+  let r = resolver.resolveHttp({ item });
+  for (let i = 0; i < 20 && r.body.sources.length === 0; i++) {
+    clock.t += 400;
+    r = resolver.resolveHttp({ item });
+  }
+  assert.equal(r.status, 200);
+  assert.ok(r.body.sources.length > 0, `served: ${JSON.stringify(r.body).slice(0, 200)}`);
+  assert.ok(searches(calls).some((c) => c.firstResults === true), "a real search was sent");
+});
+
+test("resolveHttp: a call that is not refused answers 200, pending or not", () => {
+  const clock = { t: 1_760_000_000_000 };
+  const { resolver, item } = setup(liveHost({ attended: true, listing: true, empty: true }), clock);
+  let r = resolver.resolveHttp({ item });
+  for (let i = 0; i < 120; i++) {
+    assert.equal(r.status, 200, `call ${i}`);
+    if (!r.body.pending) break;
+    clock.t += 500;
+    r = resolver.resolveHttp({ item });
+  }
+  assert.notEqual(r.body.pending, true);
+});
