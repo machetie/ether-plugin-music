@@ -486,6 +486,10 @@ function isSoftLengthAlbumTitle(title: string): boolean {
 }
 /** Below this a running time says too little about the version to be checked. */
 const MIN_VERIFIED_DURATION_SEC = 10;
+/** A candidate whose listing was started detached is not started again for this long. */
+const DETACH_MEMORY_MS = 60_000;
+/** After the host refuses a detached listing (rate limit), listings are one at a time for this long. */
+const DETACH_BACKOFF_MS = 30_000;
 
 /**
  * A single file that holds the whole album (an image + cue rip): named so, or far larger than
@@ -779,6 +783,8 @@ interface ListedCandidate {
   ref: string;
   files: ReleaseFile[];
   cached: boolean;
+  /** The listing was made without the host's content probe (sizes approximate). */
+  probeSkipped?: boolean;
   /** The mapping onto the album, kept with the listing: the slice that resumes the deferred check does not match again (it is slow in the plugin runtime). */
   match?: AlbumFileMatchResult;
 }
@@ -1949,14 +1955,16 @@ export function isPlausibleTrackSize(
   sizeBytes: number,
   durationSec: number,
   typicalKbps: number,
-  kind: { lossless?: boolean; hiRes?: boolean } = {}
+  kind: { lossless?: boolean; hiRes?: boolean; approximate?: boolean } = {}
 ): boolean {
   if (!(durationSec > 15) || !(sizeBytes > 0)) return true;
   const lossless = kind.lossless ?? typicalKbps >= 800;
   const r = lossless ? (kind.hiRes ? SIZE_RATIO_HIRES : SIZE_RATIO_LOSSLESS) : SIZE_RATIO_LOSSY;
   const typical = (durationSec * typicalKbps * 1000) / 8;
-  const upper = r.max * typical + (durationSec < SHORT_TRACK_SEC ? SHORT_TRACK_EXTRA_BYTES : 0);
-  return sizeBytes >= r.min * typical && sizeBytes <= upper;
+  // A size the probe-less listing estimated (segment total less yEnc overhead) is within a few percent: the bounds give 5%.
+  const slack = kind.approximate ? 0.05 : 0;
+  const upper = r.max * typical * (1 + slack) + (durationSec < SHORT_TRACK_SEC ? SHORT_TRACK_EXTRA_BYTES : 0);
+  return sizeBytes >= r.min * typical * (1 - slack) && sizeBytes <= upper;
 }
 
 /**
@@ -2208,7 +2216,7 @@ export function matchTracksInRelease(
         // parent album, a compilation, a soundtrack) it is that release's own numbering.
         if (sameEdition && numberDecides && !numberAgrees) continue;
       }
-      if (!isPlausibleTrackSize(af.file.size, tr.durationSec, af.fmt.typicalKbps, { lossless: af.fmt.lossless, hiRes })) continue;
+      if (!isPlausibleTrackSize(af.file.size, tr.durationSec, af.fmt.typicalKbps, { lossless: af.fmt.lossless, hiRes, approximate: af.file.sizeApproximate === true })) continue;
       hits.push({ ti, fi, exact: f.exact, numberAgrees, named: f.named, disc: fileDisc, lr: f.lr });
     }
   }
@@ -2682,6 +2690,13 @@ export class AlbumResolver {
   private fast = false;
   /** The queue-time album job (/ether/job/resolve-album): the host runs its searches as background (unattended) ones. */
   private backgroundJob = false;
+  /** Full listings that detached asks returned at once (cached, or an old host): used by the normal listing. */
+  private earlyListings = new Map<string, ListedCandidate>();
+  /** When a candidate's detached listing was started (ref -> ms). */
+  private detachedAt = new Map<string, number>();
+  /** The host answered a detached ask with the full listing: not asked again by this resolver. */
+  private detachOff = false;
+  private detachBlockedUntil = 0;
   /** Indexer ids a search leaves out, per category string, worked out once per call. */
   private skipByCategory: Record<string, string[]> = {};
   /** Set by resolve(): the last call ended in the refused branch (read by resolveHttp). */
@@ -3072,7 +3087,7 @@ export class AlbumResolver {
     const known = this.playStored || play.first < this.callAt;
     if (known) this.playDirty = true;
     const summary = (what: string): void => {
-      this.env.log("info", `resolve: ${itemId} ${what} after ${Math.max(0, endAt - play.first)}ms via ${play.via || "album"} path=${play.path || "cold"} calls=${play.calls} call=${play.cMs} search=${play.sN}/${play.sMs} probe=${play.pN}/${play.pMs} fetch=${play.fMs} pending=${play.wMs || 0} budget=${this.limits().hardMs}/${this.limits().long} hold=${this.holdLetters()} accepted=${play.acc ?? 0}`);
+      this.env.log("info", `resolve: ${itemId} ${what} after ${Math.max(0, endAt - play.first)}ms via ${play.via || "album"} path=${play.path || "cold"} calls=${play.calls} call=${play.cMs} search=${play.sN}/${play.sMs} probe=${play.pN}/${play.pMs} fetch=${play.fMs} pending=${play.wMs || 0} budget=${this.limits().hardMs}/${this.limits().long} hold=${this.holdLetters()} accepted=${play.acc ?? 0} lprobe=${this.settings.listingProbe === "skip" ? "s" : "a"}`);
     };
     if (res.sources.length > 0) {
       // Said only for a play that had something to wait for (not for an answer from a cached record
@@ -3993,6 +4008,9 @@ export class AlbumResolver {
     this.blockingMs = 0;
     this.callAt = this.env.now();
     if (!item) return { done: true, verifiedCount: 0 };
+    // The host's album-open call (a /resolve-shaped body with a libraryKey and no client map) is a prewarm:
+    // nothing happens unless prewarmOnOpen is on. The job's other callers send no libraryKey.
+    if (typeof req.libraryKey === "string" && !req.client && this.settings.prewarmOnOpen !== "on") return { done: true, verifiedCount: 0 };
 
     const hints = (item.hints || {}) as Record<string, unknown>;
     const albumId = String(item.parentId || hints.albumId || "");
@@ -4632,6 +4650,7 @@ export class AlbumResolver {
         this.saveStage(albumId, stage);
         return { done: false, verifiedCount: 0, unsettled: this.stalledForSong(stage, serving.length) };
       }
+      if (!listingKept) this.startDetachedListings(stage, stage.nextIdx);
       stage.nextIdx++;
       const probeDeferred = this.probeSingleCandidate(stage, cand, preScore, allowUsenetCheck, startMs, Boolean(volume));
       if (probeDeferred) {
@@ -5460,19 +5479,22 @@ export class AlbumResolver {
     }
     let files: ReleaseFile[] = [];
     let cached = Boolean(cand.cached);
+    let probeSkipped = false;
+    // A full listing a detached start already returned (an old host answers a detached ask with the listing).
+    const early = this.earlyListings.get(ref);
+    if (early) {
+      this.earlyListings.delete(ref);
+      return early;
+    }
     const listAt = this.fast ? this.beginBlocking("long") : 0;
     try {
       let res: ReturnType<HostEnv["sources"]["resolve"]>;
       try {
-        res = this.env.sources.resolve({
-          kind: "release_files",
-          candidate: cand,
-          infoHash: cand.infoHash,
-          magnet: cand.magnet,
-        });
+        res = this.env.sources.resolve(this.releaseFilesQuery(cand));
       } finally {
         if (this.fast) this.endBlocking(listAt);
       }
+      probeSkipped = res?.probeSkipped === true;
       const first = res?.candidates?.[0];
       if (first?.files && Array.isArray(first.files)) {
         files = first.files;
@@ -5486,7 +5508,61 @@ export class AlbumResolver {
       rethrowHostFault(err);
       return null;
     }
-    return { ref, files, cached };
+    return { ref, files, cached, ...(probeSkipped ? { probeSkipped } : {}) };
+  }
+
+  /** The release_files ask for a candidate; skipProbe only when the setting says skip (never otherwise). */
+  private releaseFilesQuery(cand: SourceCandidate, detach = false): SourceQuery {
+    return {
+      kind: "release_files",
+      candidate: cand,
+      infoHash: cand.infoHash,
+      magnet: cand.magnet,
+      ...(this.settings.listingProbe === "skip" && isUsenetCandidate(cand) ? { skipProbe: true } : {}),
+      ...(detach ? { detach: true } : {}),
+    };
+  }
+
+  /**
+   * resolverParallelListings > 1: starts the listings of the next ranked Usenet candidates on the host without waiting
+   * (detach), so the normal listing of each, in rank order, joins a flight already running. An answer without `started`
+   * is a full listing (a cached one, or an old host that waited): it is kept and the feature is off for this process.
+   * A rate-limit or any error: serial from then on for a minute.
+   */
+  private startDetachedListings(stage: ResolveStage, fromIdx: number): void {
+    const n = Math.min(3, Math.max(1, Math.round(Number(this.settings.resolverParallelListings) || 1)));
+    if (n <= 1 || this.detachOff || this.env.now() < this.detachBlockedUntil) return;
+    for (let i = fromIdx + 1; i < stage.preRanked.length && i < fromIdx + n; i++) {
+      const cand = stage.preRanked[i].cand;
+      const ref = candidateRefOf(cand);
+      if (!isUsenetCandidate(cand) || !cand.nzbUrl) continue;
+      if (stage.listed?.ref === ref || this.earlyListings.has(ref)) continue;
+      const at = this.detachedAt.get(ref);
+      if (at !== undefined && this.env.now() - at < DETACH_MEMORY_MS) continue;
+      if (this.detachedAt.size > 200) this.detachedAt.clear();
+      if (this.earlyListings.size > 20) this.earlyListings.clear();
+      this.detachedAt.set(ref, this.env.now());
+      try {
+        const res = this.env.sources.resolve(this.releaseFilesQuery(cand, true));
+        if (res?.started === true) {
+          this.env.log("debug", `resolve-album: listing of "${(cand.title || "").slice(0, 60)}" started detached`);
+          continue;
+        }
+        const first = res?.candidates?.[0];
+        if (first?.files && Array.isArray(first.files)) {
+          this.earlyListings.set(ref, { ref, files: first.files, cached: typeof first.cached === "boolean" ? first.cached : true, ...(res?.probeSkipped === true ? { probeSkipped: true } : {}) });
+        }
+        this.detachOff = true;
+        this.env.log("debug", "resolve-album: the host answered a detached listing with the listing itself; started listings are off");
+        return;
+      } catch (err) {
+        rethrowHostFault(err);
+        this.detachedAt.delete(ref);
+        this.detachBlockedUntil = this.env.now() + DETACH_BACKOFF_MS;
+        this.env.log("debug", `resolve-album: detached listing refused (${String(err).slice(0, 100)}); listing one at a time`);
+        return;
+      }
+    }
   }
 
   /** Keeps a candidate's listing and rewinds to it: its usenet_check runs first next slice. */

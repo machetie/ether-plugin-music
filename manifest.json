@@ -145,6 +145,38 @@
           "enum": ["strict", "fast"],
           "default": "strict"
         },
+        "listingProbe": {
+          "type": "string",
+          "title": "Release file listing probe",
+          "description": "Auto lets Ether probe the content of a Usenet release when listing it (today). Skip asks Ether to leave the probe out, which is most of a listing's time; file sizes then come back approximate. Needs an Ether that supports it; older ones ignore it.",
+          "kind": "select",
+          "options": [
+            { "value": "auto", "label": "Auto (today)" },
+            { "value": "skip", "label": "Skip the probe" }
+          ],
+          "enum": ["auto", "skip"],
+          "default": "auto"
+        },
+        "resolverParallelListings": {
+          "type": "integer",
+          "title": "Release listings started together",
+          "description": "1 lists one release at a time (today). 2 or 3 also starts the next candidates' listings on Ether (without waiting) while the first is listed. Needs an Ether that supports detached listings; older ones are detected and fall back to one at a time.",
+          "minimum": 1,
+          "maximum": 3,
+          "default": 1
+        },
+        "prewarmOnOpen": {
+          "type": "string",
+          "title": "Resolve an album when it is opened",
+          "description": "On: when a client opens an album's track list, Ether asks the plugin to find a copy in the background (unattended search limits apply), so a later press is quicker. Off does nothing. Needs an Ether that supports it.",
+          "kind": "select",
+          "options": [
+            { "value": "off", "label": "Off (today)" },
+            { "value": "on", "label": "On" }
+          ],
+          "enum": ["off", "on"],
+          "default": "off"
+        },
         "concertNewznabCategories": {
           "type": "string",
           "title": "Concert video indexer categories",
@@ -189,6 +221,7 @@
           "label": "Music",
           "media": "music",
           "container": true,
+          "prewarm": { "route": "/ether/job/resolve-album" },
           "library": {
             "name": "Music",
             "icon": "icon.svg",

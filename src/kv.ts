@@ -163,11 +163,15 @@ export function readSettings(env: HostEnv, reqSettings?: Record<string, unknown>
   const resolverProbeWorstMs = Number.isFinite(worstRaw) && worstRaw > 0 ? Math.min(12_000, Math.max(500, worstRaw)) : 5000;
   const emptyRaw = Math.round(Number(base?.emptyMemorySec));
   const emptyMemorySec = Number.isFinite(emptyRaw) && emptyRaw > 0 ? Math.min(1800, Math.max(30, emptyRaw)) : 1800;
+  const parRaw = Math.round(Number(base?.resolverParallelListings));
   const hold = (v: unknown): "strict" | "fast" => (v === "fast" ? "fast" : "strict");
   return {
     holdSongCopy: hold(base?.holdSongCopy),
     holdWeakCopy: hold(base?.holdWeakCopy),
     checkInSameCall: hold(base?.checkInSameCall),
+    listingProbe: base?.listingProbe === "skip" ? "skip" : "auto",
+    resolverParallelListings: Number.isFinite(parRaw) ? Math.min(3, Math.max(1, parRaw)) : 1,
+    prewarmOnOpen: base?.prewarmOnOpen === "on" ? "on" : "off",
     resolverBudget,
     resolverProbesPerCall,
     resolverProbeWorstMs,

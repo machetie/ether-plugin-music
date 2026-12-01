@@ -147,6 +147,10 @@ export interface SourceQuery {
   minResults?: number;
   /** indexer_search only: indexer ids or names left out of this search. */
   skipIndexers?: string[];
+  /** release_files: start the listing and answer at once (`started` in the answer); a later normal call joins it. */
+  detach?: boolean;
+  /** release_files (Usenet): skip the host's content probe; sizes of the answer are approximate. */
+  skipProbe?: boolean;
   infoHashes?: string[];
   infoHash?: string;
   magnet?: string;
@@ -269,6 +273,10 @@ export interface HostEnv {
   sources: {
     resolve: (q: SourceQuery) => {
       candidates?: SourceCandidate[];
+      /** release_files with detach: the host started (or joined) the listing and answered at once. */
+      started?: boolean;
+      /** release_files with skipProbe: the probe was skipped (file sizes are approximate). */
+      probeSkipped?: boolean;
       /** Indexers still searching in the background (early-returning indexer_search). */
       pending?: Array<{ indexerId?: string; indexer?: string }>;
       /** Per-indexer outcome: answered, pending, timed_out, skipped or error. */
@@ -307,6 +315,12 @@ export interface PluginSettings {
   holdWeakCopy?: "strict" | "fast";
   /** "fast": the usenet_check of an accepted copy runs in the same call when the hard budget allows. Default "strict". */
   checkInSameCall?: "strict" | "fast";
+  /** "skip": file listings ask the host to skip its content probe (sizes come back approximate). Default "auto" (never asks). */
+  listingProbe?: "auto" | "skip";
+  /** 1 to 3: with more than 1, the next candidates' listings are started detached beside the one being listed. Default 1 (off). */
+  resolverParallelListings?: number;
+  /** "on": the host's album-open call (prewarm route) resolves the album in the background. Default "off". */
+  prewarmOnOpen?: "off" | "on";
 }
 
 export interface CanonicalTrack {
