@@ -307,6 +307,10 @@ export const PLAYLIST_GENRES: ReadonlyArray<{ label: string; id: number }> = [
   { label: "Classical", id: 98 },
   { label: "Country & Folk", id: 466 },
   { label: "Reggae", id: 144 },
+  // Added after the first 14 so the Home order and the fill order of those stay as they were (new genres fill last).
+  { label: "Blues", id: 153 },
+  { label: "Soundtracks", id: 173 },
+  { label: "Afro", id: 2 },
 ];
 /** The order genre lists are read and their playlists handed over (and filled): Metal first, then Home order. */
 const GENRE_WORK_ORDER = [...PLAYLIST_GENRES.filter((g) => g.label === "Metal"), ...PLAYLIST_GENRES.filter((g) => g.label !== "Metal")];

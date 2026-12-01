@@ -514,6 +514,30 @@
                 "filters": { "genres": ["Reggae"], "curation": ["Genre Playlist"] }
               },
               {
+                "key": "blues-playlists",
+                "label": "Blues playlists",
+                "level": "playlist",
+                "sort": "index",
+                "direction": "asc",
+                "filters": { "genres": ["Blues"], "curation": ["Genre Playlist"] }
+              },
+              {
+                "key": "soundtracks-playlists",
+                "label": "Soundtracks playlists",
+                "level": "playlist",
+                "sort": "index",
+                "direction": "asc",
+                "filters": { "genres": ["Soundtracks"], "curation": ["Genre Playlist"] }
+              },
+              {
+                "key": "afro-playlists",
+                "label": "Afro playlists",
+                "level": "playlist",
+                "sort": "index",
+                "direction": "asc",
+                "filters": { "genres": ["Afro"], "curation": ["Genre Playlist"] }
+              },
+              {
                 "key": "classic-albums",
                 "label": "Classic albums",
                 "level": "album",

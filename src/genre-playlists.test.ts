@@ -99,9 +99,9 @@ export function genreHost() {
 const plOf = (items: KindItem[], id: string) => items.filter((i) => i.id === id && i.level === "playlist") as Array<KindItem & { members: string[]; index?: number }>;
 
 test("genre lists: every genre has an id, labels are unique", () => {
-  assert.equal(PLAYLIST_GENRES.length, 14);
-  assert.equal(new Set(PLAYLIST_GENRES.map((g) => g.label)).size, 14);
-  assert.equal(new Set(PLAYLIST_GENRES.map((g) => g.id)).size, 14);
+  assert.equal(PLAYLIST_GENRES.length, 17);
+  assert.equal(new Set(PLAYLIST_GENRES.map((g) => g.label)).size, 17);
+  assert.equal(new Set(PLAYLIST_GENRES.map((g) => g.id)).size, 17);
 });
 
 test("a) genre lists produce playlist items with every member id, the genre tag, the genre and Deezer's order; no member item (I3)", () => {
@@ -199,7 +199,7 @@ test("f) at most 6 genre fetches per call, every genre reached, a changed list p
   assert.ok(h.reads.genreList - before <= 6);
   // Calls at the shortest refresh (15 minutes), so the rate gate has room again.
   for (let i = 0; i < 3; i++) { h.advance(15 * 60_000); h.call(); }
-  assert.equal(Object.keys(stored()).length, 14);
+  assert.equal(Object.keys(stored()).length, 17);
   h.lists[METAL] = [7999, 7071];
   for (let i = 0; i < 3; i++) { h.advance(7 * 3600_000); h.call(); }
   assert.deepEqual(stored()["Metal"], [7999, 7071]);
@@ -223,16 +223,16 @@ test("15m refresh: in a 6 h bucket each list and playlist is read once, each pla
     }
     return { sent, playlist: h.reads.playlist - r0.playlist, genreList: h.reads.genreList - r0.genreList, editorial: h.reads.editorial - r0.editorial };
   };
-  // The first bucket after install reads the 14 lists over the first calls (6 per call); once known, the pass closes.
+  // The first bucket after install reads the 17 lists over the first calls (6 per call); once known, the pass closes.
   const first = runBucket();
-  assert.equal(first.genreList, 14);
-  assert.equal(first.playlist, 1 + 28, "a playlist is read once (its stored copy serves a pass restarted for new genres)");
+  assert.equal(first.genreList, 17);
+  assert.equal(first.playlist, 1 + 34, "a playlist is read once (its stored copy serves a pass restarted for new genres)");
   assert.ok(first.sent.slice(4).every((n) => n === 0), `${first.sent}`);
   // A steady-state bucket: one pass, each playlist sent exactly once, then nothing.
   const steady = runBucket();
-  assert.equal(steady.sent.reduce((a, b) => a + b, 0), 1 + 28, `${steady.sent}`);
+  assert.equal(steady.sent.reduce((a, b) => a + b, 0), 1 + 34, `${steady.sent}`);
   assert.ok(steady.sent.slice(2).every((n) => n === 0), `${steady.sent}`);
-  assert.ok(steady.genreList <= 14 && steady.playlist === 29 && steady.editorial <= 1, JSON.stringify(steady));
+  assert.ok(steady.genreList <= 17 && steady.playlist === 35 && steady.editorial <= 1, JSON.stringify(steady));
 });
 
 test("e) the manifest shelves validate: count, keys, declared indexed fields, allowed sorts, Home order", () => {
