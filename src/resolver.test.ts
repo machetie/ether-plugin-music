@@ -32,6 +32,7 @@ import {
   durationToleranceFor,
   expandReleaseFiles,
   formatDroppedAtNameRanking,
+  formatRankedCandidates,
   isReleaseExcluded,
   isStrictlyNarrowerQuery,
   isUsenetCandidate,
@@ -2923,6 +2924,22 @@ test("dropped-at-name-ranking line: grouping, order, caps, source suffix, null c
   const many = Array.from({ length: 40 }, (_, i) => ({ name: "n".repeat(70) + i, indexer: "Src", reason: `reason ${i % 4} ` + "z".repeat(60) }));
   const capped = formatDroppedAtNameRanking("al-1", many, 40)!;
   assert.ok(capped.length <= 900 && capped.endsWith("..."));
+});
+
+test("ranked-candidates line: one line, up to 8 in rank order, name cut to 40, source, MB, score, null case", () => {
+  assert.equal(formatRankedCandidates("al-1", "album", []), null);
+  const ranked = Array.from({ length: 10 }, (_, i) => ({
+    title: i === 0 ? "A".repeat(80) : `Release ${i}`,
+    indexer: i === 1 ? undefined : "DrunkenSlug",
+    size: (300 + i) * 1048576,
+    score: 90 - i + 0.4,
+  }));
+  const line = formatRankedCandidates("al-1", "song", ranked)!;
+  assert.match(line, /^resolve-album: al-1 song candidates ranked: 1\. "A{40}"\|DrunkenSlug\|300MB\|90; 2\. "Release 1"\|\?\|301MB\|89; /);
+  assert.ok(!line.includes("A".repeat(41)), "name cut to 40");
+  assert.ok(line.includes("8. ") && !line.includes("9. "), "at most 8 candidates");
+  assert.ok(line.endsWith("(+2 more)"));
+  assert.ok(!line.includes("\n"));
 });
 
 test("names dropped at ranking are logged once per shortlist build, not per poll", () => {

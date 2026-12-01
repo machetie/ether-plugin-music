@@ -353,6 +353,28 @@ export function formatDroppedAtNameRanking(
   return line.length > 900 ? `${line.slice(0, 897)}...` : line;
 }
 
+export interface RankedCandidateLog {
+  title?: string;
+  indexer?: string;
+  size?: number;
+  score: number;
+}
+
+/**
+ * One debug line for a ranked candidate list: up to 8 candidates in rank order, each as
+ * `name(40 chars)|source|size in MB|rank score`. Null when the list is empty.
+ */
+export function formatRankedCandidates(albumId: string, query: "album" | "song", ranked: RankedCandidateLog[]): string | null {
+  if (ranked.length === 0) return null;
+  const rows = ranked.slice(0, 8).map((r, i) => {
+    const name = String(r.title || "").replace(/\s+/g, " ").slice(0, 40);
+    const mb = r.size && r.size > 0 ? Math.round(r.size / 1048576) : 0;
+    return `${i + 1}. "${name}"|${r.indexer || "?"}|${mb}MB|${Math.round(r.score)}`;
+  });
+  const more = ranked.length > 8 ? ` (+${ranked.length - 8} more)` : "";
+  return `resolve-album: ${albumId} ${query} candidates ranked: ${rows.join("; ")}${more}`;
+}
+
 export function albumCacheKey(albumId: string): string {
   return `${KV_KEYS.albumRelease}${albumId}`;
 }
@@ -4186,9 +4208,19 @@ export class AlbumResolver {
         statusCounts[k] = (statusCounts[k] || 0) + 1;
       }
       const statusText = Object.keys(statusCounts).map((k) => `${k}:${statusCounts[k]}`).join(",") || "none";
+      // Names of the sources still running and of those that failed (the host answer carries them per indexer).
+      const namesWith = (st: string): string =>
+        ((res as { indexers?: Array<{ indexerId?: string; indexer?: string; status?: string }> } | null)?.indexers || [])
+          .filter((x) => x.status === st)
+          .map((x) => x.indexer || x.indexerId || "?")
+          .join(",")
+          .slice(0, 120);
+      const pendingNames = namesWith("pending");
+      const errorNames = namesWith("error");
+      const namesText = `${pendingNames ? ` pending=[${pendingNames}]` : ""}${errorNames ? ` error=[${errorNames}]` : ""}`;
       this.env.log(
         "debug",
-        `indexer_search ${entityId} "${query}" returned=${list.length} in ${elapsedMs}ms (timeout ${askTimeout}ms) indexers=${statusText}`
+        `indexer_search ${entityId} "${query}" returned=${list.length} in ${elapsedMs}ms (timeout ${askTimeout}ms) indexers=${statusText}${namesText}`
       );
       const ageMs = Math.max(0, this.env.now() - since);
       if (refused && list.length === 0 && !(staleIncomplete && staleIncomplete.rawCount > 0)) {
@@ -5227,6 +5259,16 @@ export class AlbumResolver {
       "info",
       `resolve-album: ${album.id} raw=${rawCandidates.length} debridChecked=${hashesToCheck.length} preRanked=${preRanked.length} debrid=${debridRanked.length} usenet=${usenetDedup.length} unconfirmedDebrid=${Math.min(4, unconfirmedDebrid.length)} plugin=${pluginRanked.length} maybe=${maybeRanked.length}/${maybes.length} volume=${Math.min(volumeRanked.length, MAX_VOLUME_PROBES)}${unscored > 0 ? ` unscored=${unscored}` : ""} took=${this.env.now() - startMs}ms`
     );
+    {
+      const scoreOfCand = new Map<SourceCandidate, number>();
+      for (const r of [...preRanked, ...maybeRanked, ...volumeRanked, ...unconfirmedDebrid]) scoreOfCand.set(r.cand, r.score);
+      const rankedLine = formatRankedCandidates(
+        album.id,
+        trackQuery ? "song" : "album",
+        ordered.map((cand) => ({ title: cand.title, indexer: cand.indexer, size: cand.size, score: scoreOfCand.get(cand) ?? 0 }))
+      );
+      if (rankedLine) this.env.log("debug", rankedLine);
+    }
     const droppedLine = formatDroppedAtNameRanking(album.id, droppedAtNames, rawCandidates.length);
     if (droppedLine) this.env.log("debug", droppedLine);
     // Only the album's own search carries leftovers (a song query's candidates are another list).
@@ -5262,6 +5304,7 @@ export class AlbumResolver {
       return "defer";
     }
     const checkAt = this.beginBlocking("long");
+    const checkStartedAt = this.env.now();
 
     stage.usenetChecksUsed = used + 1;
     try {
@@ -5282,13 +5325,13 @@ export class AlbumResolver {
       if (!verdict.available) {
         this.env.log(
           "info",
-          `resolve-album: drop dead usenet ${albumId} "${(cand.title || "").slice(0, 60)}" reason=${verdict.reason || "unavailable"} missing=${verdict.missing}/${verdict.checked} cached=${Boolean(verdict.cached)} playbackFailed=${Boolean(verdict.playbackFailed)}`
+          `resolve-album: drop dead usenet ${albumId} "${(cand.title || "").slice(0, 60)}" reason=${verdict.reason || "unavailable"} missing=${verdict.missing}/${verdict.checked} cached=${Boolean(verdict.cached)} playbackFailed=${Boolean(verdict.playbackFailed)} in ${this.env.now() - checkStartedAt}ms`
         );
         return "dead";
       }
       this.env.log(
         "info",
-        `resolve-album: usenet_check ok ${albumId} "${(cand.title || "").slice(0, 60)}" checked=${verdict.checked} missing=${verdict.missing} cached=${Boolean(verdict.cached)}`
+        `resolve-album: usenet_check ok ${albumId} "${(cand.title || "").slice(0, 60)}" checked=${verdict.checked} missing=${verdict.missing} cached=${Boolean(verdict.cached)} in ${this.env.now() - checkStartedAt}ms`
       );
       return "available";
     } catch (err) {
