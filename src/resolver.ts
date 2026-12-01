@@ -3791,15 +3791,14 @@ export class AlbumResolver {
    * 0.3.25 lets an unattended search reach at most two sources and refuses every source after a recent
    * miss on any one; a source that can only refuse must not take one of those places or record a miss.
    * Left out: Stremio add-ons (the host never sends them a category search), anime-only add-ons (the
-   * host's own name rule: it never searches one for anything else) and, in the queue-time job or a call
-   * already seen refused only, add-ons learned to answer category_unsupported (twice or more, a minute
+   * host's own name rule: it never searches one for anything else) and, on every route, add-ons learned to answer category_unsupported (twice or more, a minute
    * apart, nothing answered in between, never one that has answered; see noteCategorySupport). Newznab
    * and Torznab indexers and Soulseek sources always stay. A failed or empty listing gives the
    * learned add-ons only; a list that would leave out every listed source is not used.
    */
   skipIndexersFor(category: string): string[] {
     const cat = String(category || "");
-    const memoKey = `${cat}|${this.backgroundJob || this.searchRefused ? 1 : 0}`;
+    const memoKey = cat;
     const memo = this.skipByCategory[memoKey];
     if (memo) return memo;
     let listing = this.cache.get<Array<{ indexerId: string; indexer: string; kind: string }>>(INDEXER_LISTING_KEY);
@@ -3818,11 +3817,11 @@ export class AlbumResolver {
         this.env.log("debug", `indexers listing failed, searching without the listing's filter: ${String(err).slice(0, 120)}`);
       }
     }
-    // Learned skips apply only where the host's two unattended slots are at stake: the queue-time job and
-    // a call already seen refused. A play has no such limit: there a learned skip would only cost sources.
-    const useLearned = this.backgroundJob || this.searchRefused;
+    // Learned skips apply on every route, plays included: the host refuses a category search before it calls
+    // an add-on that cannot answer one, so sending it only fills the log. Newznab, Torznab and Soulseek stay
+    // (below) and an add-on that has ever answered a search in the category is never learned away.
     const noCategory = new Set<string>();
-    if (useLearned) {
+    {
       const okRaw = this.cache.get<Record<string, number>>(CATEGORY_OK_KEY + cat);
       // A source that has answered a search in these categories is never left out on the error alone.
       const answeredBefore = okRaw && typeof okRaw === "object" && !Array.isArray(okRaw) ? okRaw : {};
