@@ -1,5 +1,5 @@
 import type { HostEnv, HttpFetchResponse } from "./types.ts";
-import { KVCache, HOUR_MS, DAY_MS, rethrowHostFault } from "./kv.ts";
+import { KVCache, HOUR_MS, DAY_MS, rethrowHostFault, isHostTimeoutFault } from "./kv.ts";
 
 const DEEZER_BASE = "https://api.deezer.com";
 const USER_AGENT = "EtherMusic/0.2.6 (https://ether.media)";
@@ -253,6 +253,9 @@ export class DeezerClient {
           return res;
         }
       } catch (err) {
+        // Our own timeoutMs expiring is a failed fetch (stale copy or null), not a fatal host fault.
+        // The budget is spent, so no retry.
+        if (isHostTimeoutFault(err)) return failed();
         rethrowHostFault(err);
         if (err instanceof RateLimitError) throw err;
         retryable = true;
@@ -337,6 +340,7 @@ export class DeezerClient {
         { concurrency: Math.min(PREFETCH_MAX_BATCH, todo.length) }
       );
     } catch (err) {
+      if (isHostTimeoutFault(err)) return 0;
       rethrowHostFault(err);
       return 0;
     }

@@ -54,6 +54,18 @@ export function isHostFaultOrAbort(err: unknown): boolean {
   return String(rec?.name || "") === "AbortError";
 }
 
+/**
+ * True when the fault is a plain host call timeout (code "timeout", which the host raises when a request's own timeoutMs expires; "deadline_exceeded" stays fatal). Callers that pass
+ * their own timeoutMs to http.fetch use it to treat that timeout as a failed fetch; governance,
+ * aborted and cancelled faults still count as fatal for them.
+ */
+export function isHostTimeoutFault(err: unknown): boolean {
+  if (!err) return false;
+  const msg = typeof err === "string" ? err : String((err as { message?: unknown }).message || err);
+  const code = extractFaultCode(err, msg);
+  return code === "timeout";
+}
+
 export function rethrowHostFault(err: unknown): void {
   if (isHostFaultOrAbort(err)) {
     throw err;
