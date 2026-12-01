@@ -375,6 +375,8 @@ export interface TrackFileMapping {
   track?: TrackHint;
   isArchiveMember?: boolean;
   size: number;
+  /** size comes from a probe-less listing: an estimate, not to be stored or compared as exact. */
+  sizeApproximate?: boolean;
   mime: string;
   confidence: number;
 }

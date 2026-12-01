@@ -5,6 +5,7 @@ import { KVCache, readSettings } from "./kv.ts";
 import { DeezerClient } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
 import { MusicCatalog } from "./catalog.ts";
+import { createHandler } from "./index.ts";
 import { AlbumResolver, isPlausibleTrackSize, setMaxBlockingOpsPerCall } from "./resolver.ts";
 
 setMaxBlockingOpsPerCall(1000);
@@ -138,12 +139,63 @@ test("parallel listings: a rate-limit error falls back to serial and the album s
   assert.equal(lists(h.calls).filter((c) => c.detach).length, 1, "one refused ask, then serial");
 });
 
-test("parallel listings: an old host answers a detached ask with the listing; it is used and detach stops", () => {
+test("parallel listings: a cached answer (no started, at once) is used and detaching goes on", () => {
   const h = setup((q) => base(q), { resolverParallelListings: 3 });
   assert.ok(runJob(h).verifiedCount > 0);
+  assert.equal(lists(h.calls).filter((c) => c.detach).length, 2, "both next candidates asked, none switches detach off");
+  assert.equal(lists(h.calls).filter((c) => c.candidate?.nzbUrl === CANDS[1].nzbUrl).length, 1, "b's early listing is used, not asked twice");
+});
+
+test("parallel listings: a slow answer without started (an old host) switches detaching off", () => {
+  let t = 1_760_000_000_000;
+  const h = setup((q) => { if (q.kind === "release_files" && q.detach) t += 3000; return base(q); }, { resolverParallelListings: 3 });
+  (h.resolver as unknown as { env: HostEnv }).env.now = () => t;
+  assert.ok(runJob(h).verifiedCount > 0);
   assert.equal(lists(h.calls).filter((c) => c.detach).length, 1);
-  // the early listing of candidate b is used without a second ask for it
-  assert.equal(lists(h.calls).filter((c) => c.candidate?.nzbUrl === CANDS[1].nzbUrl).length, 1);
+});
+
+// ---- approximate sizes reach the matcher (a real listing answer through resolve) ----
+const EDGE = 4.5 * (180 * 920 * 1000) / 8;
+function sizedHost(size: number, approx: boolean) {
+  // One song of the album as a lone file: only the by-title matcher can take it, and it checks the size.
+  const files = [{ index: 0, path: "01 - First Song.flac", size: Math.round(size), ...(approx ? { sizeApproximate: true } : {}) }];
+  return setup((q) => {
+    if (q.kind === "release_files") return { candidates: [{ ...(q.candidate as object), files }], ...(approx ? { probeSkipped: true } : {}) };
+    return base(q);
+  }, { listingProbe: "skip" });
+}
+function servesFirst(h: ReturnType<typeof setup>): boolean {
+  runJob(h);
+  let res = h.resolver.resolve({ item: h.item });
+  for (let i = 0; i < 10 && res.pending; i++) res = h.resolver.resolve({ item: h.item });
+  return res.sources.length > 0;
+}
+
+test("a track 3% over the size edge: refused with an exact size, matched when the listing marks it approximate", () => {
+  assert.equal(servesFirst(sizedHost(EDGE * 1.03, false)), false);
+  assert.equal(servesFirst(sizedHost(EDGE * 1.03, true)), true);
+});
+
+test("a file far outside the bounds (wrong recording) is still refused with approximate sizes", () => {
+  assert.equal(servesFirst(sizedHost(EDGE * 1.4, true)), false);
+  assert.equal(servesFirst(sizedHost(25_000_000 / 6, true)), false);
+});
+
+test("a served copy from a probe-skipped listing carries no size, and the line says lprobe=s", () => {
+  const h = sizedHost(25_000_000, true);
+  let res = h.resolver.resolve({ item: h.item });
+  for (let i = 0; i < 8 && res.pending; i++) res = h.resolver.resolve({ item: h.item });
+  assert.ok(res.sources.length > 0);
+  for (const s of res.sources) assert.equal(s.size, undefined);
+  assert.ok(h.logs.some((l) => / lprobe=s$/.test(l)), h.logs.join("\n"));
+});
+
+test("listingProbe=skip on a host that never says probeSkipped: the line says lprobe=a", () => {
+  const h = setup((q) => base(q, false), { listingProbe: "skip" });
+  h.resolver.resolve({ item: h.item });
+  for (let i = 0; i < 8; i++) h.resolver.resolve({ item: h.item });
+  const line = h.logs.find((l) => / resolve: .* (served|gave up|still pending) after/.test(l));
+  assert.match(line || "", / lprobe=a$/);
 });
 
 test("prewarm: off answers at once and searches nothing; on resolves the album from the host's body", () => {
@@ -174,4 +226,27 @@ test("the summary line says lprobe=s with skip and lprobe=a otherwise", () => {
     assert.ok(line, h.logs.join("\n"));
     assert.match(line, new RegExp(` lprobe=${letter}$`));
   }
+});
+
+test("prewarm off through the handler: the host's album-open call touches neither the store nor the host", () => {
+  const touched: string[] = [];
+  const env = {
+    now: () => 1_760_000_000_000,
+    log: () => {},
+    kv: {
+      get: (k: string) => { touched.push(`get ${k}`); return null; },
+      put: (k: string) => { touched.push(`put ${k}`); },
+      delete: () => {},
+      list: () => { touched.push("list"); return []; },
+      usage: () => { touched.push("usage"); return { used: 0, limit: 1 }; },
+    },
+    http: { fetch: () => { touched.push("http"); return { status: 404, headers: {}, body: "" }; } },
+    settings: { get: () => ({}) },
+    sources: { resolve: () => { touched.push("sources"); return { candidates: [] }; } },
+  } as unknown as HostEnv;
+  const handle = createHandler(env);
+  const res = handle({ method: "POST", path: "/ether/job/resolve-album", body: { libraryKey: "lib1", item: itemOf(albumOf()) } } as never);
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body, { done: true, verifiedCount: 0 });
+  assert.deepEqual(touched, []);
 });

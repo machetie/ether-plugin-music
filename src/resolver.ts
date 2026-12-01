@@ -267,6 +267,8 @@ interface PlayQuery {
 }
 /** What one play of a track (all its /resolve calls) has done so far. */
 interface PlayRecord {
+  /** A listing of the play came back with the host's probe skipped. */
+  ps?: boolean;
   first: number;
   last: number;
   /** Distinct host searches of this play by "query|category": when first sent, whether the host finished it. */
@@ -495,6 +497,8 @@ const MIN_VERIFIED_DURATION_SEC = 10;
 const DETACH_MEMORY_MS = 60_000;
 /** After the host refuses a detached listing (rate limit), listings are one at a time for this long. */
 const DETACH_BACKOFF_MS = 30_000;
+/** A detached ask answered without `started` after this long waited for the listing: an old host. */
+const DETACH_OLD_HOST_MS = 1500;
 
 /**
  * A single file that holds the whole album (an image + cue rip): named so, or far larger than
@@ -1370,6 +1374,8 @@ export interface ExpandedReleaseFile {
   isArchiveMember: boolean;
   archivePath?: string;
   stored?: boolean;
+  /** The size is an estimate (a listing made without the host's probe). */
+  sizeApproximate?: boolean;
 }
 
 /**
@@ -1397,6 +1403,7 @@ export function expandReleaseFiles(files: ReleaseFile[]): ExpandedReleaseFile[] 
         path: f.path,
         size: f.size,
         isArchiveMember: false,
+        ...(f.sizeApproximate ? { sizeApproximate: true } : {}),
       });
     }
   }
@@ -1700,6 +1707,7 @@ export function matchAlbumReleaseFiles(
         fileHint: pf.file.path,
         isArchiveMember: false,
         size: pf.file.size,
+        ...(pf.file.sizeApproximate ? { sizeApproximate: true } : {}),
         mime: pf.fmt.mime,
         confidence: clamped,
       };
@@ -2294,6 +2302,7 @@ export function matchTracksInRelease(
         fileHint: af.file.path,
         isArchiveMember: false,
         size: af.file.size,
+        ...(af.file.sizeApproximate ? { sizeApproximate: true } : {}),
         mime: af.fmt.mime,
         confidence,
       };
@@ -2701,6 +2710,8 @@ export class AlbumResolver {
   private detachedAt = new Map<string, number>();
   /** The host answered a detached ask with the full listing: not asked again by this resolver. */
   private detachOff = false;
+  /** A listing of this call came back with probeSkipped (the host really skipped the probe). */
+  private skippedSeen = false;
   private detachBlockedUntil = 0;
   /** Indexer ids a search leaves out, per category string, worked out once per call. */
   private skipByCategory: Record<string, string[]> = {};
@@ -3101,11 +3112,12 @@ export class AlbumResolver {
     play.pN = (play.pN || 0) + st.pN;
     play.pMs = (play.pMs || 0) + st.pMs;
     play.fMs = (play.fMs || 0) + st.fMs;
+    if (this.skippedSeen) play.ps = true;
     play.end = endAt;
     const known = this.playStored || play.first < this.callAt;
     if (known) this.playDirty = true;
     const summary = (what: string): void => {
-      this.env.log("info", `resolve: ${itemId} ${what} after ${Math.max(0, endAt - play.first)}ms via ${play.via || "album"} path=${play.path || "cold"} calls=${play.calls} call=${play.cMs} search=${play.sN}/${play.sMs} probe=${play.pN}/${play.pMs} fetch=${play.fMs} pending=${play.wMs || 0} budget=${this.limits().hardMs}/${this.limits().long} hold=${this.holdLetters()} ${this.copyTimes(play, res)} lprobe=${this.settings.listingProbe === "skip" ? "s" : "a"}`);
+      this.env.log("info", `resolve: ${itemId} ${what} after ${Math.max(0, endAt - play.first)}ms via ${play.via || "album"} path=${play.path || "cold"} calls=${play.calls} call=${play.cMs} search=${play.sN}/${play.sMs} probe=${play.pN}/${play.pMs} fetch=${play.fMs} pending=${play.wMs || 0} budget=${this.limits().hardMs}/${this.limits().long} hold=${this.holdLetters()} ${this.copyTimes(play, res)} lprobe=${play.ps ? "s" : "a"}`);
     };
     if (res.sources.length > 0) {
       // Said only for a play that had something to wait for (not for an answer from a cached record
@@ -5595,6 +5607,7 @@ export class AlbumResolver {
         if (this.fast) this.endBlocking(listAt);
       }
       probeSkipped = res?.probeSkipped === true;
+      if (probeSkipped) this.skippedSeen = true;
       const first = res?.candidates?.[0];
       if (first?.files && Array.isArray(first.files)) {
         files = first.files;
@@ -5643,6 +5656,7 @@ export class AlbumResolver {
       if (this.earlyListings.size > 20) this.earlyListings.clear();
       this.detachedAt.set(ref, this.env.now());
       try {
+        const askedAt = this.env.now();
         const res = this.env.sources.resolve(this.releaseFilesQuery(cand, true));
         if (res?.started === true) {
           this.env.log("debug", `resolve-album: listing of "${(cand.title || "").slice(0, 60)}" started detached`);
@@ -5652,9 +5666,14 @@ export class AlbumResolver {
         if (first?.files && Array.isArray(first.files)) {
           this.earlyListings.set(ref, { ref, files: first.files, cached: typeof first.cached === "boolean" ? first.cached : true, ...(res?.probeSkipped === true ? { probeSkipped: true } : {}) });
         }
-        this.detachOff = true;
-        this.env.log("debug", "resolve-album: the host answered a detached listing with the listing itself; started listings are off");
-        return;
+        // A cached listing answers at once without `started`; an old host (detach ignored) waited for the whole listing.
+        // Only a slow answer switches detaching off.
+        if (this.env.now() - askedAt >= DETACH_OLD_HOST_MS) {
+          this.detachOff = true;
+          this.env.log("debug", "resolve-album: the host answered a detached listing slowly with the listing itself; started listings are off");
+          return;
+        }
+        continue;
       } catch (err) {
         rethrowHostFault(err);
         this.detachedAt.delete(ref);
@@ -6003,7 +6022,8 @@ export class AlbumResolver {
         mime: trackMap.mime || rel.mime,
         // NZB release_files sizes are yEnc-encoded article sums (~2-3% larger than decoded
         // payload bytes), which would trip kindstream's exact-size digest check on Usenet.
-        size: rel.sourceKind === "usenet" ? undefined : (trackMap.size > 0 ? trackMap.size : undefined),
+        // An approximate size is never offered as exact (the refused-file key then reads name|0 whatever the listing).
+        size: rel.sourceKind === "usenet" || trackMap.sizeApproximate ? undefined : (trackMap.size > 0 ? trackMap.size : undefined),
         durationSec,
         release: releaseHint,
       };

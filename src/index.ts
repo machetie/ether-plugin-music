@@ -60,6 +60,10 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
     const body = parseBody(req);
 
     try {
+      // The host's album-open call (prewarm) with prewarmOnOpen off: nothing to do, not even the KV reclaim.
+      if (path === "/ether/job/resolve-album" && typeof body?.libraryKey === "string" && !body.client && settings.prewarmOnOpen !== "on") {
+        return { status: 200, body: { done: true, verifiedCount: 0 } };
+      }
       if (background) cache.reclaimIfNeeded();
       // Health, configure, and test routes (EPP/1)
       if (path === "/health" || path === "/ether/health") {
