@@ -215,8 +215,11 @@ export class DeezerClient {
       return stale !== null ? { value: stale, outcome: "stale" } : { value: null, outcome: "failed" };
     };
 
+    // No read starts once the call's deadline has passed (a stored copy serves, if there is one).
+    if (this.cache.pastDeadline()) return failed();
     const startMs = this.env.now();
     for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0 && this.cache.pastDeadline()) return failed();
       // Respect Deezer's 50 req / 5s public rate limit (stay safely under at 38 / 5s).
       if (!this.cache.tryAcquireRateSlot(RATE_BUCKET, 38, 5000)) {
         const res = failed();
@@ -316,6 +319,7 @@ export class DeezerClient {
   prefetch(specs: DeezerSpec[]): number {
     const many = this.env.http.fetchMany;
     if (typeof many !== "function") return -1;
+    if (this.cache.pastDeadline()) return 0;
     const todo: DeezerSpec[] = [];
     const seen = new Set<string>();
     for (const sp of specs) {
@@ -569,6 +573,12 @@ export class DeezerClient {
       if (err instanceof RateLimitError) return { playlists: [], read: false, rateLimit: err };
       throw err;
     }
+  }
+
+  /** The stored answer getChartPlaylistsEx would serve (fresh only), or null. Never touches the network. */
+  peekChartPlaylists(genreId = 0, limit = 10): Array<Omit<DeezerPlaylist, "tracks">> | null {
+    const v = this.cache.get<{ data?: Array<Omit<DeezerPlaylist, "tracks">> }>(`dz:chart:${genreId}:playlists:${limit}`);
+    return v && Array.isArray(v.data) ? v.data : null;
   }
 
   /** How many Deezer calls fit in the rate window right now (0 while cooling down). */

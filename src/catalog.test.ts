@@ -1066,24 +1066,20 @@ test("related: similar artists and a radio continuation that brings its albums",
   assert.ok(cont.items.some((i) => i.id === "tr-3135554" && i.playable));
 });
 
-test("playlist level: an editorial playlist with its members and the albums and artists they need", () => {
+test("playlist level (I3): an editorial playlist with its ordered member ids and no member item", () => {
   const { env } = makeMockCatalogHost();
   const handle = createHandler(env);
-  // Discovery is canonical in the cache once its album has been read.
+  // Discovery is canonical in the cache once its album has been read: it is still not sent with the playlist.
   handle({ method: "POST", path: "/ether/v1/kinds/music/browse", body: { level: "track", parentId: "al-302127", limit: 50 } });
   const res = handle({ method: "POST", path: "/ether/v1/kinds/music/browse", body: { level: "playlist", limit: 200 } });
   assert.equal(res.status, 200);
   const items = (res.body as { items: KindItem[] }).items;
-  const playlist = items[items.length - 1] as KindItem & { members: string[] };
+  assert.equal(items.length, 1);
+  const playlist = items[0] as KindItem & { members: string[] };
   assert.equal(playlist.level, "playlist");
   assert.equal(playlist.id, "pl-3155776842");
   assert.equal(playlist.parentId, undefined);
   assert.deepEqual(playlist.members, ["tr-3135554", "tr-501"]);
-  // Parents come before what they parent; the unknown album is described by the playlist.
-  const at = (id: string) => items.findIndex((i) => i.id === id);
-  assert.ok(at("ar-9001") >= 0 && at("ar-9001") < at("al-7001") && at("al-7001") < at("tr-501"));
-  assert.ok(at("al-302127") >= 0 && at("al-302127") < at("tr-3135554"));
-  assert.equal(items.find((i) => i.id === "tr-501")?.playable, true);
 });
 
 test("changes brings in chart playlists once per bucket, even mid-bucket after an upgrade", () => {
@@ -1096,7 +1092,8 @@ test("changes brings in chart playlists once per bucket, even mid-bucket after a
   const playlist = ups.find((i) => i.id === "pl-3155776842") as KindItem & { members: string[] };
   assert.ok(playlist && playlist.level === "playlist");
   assert.deepEqual(playlist.members, ["tr-3135554", "tr-501"]);
-  assert.ok(ups.findIndex((i) => i.id === "tr-501") < ups.findIndex((i) => i.id === "pl-3155776842"));
+  // I3: the members travel as ids only.
+  assert.ok(!ups.some((i) => i.id === "tr-501" || i.id === "tr-3135554"));
   const again = handle({ method: "POST", path: "/ether/v1/kinds/music/changes", body: { since: bucket } });
   assert.ok(!(again.body as { upserts: KindItem[] }).upserts.some((i) => i.level === "playlist"));
 });
@@ -1546,13 +1543,13 @@ test("new release: a compilation never gets it, dated today or named by a seed",
 test("new release: a stored copy that carries the tag loses it on emit while the album is unreleased", () => {
   const h = releaseCatalog("2026-12-04");
   const album = h.catalog.loadCanonicalAlbum(77, { allowMusicBrainz: false })!;
-  const stored = { ...album, curation: ["Charting", "New Release"] };
+  const stored = { ...album, curation: ["Classic", "New Release"] };
   const before = h.catalog.buildAlbumItem(stored);
-  assert.deepEqual((before.fields as any).curation, ["Charting"]);
+  assert.deepEqual((before.fields as any).curation, ["Classic"]);
   assert.match(before.etag!, /^al4-77-1-1-/);
   h.setNow(Date.UTC(2026, 11, 5, 12, 0, 0));
   const after = h.catalog.buildAlbumItem(stored);
-  assert.deepEqual((after.fields as any).curation, ["Charting", "New Release"]);
+  assert.deepEqual((after.fields as any).curation, ["Classic", "New Release"]);
   assert.match(after.etag!, /^al4-77-1-2-/);
   assert.notEqual(before.etag, after.etag);
 });
@@ -1598,16 +1595,16 @@ test("new release: an unknown date never gets the tag, and a stored one loses it
 
 test("new release: a copy cached before its release gets the tag on emit once the date has passed", () => {
   const h = releaseCatalog("2026-12-04");
-  const stored = storedAlbum(8, "2026-12-04", ["Charting"]) as any;
+  const stored = storedAlbum(8, "2026-12-04", ["Classic"]) as any;
   const before = h.catalog.buildAlbumItem(stored);
-  assert.deepEqual(emittedCuration(before), ["Charting"]);
+  assert.deepEqual(emittedCuration(before), ["Classic"]);
   h.setNow(Date.UTC(2026, 11, 4, 12, 0, 0));
   const after = h.catalog.buildAlbumItem(stored);
-  assert.deepEqual(emittedCuration(after), ["Charting", "New Release"]);
+  assert.deepEqual(emittedCuration(after), ["Classic", "New Release"]);
   assert.match(after.etag!, /^al4-8-1-2-/);
   assert.match(before.etag!, /^al4-8-1-1-/);
   // The stored copy is not changed by emitting.
-  assert.deepEqual(stored.curation, ["Charting"]);
+  assert.deepEqual(stored.curation, ["Classic"]);
 });
 
 const seedOf = (chartAlbumIds: number[]) => ({

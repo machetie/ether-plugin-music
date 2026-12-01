@@ -25,6 +25,8 @@ import {
 } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
 import { UNRELEASED_SEED } from "./unreleased-seed.ts";
+import { HostLookup, type HeldRow } from "./host-holds.ts";
+import { STALE_CHARTING_ALBUMS } from "./charting-stale-seed.ts";
 import { DEFAULT_CHART_COUNTRIES, parseChartCountriesEx, type ChartCountry } from "./charts.ts";
 import { GENRE_CHARTS, GENRE_TO_DEEZER_ID, ICONIC_ARTISTS, DECADE_QUERIES } from "./curated.ts";
 import {
@@ -275,6 +277,8 @@ export interface HeldAlbum {
   parentId: string;
   sent?: number;
   failSince?: number;
+  /** The last failed release-day load (ms): it is retried in a later 6 h bucket, not on every /changes call. */
+  failAt?: number;
   /** The album title (for the twin check). */
   title?: string;
   /** false: delete only, never brought back on release day (undefined = true). */
@@ -285,6 +289,104 @@ export interface HeldAlbum {
   relSent?: number;
   /** Seen as a summary (track-less) record. */
   stub?: boolean;
+}
+
+/** Deezer editorial genres that get a "<Genre> playlists" row, in Home order (the label is also the playlist's `genres` value). */
+export const PLAYLIST_GENRES: ReadonlyArray<{ label: string; id: number }> = [
+  { label: "Pop", id: 132 },
+  { label: "Hip-Hop", id: 116 },
+  { label: "Rock", id: 152 },
+  { label: "Dance", id: 113 },
+  { label: "R&B", id: 165 },
+  { label: "Alternative", id: 85 },
+  { label: "Electronic", id: 106 },
+  { label: "Metal", id: 464 },
+  { label: "Jazz", id: 129 },
+  { label: "Latin", id: 197 },
+  { label: "Soul & Funk", id: 169 },
+  { label: "Classical", id: 98 },
+  { label: "Country & Folk", id: 466 },
+  { label: "Reggae", id: 144 },
+];
+/** The order genre lists are read and their playlists handed over (and filled): Metal first, then Home order. */
+const GENRE_WORK_ORDER = [...PLAYLIST_GENRES.filter((g) => g.label === "Metal"), ...PLAYLIST_GENRES.filter((g) => g.label !== "Metal")];
+/** How many of each genre's chart playlists are offered. */
+export const GENRE_PLAYLIST_PICKS = 8;
+/** The last good list of playlist ids per genre label (Deezer's own order): { [label]: number[] }. Small control key, never evicted. */
+const GENRE_LISTS_KEY = "kv:genre_lists:v1";
+/** When each genre's list was last read from Deezer (ms): { [label]: number }. The least recently read genre is read first. */
+const GENRE_READS_KEY = "kv:genre_reads:v1";
+/** Playlists offered with the "Genre Playlist" tag: { [playlistId]: { g: labels, sent?: clearing sends so far } }. Never evicted. */
+const GENRE_OFFERED_KEY = "kv:genre_offered:v1";
+/** A playlist that left every genre list is re-sent without its tag on this many passes. */
+const GENRE_CLEAR_SENDS = 2;
+/** The genre lists are read within this long per call; the rest keep their last good list. */
+const GENRE_READ_BUDGET_MS = 6_000;
+/** At most this many genre lists are fetched from Deezer per call (stored copies cost nothing). */
+const GENRE_MAX_FETCHES = 6;
+
+/** One playlist the library offers, and why: a country chart, a worldwide editorial pick and/or Deezer genre lists. */
+export interface PlaylistPick {
+  id: number;
+  chart?: ChartCountry;
+  /** Position of the chart among the owner's selected charts (1 = first). */
+  chartPos?: number;
+  editorial?: boolean;
+  genres?: Array<{ label: string; pos: number }>;
+  /** Offered with the genre tag before, in no list now: re-sent without it, never deleted. */
+  orphan?: boolean;
+}
+
+/** No Deezer, MusicBrainz or host read starts later than this into a /changes call (one call-level deadline). */
+const READ_DEADLINE_MS = 18_000;
+/** Host read-back pages (kinds.items) per /changes call. */
+const HOST_LOOKUP_MAX_CALLS = 1_500;
+/** The fill queue: { pl: per playlist { p: priority, m: [trackId, albumId][], h: track ids the host holds, ha: when h was
+ * started, at: last handed over }, al: per candidate album { p, t: member track ids the host lacks, since, sent?,
+ * failSince? }, skip: track ids that cannot be filled, with when }. Control key, never evicted. */
+const FILL_KEY = "kv:fill:v1";
+interface FillState {
+  pl: Record<string, { p: number; m: Array<[number, number]>; h: number[]; ha: number; at: number }>;
+  al: Record<string, { p: number; t: number[]; since: number; sent?: number; failSince?: number }>;
+  skip: Record<string, number>;
+}
+/** Members asked about per call, candidate albums asked about and warmed together, and per-call caps. */
+const FILL_ASK_MAX = 600;
+const FILL_BATCH = 6;
+const FILL_MAX_LOADS = 40;
+const FILL_MAX_SENDS_PER_CALL = 60;
+/** An album is re-sent at most this many times while the host does not show its tracks (a lost response). */
+const FILL_MAX_SENDS = 3;
+/** Each fill read waits at most this long, and none starts with less than FILL_READ_ROOM_MS to the deadline. */
+const FILL_READ_TIMEOUT_MS = 2_000;
+const FILL_READ_ROOM_MS = 2_500;
+/** A candidate whose reads keep failing is dropped unsent after this long; a skipped track is asked again after it. */
+const FILL_GIVE_UP_MS = 14 * DAY_MS;
+/** Positive host answers are trusted this long per playlist, then asked again. */
+const FILL_HELD_RECHECK_MS = 7 * DAY_MS;
+/** A playlist not handed over for this long leaves the queue (it is no longer offered). */
+const FILL_PLAYLIST_TTL_MS = 3 * DAY_MS;
+const FILL_QUEUE_MAX = 6_000;
+/** The fill queue's share of a call, and of the response (the host takes up to 8 MiB). */
+const FILL_BUDGET_MS = 10_000;
+const FILL_BYTES_MAX = 2_500_000;
+
+/** How many of Deezer's worldwide chart tracks set "Popular albums right now" and "Top songs". */
+export const CHART_NOW_TRACKS = 100;
+/** What the chart tags follow. Control key, never evicted. */
+const CHART_NOW_KEY = "kv:chart_now:v1";
+/** Set once the stale "Charting" tags of earlier builds (charting-stale-seed.ts) were queued for clearing. */
+const CHARTING_CLEANED_KEY = "kv:charting_cleaned:v1";
+/** Tag re-sends per entry and bucket while the host does not show the wanted state. */
+const CHART_NOW_SENDS = 3;
+/** The chart read of a bucket: albums and tracks on it (`done`: the host showed the tag this bucket, `n`: sends),
+ * and what left it (`clear`, re-sent without the tag; never deleted). */
+export interface ChartNowRec {
+  bucket: string;
+  albums: Record<string, { n?: number; done?: boolean }>;
+  tracks: Record<string, { a: string; n?: number; done?: boolean }>;
+  clear: Array<{ id: string; kind: "album" | "track"; a?: string; n?: number }>;
+  failed?: { bucket: string; n: number };
 }
 
 /** A pick refused with rate-limit semantics (403, 429, quota) on this many calls in a row is
@@ -452,6 +554,22 @@ export class MusicCatalog {
   private mb: MusicBrainzClient;
   private settings: PluginSettings;
   private loggedUnknownCharts = "";
+  private genreMemo: { lists: Record<string, number[]>; unknown: Set<string>; pending: boolean } | null = null;
+  /** Playlists handed over in this /changes call, with their members (track and album ids), for the fill queue. */
+  private fillIntake: Array<{ id: number; pri: number; pairs: Array<[number, number]> }> = [];
+  /** This /changes call: its read deadline (ms), its host answers, and the rows this branch's senders staged. */
+  private deadlineAt = Number.POSITIVE_INFINITY;
+  private lookupMemo: HostLookup | null = null;
+  private staged: KindItem[] = [];
+  private stagedFill = new Map<string, string>();
+  /** Where a staged row came from (the output check admits a row only for what its sender may send). */
+  private fillArtistRows = new WeakSet<KindItem>();
+  private fillNewAlbumRows = new WeakSet<KindItem>();
+  private fillExpandRows = new WeakSet<KindItem>();
+  private chartTagRows = new WeakSet<KindItem>();
+  private chartNowMemo: ChartNowRec | null = null;
+  /** Chart albums (and tracks) the host lacks, handed from the chart tags to the fill queue in this call. */
+  private chartFill: Array<{ a: number; t: number[] }> = [];
   /** The response number the host sent back as `since`, and the one this /changes call returns. */
   private sinceSeq = 0;
   /** False for a plain cursor (the browse probe, an older version): it proves nothing either way. */
@@ -467,7 +585,7 @@ export class MusicCatalog {
   }
 
   private currentBucket(): string {
-    // 6-hour change bucket matching sync.refresh: "6h"
+    // 6-hour change bucket. sync.refresh polls every 15m; the work done once per bucket keeps its 6 h cadence.
     // v6: container expand on open (artist/album) + drop upstream nb_album childCount on artists.
     const sixHours = Math.floor(this.env.now() / (6 * HOUR_MS));
     return `v6-${sixHours}`;
@@ -804,7 +922,7 @@ export class MusicCatalog {
         pictureBig: a.picture_big || a.picture_medium || "",
         fans: a.nb_fan || 0,
         nbAlbum: a.nb_album || 0,
-        addCuration: ["Trending", "Charting"],
+        addCuration: ["Trending"],
         chartBonus: bonus,
       });
     }
@@ -816,7 +934,7 @@ export class MusicCatalog {
       if (!tr.artist?.id || !tr.artist?.name) continue;
       const bonus = Math.max(0.15, 0.75 - i * 0.03);
       upsertArtist(tr.artist.id, tr.artist.name, {
-        addCuration: ["Charting", "Trending", "New Release"],
+        addCuration: ["Trending", "New Release"],
         addChartAlbumId: tr.album?.id,
         addNewReleaseAlbumId: tr.album?.id,
         chartBonus: bonus,
@@ -832,7 +950,7 @@ export class MusicCatalog {
         if (!tr.artist?.id || !tr.artist?.name) continue;
         upsertArtist(tr.artist.id, tr.artist.name, {
           addGenres: [gc.label],
-          addCuration: i < 3 ? ["Charting"] : [],
+          addCuration: [],
           addChartAlbumId: tr.album?.id,
           chartBonus: Math.max(0.1, 0.55 - i * 0.06),
         });
@@ -846,7 +964,7 @@ export class MusicCatalog {
       upsertArtist(al.artist.id, al.artist.name, {
         pictureXL: al.artist.picture_xl || "",
         pictureBig: al.artist.picture_big || "",
-        addCuration: ["New Release", "Charting"],
+        addCuration: ["New Release"],
         addChartAlbumId: al.id,
         addNewReleaseAlbumId: al.id,
         chartBonus: 0.4,
@@ -1291,17 +1409,20 @@ export class MusicCatalog {
    * never before the release date, never for a compilation, never for an unknown date.
    */
   private emittedCuration(album: CanonicalAlbum, unixSec: number): string[] {
+    // "Charting" is decided from the current chart record (refreshChartNow), never from a stored copy or the seed.
+    const curation = album.curation.filter((tag) => tag !== "Charting");
+    if (this.chartNowRec().albums[album.id]) curation.push("Charting");
     if (this.isUnreleased(unixSec) || album.releaseType === "compilation") {
-      return album.curation.filter((tag) => tag !== "New Release");
+      return curation.filter((tag) => tag !== "New Release");
     }
     if (
-      !album.curation.includes("New Release") &&
+      !curation.includes("New Release") &&
       this.isRecentRelease(unixSec) &&
       (album.releaseType === "album" || album.releaseType === "ep")
     ) {
-      return [...album.curation, "New Release"];
+      return [...curation, "New Release"];
     }
-    return album.curation;
+    return curation;
   }
 
   /**
@@ -1384,7 +1505,7 @@ export class MusicCatalog {
     const effectiveYear = album.year || year;
     const decade = decadeOfYear(effectiveYear);
     const curation = this.emittedCuration(album, unixSec);
-    const rating = popularityToRating(album.fans, chartBonus + (curation.includes("Charting") ? 0.5 : 0));
+    const rating = popularityToRating(album.fans, chartBonus);
 
     const summaryParts: string[] = [];
     summaryParts.push(album.artistName);
@@ -1469,6 +1590,8 @@ export class MusicCatalog {
       if (tr.featuredArtists && tr.featuredArtists.length > 0) {
         fields.featuredArtists = tr.featuredArtists;
       }
+      // "Top songs": a track on the current chart (refreshChartNow) carries the tag; no other track has curation.
+      if (this.chartNowRec().tracks[tr.id]) fields.curation = ["Charting"];
 
       return {
         id: tr.id,
@@ -1540,7 +1663,7 @@ export class MusicCatalog {
       for (const cid of seedEntry.chartAlbumIds) {
         if (chosen.length >= maxAlbums) break;
         const known = byId.get(cid);
-        const cur: string[] = ["Charting"];
+        const cur: string[] = [];
         if (seedEntry.newReleaseAlbumIds.includes(cid)) cur.push("New Release");
         addAlbum(cid, known?.title || String(cid), cur);
       }
@@ -1922,20 +2045,35 @@ export class MusicCatalog {
     // The initial probe only records the baseline cursor: no work, no delete send.
     if (!since) return this.changesRaw(since);
     const callStartMs = this.env.now();
-    this.mergeUnreleasedSeed();
-    const page = this.changesRaw(since);
-    const hidden = this.hideUnreleased(page.upserts || []);
-    const upserts = [...hidden];
-    const ids = new Set(upserts.map((u) => u.id));
-    // The call as a whole stays inside the 26 s the refresh above budgets for: the release-day loads get what is left, at most RELEASE_FETCH_BUDGET_MS.
-    const fetchBudgetMs = Math.min(RELEASE_FETCH_BUDGET_MS, 26_000 - (this.env.now() - callStartMs));
-    for (const it of this.releaseHeldAlbums(ids, fetchBudgetMs)) {
-      ids.add(it.id);
-      upserts.push(it);
+    this.genreMemo = null;
+    this.fillIntake = [];
+    this.lookupMemo = null;
+    this.staged = [];
+    this.stagedFill = new Map();
+    this.chartFill = [];
+    this.chartNowMemo = null;
+    // One deadline for the whole call: no Deezer, MusicBrainz or host read starts after READ_DEADLINE_MS.
+    this.deadlineAt = callStartMs + READ_DEADLINE_MS;
+    this.cache.setDeadline(this.deadlineAt);
+    try {
+      this.mergeUnreleasedSeed();
+      const page = this.changesRaw(since);
+      const hidden = this.hideUnreleased(page.upserts || []);
+      const upserts = [...hidden];
+      const ids = new Set(upserts.map((u) => u.id));
+      // The release-day loads get what is left before the read deadline, at most RELEASE_FETCH_BUDGET_MS.
+      const fetchBudgetMs = Math.min(RELEASE_FETCH_BUDGET_MS, READ_DEADLINE_MS - (this.env.now() - callStartMs));
+      for (const it of this.releaseHeldAlbums(ids, fetchBudgetMs)) {
+        ids.add(it.id);
+        upserts.push(it);
+      }
+      const deletes = [...(page.deletes || [])];
+      for (const id of this.heldDeletes(ids)) if (!deletes.includes(id)) deletes.push(id);
+      return { ...page, upserts, deletes };
+    } finally {
+      this.cache.setDeadline(0);
+      this.deadlineAt = Number.POSITIVE_INFINITY;
     }
-    const deletes = [...(page.deletes || [])];
-    for (const id of this.heldDeletes(ids)) if (!deletes.includes(id)) deletes.push(id);
-    return { ...page, upserts, deletes };
   }
 
   /**
@@ -2007,6 +2145,8 @@ export class MusicCatalog {
       if (!album || album.incomplete || !Array.isArray(album.tracks) || album.tracks.length === 0) {
         album = null;
         if (rateLimited || fetches >= RELEASE_MAX_FETCHES || this.env.now() - startMs >= fetchBudgetMs || fetchBudgetMs < 500) continue;
+        // A load that failed in this 6 h bucket waits for the next one (the refresh may poll every 15 minutes).
+        if (entry.failAt && Math.floor(entry.failAt / (6 * HOUR_MS)) === Math.floor(this.env.now() / (6 * HOUR_MS))) continue;
         fetches++;
         let failed = false;
         try {
@@ -2023,6 +2163,7 @@ export class MusicCatalog {
         }
         if (failed || !album) {
           const nowMs = this.env.now();
+          ops.push((h) => { if (h[id]) h[id].failAt = nowMs; });
           if (!entry.failSince) {
             ops.push((h) => { if (h[id] && !h[id].failSince) h[id].failSince = nowMs; });
           } else if (nowMs - entry.failSince > RELEASE_GIVE_UP_MS) {
@@ -2083,12 +2224,14 @@ export class MusicCatalog {
       const upserts: KindItem[] = [];
       const seen = new Set<string>();
       const removed = this.removedCharts();
-      this.refreshPlaylists(bucket, 12_000, (it) => {
+      const push = (it: KindItem) => {
         if (it?.id && !seen.has(it.id)) {
           seen.add(it.id);
           upserts.push(it);
         }
-      });
+      };
+      this.refreshPlaylists(bucket, Math.min(12_000, this.deadlineAt - this.env.now()), push);
+      this.sendStaged(bucket, FILL_BUDGET_MS, push);
       for (const it of this.drainStubBackfill(18_000 - (this.env.now() - sameStart))) {
         if (!seen.has(it.id)) upserts.push(it);
       }
@@ -2178,10 +2321,11 @@ export class MusicCatalog {
     const removed = this.removedCharts();
     // Charts always get a slice of the call: without the floor a slow curated refresh (cold
     // caches expire together) would leave them no time, bucket after bucket.
-    this.refreshPlaylists(bucket, Math.max(20_000 - (this.env.now() - startMs), 6_000), pushItem);
+    this.refreshPlaylists(bucket, Math.min(Math.max(20_000 - (this.env.now() - startMs), 6_000), this.deadlineAt - this.env.now()), pushItem);
     this.recordArtlessArtists(upserts);
-    // Drain any queued stub artists/albums from prior search()/expand() calls within remaining budget.
-    const remainingBudget = 26_000 - (this.env.now() - startMs);
+    this.sendStaged(bucket, FILL_BUDGET_MS, pushItem);
+    // Drain any queued stub artists/albums from prior search()/expand() calls within remaining budget (no read after the deadline).
+    const remainingBudget = Math.min(26_000 - (this.env.now() - startMs), this.deadlineAt - this.env.now());
     for (const bf of this.drainStubBackfill(remainingBudget)) {
       pushItem(bf);
     }
@@ -3263,27 +3407,120 @@ export class MusicCatalog {
   /** The playlists the library offers: the selected country charts first (the owner's order),
    * then Deezer's worldwide chart playlists, each playlist once. The country charts do not depend
    * on the editorial list: when it cannot be read they are still returned. */
-  private playlistPicks(): Array<{ id: number; chart?: ChartCountry }> {
+  private playlistPicks(): PlaylistPick[] {
     return this.playlistPicksEx().picks;
   }
 
   /** playlistPicks, and whether the editorial (worldwide) list was actually read in this call
    * (fresh, cached or an older copy). When it was not, `picks` holds the selected charts only. */
-  private playlistPicksEx(): { picks: Array<{ id: number; chart?: ChartCountry }>; editorialRead: boolean; rateLimit?: RateLimitError } {
-    const out: Array<{ id: number; chart?: ChartCountry }> = [];
-    const seen = new Set<number>();
+  private playlistPicksEx(): { picks: PlaylistPick[]; editorialRead: boolean; rateLimit?: RateLimitError } {
+    const out: PlaylistPick[] = [];
+    const byId = new Map<number, PlaylistPick>();
     for (const chart of this.selectedCharts()) {
-      if (seen.has(chart.playlistId)) continue;
-      seen.add(chart.playlistId);
-      out.push({ id: chart.playlistId, chart });
+      if (byId.has(chart.playlistId)) continue;
+      const pick: PlaylistPick = { id: chart.playlistId, chart, chartPos: out.length + 1 };
+      byId.set(chart.playlistId, pick);
+      out.push(pick);
     }
     const editorial = this.dz.getChartPlaylistsEx(0, PLAYLIST_PICKS);
     for (const p of editorial.playlists) {
-      if (!p || !p.id || seen.has(p.id)) continue;
-      seen.add(p.id);
-      out.push({ id: p.id });
+      if (!p || !p.id || byId.has(p.id)) continue;
+      const pick: PlaylistPick = { id: p.id, editorial: true };
+      byId.set(p.id, pick);
+      out.push(pick);
+    }
+    // Genre lists (Metal first): a playlist already offered (chart, worldwide pick, another genre) is one pick with every tag.
+    const { lists, unknown } = this.genreLists();
+    for (const g of GENRE_WORK_ORDER) {
+      (lists[g.label] || []).forEach((id, i) => {
+        let pick = byId.get(id);
+        if (!pick) {
+          pick = { id };
+          byId.set(id, pick);
+          out.push(pick);
+        }
+        (pick.genres ||= []).push({ label: g.label, pos: i + 1 });
+      });
+    }
+    // Offered with the tag before and in no (readable) list now: re-sent without the tag, never deleted.
+    const offered = this.cache.get<Record<string, { g: string[] }>>(GENRE_OFFERED_KEY) || {};
+    for (const [key, rec] of Object.entries(offered)) {
+      const id = Number(key);
+      if (!id || byId.has(id) || !rec || !Array.isArray(rec.g) || rec.g.some((l) => unknown.has(l))) continue;
+      out.push({ id, orphan: true });
     }
     return { picks: out, editorialRead: editorial.read, rateLimit: editorial.rateLimit };
+  }
+
+  /**
+   * Deezer's playlist ids per genre, in Deezer's order (top GENRE_PLAYLIST_PICKS). Read once per request,
+   * within GENRE_READ_BUDGET_MS and only while the rate gate has room; a genre that was not read (failed,
+   * empty, no time, gate low) keeps its last good list, so nothing is lost on a bad call. Each list is a
+   * stored Deezer answer for 6 h, so a call in the same change bucket costs no read.
+   * `unknown`: genres never read at all (no list is known, so nothing may be concluded from them).
+   * `pending`: genres left unread for want of this call's fetch cap or time (the pass is not closed).
+   */
+  private genreLists(): { lists: Record<string, number[]>; unknown: Set<string>; pending: boolean } {
+    if (this.genreMemo) return this.genreMemo;
+    const last = this.cache.get<Record<string, number[]>>(GENRE_LISTS_KEY, { fresh: true }) || {};
+    const reads = this.cache.get<Record<string, number>>(GENRE_READS_KEY, { fresh: true }) || {};
+    let readsChanged = false;
+    // Never read first, then the longest ago (ties in work order): with GENRE_MAX_FETCHES per call every genre is reached.
+    const order = GENRE_WORK_ORDER.map((g, i) => ({ g, i })).sort((a, b) => (reads[a.g.label] || 0) - (reads[b.g.label] || 0) || a.i - b.i).map((x) => x.g);
+    const lists: Record<string, number[]> = {};
+    const unknown = new Set<string>();
+    const startMs = this.env.now();
+    let changed = false;
+    let misses = 0;
+    let fetched = 0;
+    let pending = false;
+    const idsOf = (pls: Array<{ id?: number }>) => {
+      const ids = Array.from(new Set(pls.map((p) => Number(p?.id)).filter((n) => Number.isInteger(n) && n > 0))).slice(0, GENRE_PLAYLIST_PICKS);
+      return ids.length > 0 ? ids : null;
+    };
+    for (const g of order) {
+      let got: number[] | null = null;
+      const free = this.dz.freeRateSlots();
+      // Two reads in a row that failed (Deezer down or refusing): no more reads this call.
+      const room = misses < 2 && fetched < GENRE_MAX_FETCHES && this.env.now() - startMs < GENRE_READ_BUDGET_MS;
+      const stored = this.dz.peekChartPlaylists(g.id, GENRE_PLAYLIST_PICKS);
+      const hasLast = Array.isArray(last[g.label]) && last[g.label].length > 0;
+      if (stored) {
+        got = idsOf(stored);
+      } else if (!room || free < CHART_REFRESH_MIN_SLOTS) {
+        // Not tried (cap, time or rate gate): only a genre with no list at all holds the pass open; a last good list serves it.
+        if (misses < 2 && !hasLast) pending = true;
+      } else {
+        const r = this.dz.getChartPlaylistsEx(g.id, GENRE_PLAYLIST_PICKS);
+        // A read that took a rate slot went to Deezer (a stored answer costs none).
+        if (this.dz.freeRateSlots() < free) {
+          fetched++;
+          if (r.read) {
+            reads[g.label] = this.env.now();
+            readsChanged = true;
+          }
+        }
+        if (!r.read) misses++;
+        else misses = 0;
+        if (r.read) got = idsOf(r.playlists);
+      }
+      if (got) {
+        lists[g.label] = got;
+        if (JSON.stringify(last[g.label]) !== JSON.stringify(got)) {
+          last[g.label] = got;
+          changed = true;
+        }
+      } else if (hasLast) {
+        lists[g.label] = last[g.label];
+      } else {
+        lists[g.label] = [];
+        unknown.add(g.label);
+      }
+    }
+    if (changed) this.cache.set(GENRE_LISTS_KEY, last, 3650 * DAY_MS);
+    if (readsChanged) this.cache.set(GENRE_READS_KEY, reads, 3650 * DAY_MS);
+    this.genreMemo = { lists, unknown, pending };
+    return this.genreMemo;
   }
 
   /** A playlist's tracks as stored items: the canonical album and its tracks when cached, else
@@ -3353,6 +3590,7 @@ export class MusicCatalog {
    * walk position is kept; the editorial list failing that way is the same.
    */
   private browsePlaylists(cursor: string): KindPage {
+    this.genreMemo = null;
     const startMs = this.env.now();
     const { picks, editorialRead, rateLimit } = this.playlistPicksEx();
     if (!editorialRead && rateLimit) throw rateLimit;
@@ -3369,43 +3607,31 @@ export class MusicCatalog {
   }
 
   /**
-   * One chart playlist as stored items: its tracks (with their albums and artists) first, then
-   * the playlist itself listing them as members.
+   * One playlist as a stored item listing its members: every track Deezer lists, in order, as an id only.
+   * No member item (track, album or artist) is ever sent with it: the host replaces whole rows, so a member
+   * described from the playlist would overwrite a fuller stored row. The host skips members it does not hold
+   * when it reads the list (pluginitems/members.go), so the list never shrinks and grows as the fill queue
+   * (fillQueue) creates the missing albums. A track of an album known not to be out yet is not listed.
    *
-   * `incremental` (the /changes refresh): for a country chart with a record of the track ids its
-   * last emission listed, only tracks that were not in that record get track/album/artist items;
-   * the playlist item always carries the full ordered members. With no record (first time, or
-   * evicted, or its last emission not yet proven stored) everything is emitted. The current members
-   * are staged for promotion to the record. A browse page (`incremental` false) always emits all
-   * items and neither reads nor writes the record. Besides the size, this stops bare stubs from overwriting fuller stored album and track records.
+   * `incremental` (the /changes refresh): the members are handed to the fill queue as well.
    */
-  private playlistItems(pick: { id: number; chart?: ChartCountry }, incremental: boolean): KindItem[] {
+  private playlistItems(pick: PlaylistPick, incremental: boolean): KindItem[] {
     const chart = pick.chart;
     const playlist = this.dz.getPlaylistFresh(pick.id, 4000);
     if (!playlist || playlist.tracks.length === 0) return [];
     const out: KindItem[] = [];
     const members: string[] = [];
-    const artists = new Set<number>();
-    const albums = new Set<number>();
-    const previous = chart && incremental ? this.cache.get<string[]>(chartMembersKey(pick.id)) : null;
-    const had = new Set(Array.isArray(previous) ? previous : []);
+    const pairs: Array<[number, number]> = [];
     for (const tr of playlist.tracks.slice(0, chart ? CHART_MEMBERS : PLAYLIST_MEMBERS)) {
-      if (tr?.id && had.has(trackExternalId(tr.id))) {
-        if (!members.includes(trackExternalId(tr.id))) members.push(trackExternalId(tr.id));
-        continue;
-      }
-      const id = this.playlistTrackItems(tr, artists, albums, out);
-      if (id && !members.includes(id)) members.push(id);
+      if (!tr?.id || !tr.album?.id || !tr.artist?.id) continue;
+      const tid = trackExternalId(tr.id);
+      if (members.includes(tid)) continue;
+      const own = releasedOf(tr.album.release_date).released || 0;
+      if (this.isUnreleased(own || this.knownAlbumInfo(albumExternalId(tr.album.id)).sec)) continue;
+      members.push(tid);
+      pairs.push([tr.id, tr.album.id]);
     }
-    // Tracks of albums that are not out yet are neither emitted nor listed: the member record staged
-    // below is what the next incremental refresh trusts, so a hidden track in it would never come back.
-    const visible = this.hideUnreleasedEx(out);
-    if (visible.droppedTracks.size > 0) {
-      out.splice(0, out.length, ...visible.items);
-      for (let i = members.length - 1; i >= 0; i--) if (visible.droppedTracks.has(members[i])) members.splice(i, 1);
-    } else if (visible.items.length !== out.length) {
-      out.splice(0, out.length, ...visible.items);
-    }
+    if (incremental && !pick.orphan) this.fillIntake.push({ id: pick.id, pri: this.fillPriority(pick), pairs });
     const by = playlist.user?.name ? `by ${playlist.user.name}` : "";
     out.push({
       id: `pl-${playlist.id}`,
@@ -3418,18 +3644,64 @@ export class MusicCatalog {
       art: makeArt(playlist.picture_xl, playlist.picture_big),
       childCount: members.length,
       leafCount: members.length,
-      fields: chart
-        ? { curation: ["Chart"], country: chart.name, popularity: playlist.fans || 0 }
-        : { curation: ["Editorial Playlist"], popularity: playlist.fans || 0 },
+      fields: {
+        curation: this.playlistCuration(pick),
+        ...(chart ? { country: chart.name } : {}),
+        ...(pick.genres?.length ? { genres: pick.genres.map((g) => g.label) } : {}),
+        popularity: playlist.fans || 0,
+      },
+      ...this.playlistIndex(pick),
       members,
     } as KindItem);
-    // Staged, not trusted: the host may never store this response (see changes / promoteCharts).
-    if (chart && incremental) this.cache.set(chartStageKey(pick.id), { seq: this.callSeq, members }, 30 * DAY_MS);
     return out;
   }
 
+  /** Fill order of a playlist's members: country charts, then worldwide editorial picks, then Metal, then the other genres in Home order. */
+  private fillPriority(pick: PlaylistPick): number {
+    if (pick.chart) return 0;
+    if (pick.editorial) return 1;
+    const places = (pick.genres || []).map((g) => GENRE_WORK_ORDER.findIndex((w) => w.label === g.label)).filter((i) => i >= 0);
+    return places.length > 0 ? 2 + Math.min(...places) : 2 + GENRE_WORK_ORDER.length;
+  }
+
+  /** The curation tags of a playlist: everything it qualifies for. A country chart is not also an editorial pick. */
+  private playlistCuration(pick: PlaylistPick): string[] {
+    const out: string[] = [];
+    if (pick.chart) out.push("Chart");
+    else if (pick.editorial) out.push("Editorial Playlist");
+    if (pick.genres?.length) out.push("Genre Playlist");
+    return out;
+  }
+
+  /** The item `index` shelves sort by (a shelf sort cannot name a plugin field): a chart's place among the
+   * owner's charts, else the best place in a genre list (Deezer's own order). */
+  private playlistIndex(pick: PlaylistPick): { index?: number } {
+    if (pick.chart && pick.chartPos) return { index: pick.chartPos };
+    if (pick.genres?.length) return { index: Math.min(...pick.genres.map((g) => g.pos)) };
+    return {};
+  }
+
+  /** Which playlists carry the genre tag on the host, so one that left every list is re-sent without it. */
+  private noteGenreOffered(pick: PlaylistPick): void {
+    const rec = this.cache.get<Record<string, { g: string[]; sent?: number }>>(GENRE_OFFERED_KEY, { fresh: true }) || {};
+    const key = String(pick.id);
+    const cur = rec[key];
+    if (pick.genres?.length) {
+      const g = pick.genres.map((x) => x.label);
+      if (cur && !cur.sent && JSON.stringify(cur.g) === JSON.stringify(g)) return;
+      rec[key] = { g };
+    } else {
+      if (!cur) return;
+      const sent = (cur.sent || 0) + 1;
+      if (sent >= GENRE_CLEAR_SENDS) delete rec[key];
+      else rec[key] = { g: cur.g, sent };
+    }
+    this.cache.set(GENRE_OFFERED_KEY, rec, 3650 * DAY_MS);
+  }
+
   /** Remember which country charts were handed to the host, so a removed one can be deleted. */
-  private noteOffered(pick: { id: number; chart?: ChartCountry }): void {
+  private noteOffered(pick: PlaylistPick): void {
+    this.noteGenreOffered(pick);
     if (!pick.chart) return;
     const gone = this.cache.get<Array<{ id: number; sent: number }>>(CHARTS_GONE_KEY) || [];
     if (gone.some((g) => g.id === pick.id)) {
@@ -3534,8 +3806,8 @@ export class MusicCatalog {
     const notes: string[] = [];
     const skipped: string[] = [];
     let firstError = "";
-    const nameOf = (p: { id: number; chart?: ChartCountry }) => `${p.chart ? p.chart.name : "playlist"} (${p.id})`;
-    let picks: Array<{ id: number; chart?: ChartCountry }> = [];
+    const nameOf = (p: PlaylistPick) => `${p.chart ? p.chart.name : "playlist"} (${p.id})`;
+    let picks: PlaylistPick[] = [];
     const save = () => {
       const keep = fail && picks[at] && fail.id === picks[at].id ? fail : undefined;
       this.cache.set(PLAYLISTS_CURSOR_KEY, { sig, next: at, ...(keep ? { fail: keep } : {}) }, 2 * DAY_MS);
@@ -3618,7 +3890,540 @@ export class MusicCatalog {
       if (notes.length > 0) this.env.log("warn", `music: charts: ${notes.join("; ")}`);
     }
     // A pass with unreadable picks is retried after 3 h instead of 12 h (a Deezer timeout now reads as an unreadable pick).
-    if (complete) this.cache.set(PLAYLISTS_BUCKET_KEY, { bucket, seq: this.callSeq }, skipped.length > 0 ? CHART_PARTIAL_RETRY_MS : 12 * HOUR_MS);
+    // A pass that left a genre with no list unread does not close the bucket: the next call reads it.
+    if (complete && !this.genreMemo?.pending) this.cache.set(PLAYLISTS_BUCKET_KEY, { bucket, seq: this.callSeq }, skipped.length > 0 ? CHART_PARTIAL_RETRY_MS : 12 * HOUR_MS);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Chart tags: "Popular albums right now" and "Top songs" follow Deezer's worldwide track chart.
+
+  /** The record the chart tags follow (see ChartNowRec). Memoised per request; `fresh` re-reads it. */
+  private chartNowRec(fresh = false): ChartNowRec {
+    if (this.chartNowMemo && !fresh) return this.chartNowMemo;
+    const raw = this.cache.get<Partial<ChartNowRec>>(CHART_NOW_KEY, fresh ? { fresh: true } : undefined);
+    const rec: ChartNowRec = {
+      bucket: typeof raw?.bucket === "string" ? raw.bucket : "",
+      albums: raw?.albums && typeof raw.albums === "object" ? { ...raw.albums } : {},
+      tracks: raw?.tracks && typeof raw.tracks === "object" ? { ...raw.tracks } : {},
+      clear: Array.isArray(raw?.clear) ? raw!.clear!.map((c) => ({ ...c })) : [],
+      ...(raw?.failed && typeof raw.failed === "object" ? { failed: raw.failed } : {}),
+    };
+    this.chartNowMemo = rec;
+    return rec;
+  }
+
+  private saveChartNow(rec: ChartNowRec): boolean {
+    const ok = this.cache.set(CHART_NOW_KEY, rec, 3650 * DAY_MS);
+    if (ok) this.chartNowMemo = rec;
+    return ok;
+  }
+
+  /**
+   * Membership only: the chart's tracks and their albums carry "Charting" (emittedCuration and buildTrackItems
+   * read the record, so every builder agrees); what left the chart loses it. Nothing else changes: no rating,
+   * no other tag. The chart is read once per change bucket. Then, on every call until the host shows the wanted
+   * state, the entries are asked of the host:
+   * - an album or track the host holds, whose stored row has the wrong tag state, is re-sent from the plugin's
+   *   full copy (expired or not) through the same builders, under the parent the host row has, its album along
+   *   (a track never travels alone); at most CHART_NOW_SENDS times per bucket. No copy: nothing is loaded here.
+   * - a chart album or track the host does not hold goes to the fill queue, which creates it (tagged).
+   * Never a delete. A failed or short chart read changes nothing. The albums earlier builds tagged and no record
+   * names (charting-stale-seed.ts) are cleared the same way, once, unless they are on the chart.
+   */
+  private refreshChartNow(bucket: string): void {
+    const lookup = this.hostLookup();
+    let rec = this.chartNowRec(true);
+    if (!this.cache.get(CHARTING_CLEANED_KEY)) {
+      const queued = new Set(rec.clear.map((c) => `${c.kind}:${c.id}`));
+      const add = STALE_CHARTING_ALBUMS.filter(([id]) => !rec.albums[id] && !queued.has(`album:${id}`)).map(([id]) => ({ id, kind: "album" as const }));
+      const seeded = { ...rec, clear: [...rec.clear, ...add] };
+      if (this.saveChartNow(seeded)) {
+        rec = seeded;
+        this.cache.set(CHARTING_CLEANED_KEY, true, 3650 * DAY_MS);
+      }
+    }
+    if (rec.bucket !== bucket && !(rec.failed?.bucket === bucket && rec.failed.n >= 2) && !this.cache.pastDeadline() && this.dz.freeRateSlots() >= CHART_REFRESH_MIN_SLOTS) {
+      let chart: DeezerTrack[] = [];
+      try {
+        chart = this.dz.getGlobalChartTracks(CHART_NOW_TRACKS);
+      } catch (err) {
+        rethrowHostFault(err);
+        this.env.log("warn", `music: chart tags: read failed (${err instanceof Error ? err.message : String(err)})`);
+      }
+      chart = chart.filter((t) => t && t.id && t.album?.id).slice(0, CHART_NOW_TRACKS);
+      if (chart.length < 10) {
+        // A short list is a failed read, not a chart: nothing changes (only the failure is counted).
+        this.saveChartNow({ ...rec, failed: { bucket, n: rec.failed?.bucket === bucket ? rec.failed.n + 1 : 1 } });
+      } else {
+        const albums: ChartNowRec["albums"] = {};
+        const tracks: ChartNowRec["tracks"] = {};
+        for (const tr of chart) {
+          const albumId = albumExternalId(tr.album!.id);
+          tracks[trackExternalId(tr.id)] = { a: albumId };
+          albums[albumId] ||= {};
+        }
+        // What left the chart is cleared (sent or not: another path or an earlier build may have tagged it).
+        const clear = rec.clear.filter((c) => !(c.kind === "album" ? albums[c.id] : tracks[c.id])).map((c) => ({ id: c.id, kind: c.kind, ...(c.a ? { a: c.a } : {}) }));
+        const queued = new Set(clear.map((c) => `${c.kind}:${c.id}`));
+        for (const id of Object.keys(rec.albums)) if (!albums[id] && !queued.has(`album:${id}`)) clear.push({ id, kind: "album" });
+        for (const [id, v] of Object.entries(rec.tracks)) if (!tracks[id] && !queued.has(`track:${id}`)) clear.push({ id, kind: "track", a: v.a });
+        rec = { bucket, albums, tracks, clear };
+        // Nothing is sent unless the record that makes every builder agree was stored.
+        if (!this.saveChartNow(rec)) return;
+      }
+    }
+    // Clearing waits for a first chart read (a stale album may be on today's chart).
+    if (!rec.bucket || !lookup.usable) return;
+    type Group = { on: string[]; off: string[]; clearAlbum: boolean };
+    const groups = new Map<string, Group>();
+    const g = (albumId: string) => {
+      let x = groups.get(albumId);
+      if (!x) groups.set(albumId, (x = { on: [], off: [], clearAlbum: false }));
+      return x;
+    };
+    for (const [id, v] of Object.entries(rec.albums)) if (!v.done) g(id);
+    for (const [id, v] of Object.entries(rec.tracks)) if (!v.done && v.a) g(v.a).on.push(id);
+    for (const c of rec.clear) {
+      if (c.kind === "album") g(c.id).clearAlbum = true;
+      else if (c.a) g(c.a).off.push(c.id);
+    }
+    if (groups.size === 0) return;
+    lookup.ask([...groups.keys(), ...Array.from(groups.values()).flatMap((x) => [...x.on, ...x.off])]);
+    const parents = Array.from(groups.keys()).map((id) => lookup.row(id)?.parentId || "").filter(Boolean);
+    lookup.ask(parents);
+    if (lookup.failed) return;
+    const tagged = (r: HeldRow | null | undefined) => Array.isArray(r?.fields?.curation) && (r!.fields!.curation as unknown[]).includes("Charting");
+    const doneClear = new Set<string>();
+    const sends = new Map<string, number>();
+    for (const c of rec.clear) sends.set(`${c.kind}:${c.id}`, c.n || 0);
+    const markDone = (albumId: string, x: Group) => {
+      if (rec.albums[albumId]) rec.albums[albumId].done = true;
+      for (const id of x.on) rec.tracks[id].done = true;
+      if (x.clearAlbum) doneClear.add(`album:${albumId}`);
+      for (const id of x.off) doneClear.add(`track:${id}`);
+    };
+    for (const [albumId, x] of groups) {
+      const row = lookup.row(albumId);
+      if (row === undefined) continue;
+      const albumNum = parseNumericId(albumId, "al-");
+      const want = Boolean(rec.albums[albumId]);
+      if (row === null || MusicCatalog.tracklessRow(row)) {
+        // Not held, or a held summary (a re-send from the copy would make it look full without its tracks): the fill
+        // queue creates or completes it with all its tracks, built from the record, so tagged. Handed over on every
+        // call until the host shows it (the fill skips what it cannot fill). Nothing to clear on either.
+        if (want && albumNum) this.chartFill.push({ a: albumNum, t: x.on.map((id) => parseNumericId(id, "tr-")).filter((n): n is number => Boolean(n)) });
+        else markDone(albumId, x);
+        continue;
+      }
+      const missingOn = x.on.filter((id) => lookup.row(id) === null);
+      if (missingOn.length > 0 && albumNum) this.chartFill.push({ a: albumNum, t: missingOn.map((id) => parseNumericId(id, "tr-")).filter((n): n is number => Boolean(n)) });
+      const albumWrong = tagged(row) !== want;
+      const tracksWrong = [...x.on, ...x.off].filter((id) => {
+        const tr = lookup.row(id);
+        return Boolean(tr) && tr!.parentId === albumId && tagged(tr) !== Boolean(rec.tracks[id]);
+      });
+      const unknown = [...x.on, ...x.off].some((id) => lookup.row(id) === undefined);
+      if (!albumWrong && tracksWrong.length === 0) {
+        if (!unknown) markDone(albumId, x);
+        continue;
+      }
+      const n = Math.max(rec.albums[albumId]?.n || 0, sends.get(`album:${albumId}`) || 0, ...tracksWrong.map((id) => rec.tracks[id]?.n || sends.get(`track:${id}`) || 0));
+      const copy = this.storedAlbum(albumId);
+      if (!copy || n >= CHART_NOW_SENDS || !row.parentId) {
+        // No full copy (nothing is loaded here) or the host keeps refusing: left for the next bucket.
+        markDone(albumId, x);
+        continue;
+      }
+      const item = this.buildAlbumItem(copy);
+      item.parentId = row.parentId;
+      this.chartTagRows.add(item);
+      this.staged.push(item);
+      const wanted = new Set(tracksWrong);
+      for (const t of this.buildTrackItems(copy)) {
+        if (!wanted.has(t.id)) continue;
+        this.chartTagRows.add(t);
+        this.staged.push(t);
+      }
+      if (rec.albums[albumId]) rec.albums[albumId].n = n + 1;
+      for (const id of tracksWrong) if (rec.tracks[id]) rec.tracks[id].n = n + 1;
+      for (const c of rec.clear) if ((c.kind === "album" && c.id === albumId) || (c.kind === "track" && wanted.has(c.id))) c.n = n + 1;
+    }
+    rec.clear = rec.clear.filter((c) => !doneClear.has(`${c.kind}:${c.id}`));
+    this.saveChartNow(rec);
+  }
+
+  /** A stored album copy with its tracks, expired or not (never loads). */
+  private storedAlbum(albumId: string): LoadedAlbum | null {
+    const key = `album_v2:${albumId}`;
+    const a = this.cache.get<LoadedAlbum>(key) || this.cache.getStale<LoadedAlbum>(key);
+    return a && !a.incomplete && Array.isArray(a.tracks) && a.tracks.length > 0 ? a : null;
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Fill queue: the albums playlist members need, created from full Deezer reads, asking the host first.
+
+  /** The host lookup of this /changes call (created on first use; see src/host-holds.ts). */
+  private hostLookup(): HostLookup {
+    if (!this.lookupMemo) {
+      this.lookupMemo = new HostLookup(this.env, {
+        canStart: () => !this.cache.pastDeadline(),
+        maxCalls: HOST_LOOKUP_MAX_CALLS,
+        log: (msg) => this.env.log("warn", `music: fill: host read-back failed (${msg}); fill and chart tags send nothing this call`),
+      });
+    }
+    return this.lookupMemo;
+  }
+
+  /** A held album row that is a track-less summary (an artist expansion's, or a member stub of an older build). */
+  private static tracklessRow(r: HeldRow | null | undefined): boolean {
+    if (!r || r.level !== "album") return false;
+    return r.hints?.hydrated === false || !(Number(r.leafCount) > 0);
+  }
+
+  private fillState(): FillState {
+    const raw = this.cache.get<Partial<FillState>>(FILL_KEY, { fresh: true });
+    return {
+      pl: raw?.pl && typeof raw.pl === "object" ? raw.pl : {},
+      al: raw?.al && typeof raw.al === "object" ? raw.al : {},
+      skip: raw?.skip && typeof raw.skip === "object" ? raw.skip : {},
+    };
+  }
+
+  /**
+   * One /changes call of the fill queue. Rows are staged (this.staged), never pushed here: changesRaw checks
+   * them (checkStaged) and adds them to the page after the pre-existing senders.
+   *
+   * 1. Intake: the playlists handed over in this call record their members; positive host answers are kept
+   *    per playlist (re-checked after FILL_HELD_RECHECK_MS), so a held member is not asked again.
+   * 2. Ask: members not known held are asked (HostLookup, at most FILL_ASK_MAX per call, best playlist
+   *    first: charts, editorial picks, Metal, the other genres). Not held: its album becomes a candidate.
+   * 3. Work, best first: the candidate's tracks and album are asked again at send time; tracks now held end
+   *    the entry. Then one full Deezer album load:
+   *    - album not held: album + all its tracks, under its own artist;
+   *    - album held as a track-less summary: the rows the album /expand sends, under the parent the host row has;
+   *    - album held in full: nothing (the entry ends).
+   *    The parent artist is asked: held, no artist row; not held, one Deezer artist read and a new artist row
+   *    (or the curated seed entry). A failed read keeps the entry; it is dropped after FILL_GIVE_UP_MS.
+   *    A sent entry stays until the host shows the tracks; it is re-sent at most FILL_MAX_SENDS times.
+   * Unknown answers (host unavailable, no time) send nothing.
+   */
+  private fillQueue(budgetMs: number): void {
+    const lookup = this.hostLookup();
+    const nowMs = this.env.now();
+    const startMs = nowMs;
+    const state = this.fillState();
+    const before = JSON.stringify(state);
+    // 1. Intake.
+    for (const pl of this.fillIntake) {
+      const key = String(pl.id);
+      const prev = state.pl[key];
+      const tracks = new Set(pl.pairs.map(([t]) => t));
+      const keepHeld = prev && nowMs - (prev.ha || 0) < FILL_HELD_RECHECK_MS;
+      state.pl[key] = { p: pl.pri, m: pl.pairs, h: keepHeld ? (prev.h || []).filter((t) => tracks.has(t)) : [], ha: keepHeld ? prev.ha : nowMs, at: nowMs };
+    }
+    for (const [key, pl] of Object.entries(state.pl)) if (!pl || nowMs - (pl.at || 0) > FILL_PLAYLIST_TTL_MS) delete state.pl[key];
+    // Chart albums the host lacks (from the chart tags): first in line, with their chart tracks.
+    for (const c of this.chartFill) {
+      const t = c.t.filter((n) => !state.skip[String(n)]);
+      if (t.length === 0) continue;
+      const e = (state.al[String(c.a)] ||= { p: 0, t: [], since: nowMs });
+      e.p = 0;
+      for (const n of t) if (!e.t.includes(n)) e.t.push(n);
+    }
+    for (const [t, at] of Object.entries(state.skip)) if (nowMs - at > FILL_GIVE_UP_MS) delete state.skip[t];
+    const save = () => {
+      const next = JSON.stringify(state);
+      if (next !== before) this.cache.set(FILL_KEY, state, 3650 * DAY_MS);
+    };
+    if (!lookup.usable || budgetMs < 500) {
+      save();
+      return;
+    }
+    // 2. Ask about members no answer is known for.
+    const queued = new Set<number>();
+    for (const e of Object.values(state.al)) for (const t of e.t || []) queued.add(t);
+    const playlists = Object.entries(state.pl).sort((a, b) => a[1].p - b[1].p || a[1].at - b[1].at);
+    const ask: Array<{ t: number; a: number; p: number }> = [];
+    for (const [, pl] of playlists) {
+      const held = new Set(pl.h || []);
+      for (const [t, a] of pl.m) {
+        if (ask.length >= FILL_ASK_MAX) break;
+        if (held.has(t) || queued.has(t) || state.skip[String(t)]) continue;
+        ask.push({ t, a, p: pl.p });
+        queued.add(t);
+      }
+    }
+    if (ask.length > 0) lookup.ask(ask.map((x) => trackExternalId(x.t)));
+    const confirmed = new Set<number>();
+    for (const x of ask) {
+      const h = lookup.holds(trackExternalId(x.t));
+      if (h === true) confirmed.add(x.t);
+      else if (h === false) {
+        const e = (state.al[String(x.a)] ||= { p: x.p, t: [], since: nowMs });
+        e.p = Math.min(e.p, x.p);
+        if (!e.t.includes(x.t)) e.t.push(x.t);
+      }
+    }
+    // 3. Work.
+    const order = Object.entries(state.al).sort((a, b) => a[1].p - b[1].p || a[1].since - b[1].since);
+    let loads = 0;
+    let artistReads = 0;
+    let sentAlbums = 0;
+    let newArtists = 0;
+    let rateLimited = false;
+    const drop = (key: string, tracks: number[]) => {
+      delete state.al[key];
+      for (const t of tracks) state.skip[String(t)] = nowMs;
+    };
+    const timeLeft = () => Math.min(budgetMs - (this.env.now() - startMs), this.deadlineAt - this.env.now());
+    const pageArtists = new Set<string>();
+    let bytes = 0;
+    for (let i = 0; i < order.length; i++) {
+      if (rateLimited || sentAlbums >= FILL_MAX_SENDS_PER_CALL || bytes > FILL_BYTES_MAX || lookup.failed || timeLeft() < FILL_READ_ROOM_MS) break;
+      // Ask the host about the next few entries at once (their tracks and albums).
+      if (i % FILL_BATCH === 0) {
+        const next = order.slice(i, i + FILL_BATCH);
+        lookup.ask(next.flatMap(([k, e]) => [albumExternalId(Number(k)), ...e.t.map((t) => trackExternalId(t))]));
+        if (lookup.failed) break;
+        // Warm the album reads of the batch in one concurrent request (hosts with fetchMany).
+        const loadsLeft = FILL_MAX_LOADS - loads;
+        const specs = next
+          .filter(([k, e]) => lookup.holds(albumExternalId(Number(k))) !== undefined && e.t.some((t) => lookup.holds(trackExternalId(t)) === false))
+          .slice(0, Math.max(0, loadsLeft))
+          .map(([k]) => ({ ...this.dz.albumSpec(Number(k)), timeoutMs: FILL_READ_TIMEOUT_MS }));
+        if (specs.length > 1 && this.dz.freeRateSlots() >= specs.length + CHART_REFRESH_MIN_SLOTS) {
+          this.dz.prefetch(specs);
+          // And the artist reads those albums will need: parents the host lacks, from the warmed album records.
+          const parents = next.map(([k]) => {
+            const held = lookup.row(albumExternalId(Number(k)));
+            const detail = this.dz.peek<DeezerAlbumDetail>(this.dz.albumSpec(Number(k)));
+            return held?.parentId || (detail?.artist?.id ? artistExternalId(detail.artist.id) : "");
+          }).filter(Boolean);
+          lookup.ask(parents);
+          const artistSpecs = parents
+            .filter((id) => lookup.holds(id) === false)
+            .map((id) => ({ ...this.dz.artistSpec(parseNumericId(id, "ar-") || 0), timeoutMs: FILL_READ_TIMEOUT_MS }))
+            .filter((sp) => !/\/artist\/0$/.test(sp.path));
+          if (artistSpecs.length > 1 && this.dz.freeRateSlots() >= artistSpecs.length + CHART_REFRESH_MIN_SLOTS) this.dz.prefetch(artistSpecs);
+        }
+      }
+      const [key, e] = order[i];
+      const albumNum = Number(key);
+      const albumId = albumExternalId(albumNum);
+      const answers = e.t.map((t) => lookup.holds(trackExternalId(t)));
+      if (answers.some((h) => h === undefined)) continue;
+      for (let k = 0; k < e.t.length; k++) if (answers[k]) confirmed.add(e.t[k]);
+      const missing = e.t.filter((_, k) => !answers[k]);
+      if (missing.length === 0) {
+        delete state.al[key];
+        continue;
+      }
+      if ((e.sent || 0) >= FILL_MAX_SENDS) {
+        drop(key, missing);
+        continue;
+      }
+      const hostAlbum = lookup.row(albumId);
+      if (hostAlbum === undefined) continue;
+      if (hostAlbum && !MusicCatalog.tracklessRow(hostAlbum)) {
+        // Held in full: its rows are the host's, not this queue's to replace.
+        drop(key, missing);
+        continue;
+      }
+      if (loads >= FILL_MAX_LOADS || this.dz.freeRateSlots() < CHART_REFRESH_MIN_SLOTS) continue;
+      loads++;
+      let res: AlbumLoadResult;
+      try {
+        res = this.loadCanonicalAlbumResult(albumNum, { allowMusicBrainz: false, timeoutMs: Math.max(500, Math.min(FILL_READ_TIMEOUT_MS, timeLeft() - 500)) });
+      } catch (err) {
+        rethrowHostFault(err);
+        if (err instanceof RateLimitError) {
+          rateLimited = true;
+          continue;
+        }
+        res = { album: null, status: "failed" };
+      }
+      if (res.status === "not_found") {
+        drop(key, missing);
+        continue;
+      }
+      const album = res.album;
+      if (!album || album.incomplete || !Array.isArray(album.tracks) || album.tracks.length === 0) {
+        e.failSince ||= nowMs;
+        if (nowMs - e.failSince > FILL_GIVE_UP_MS) drop(key, missing);
+        continue;
+      }
+      if (this.isUnreleased(parseReleaseDate(album.releaseDate).unixSec)) {
+        drop(key, missing);
+        continue;
+      }
+      const have = new Set(album.tracks.map((t) => t.id));
+      const fillable = missing.filter((t) => have.has(trackExternalId(t)));
+      for (const t of missing) if (!have.has(trackExternalId(t))) state.skip[String(t)] = nowMs;
+      e.t = e.t.filter((t) => have.has(trackExternalId(t)));
+      if (fillable.length === 0) {
+        delete state.al[key];
+        continue;
+      }
+      const albumItem = this.buildAlbumItem(album);
+      // A held summary keeps the parent the host gave it; a new album goes under its own artist.
+      if (hostAlbum && hostAlbum.parentId) albumItem.parentId = hostAlbum.parentId;
+      const parentId = albumItem.parentId || "";
+      lookup.ask([parentId]);
+      const parentHeld = lookup.holds(parentId);
+      if (parentHeld === undefined) continue;
+      const rows: KindItem[] = [];
+      if (!parentHeld && !pageArtists.has(parentId)) {
+        const artistNum = parseNumericId(parentId, "ar-");
+        if (!artistNum) {
+          drop(key, fillable);
+          continue;
+        }
+        const curated = this.getCuratedSeed(false).artists.find((a) => a.deezerId === artistNum);
+        let artistItem: KindItem | null = curated ? this.buildArtistItem(curated) : null;
+        if (!artistItem) {
+          if (artistReads >= FILL_MAX_LOADS || timeLeft() < FILL_READ_ROOM_MS || this.dz.freeRateSlots() < CHART_REFRESH_MIN_SLOTS) continue;
+          artistReads++;
+          let a: DeezerArtist | null = null;
+          try {
+            a = this.dz.getArtist(artistNum, Math.max(500, Math.min(FILL_READ_TIMEOUT_MS, timeLeft() - 500)));
+          } catch (err) {
+            rethrowHostFault(err);
+            if (err instanceof RateLimitError) {
+              rateLimited = true;
+              continue;
+            }
+          }
+          if (a && a.name) artistItem = this.artistFromRead(a, album);
+        }
+        if (!artistItem) {
+          // Kept queued without its artist; dropped unsent after FILL_GIVE_UP_MS.
+          e.failSince ||= nowMs;
+          if (nowMs - e.failSince > FILL_GIVE_UP_MS) drop(key, fillable);
+          continue;
+        }
+        this.fillArtistRows.add(artistItem);
+        rows.push(artistItem);
+        pageArtists.add(parentId);
+        newArtists++;
+      }
+      (hostAlbum ? this.fillExpandRows : this.fillNewAlbumRows).add(albumItem);
+      rows.push(albumItem, ...this.buildTrackItems(album));
+      for (const r of rows) {
+        bytes += JSON.stringify(r).length;
+        this.staged.push(r);
+      }
+      this.stagedFill.set(albumId, key);
+      delete e.failSince;
+      sentAlbums++;
+    }
+    // Every playlist that lists a member the host now shows remembers it.
+    if (confirmed.size > 0) {
+      for (const pl of Object.values(state.pl)) {
+        const held = new Set(pl.h || []);
+        for (const [t] of pl.m) if (confirmed.has(t)) held.add(t);
+        pl.h = Array.from(held);
+      }
+    }
+    // Bound the queue: the worst entries go first.
+    const keys = Object.keys(state.al);
+    if (keys.length > FILL_QUEUE_MAX) {
+      keys.sort((a, b) => state.al[a].p - state.al[b].p || state.al[a].since - state.al[b].since);
+      for (const k of keys.slice(FILL_QUEUE_MAX)) delete state.al[k];
+    }
+    save();
+    if (ask.length > 0 || sentAlbums > 0) {
+      this.env.log("info", `music: fill: asked ${ask.length} members, staged ${sentAlbums} albums (${newArtists} new artists, ${loads} album reads), ${Object.keys(state.al).length} albums waiting`);
+    }
+  }
+
+  /** After the output check: entries whose rows went out count a send; the rest stay as they were. */
+  private fillSent(passed: Set<string>): void {
+    if (this.stagedFill.size === 0) return;
+    const state = this.fillState();
+    for (const [albumId, key] of this.stagedFill) {
+      const e = state.al[key];
+      if (!e) continue;
+      if (passed.has(albumId)) e.sent = (e.sent || 0) + 1;
+    }
+    this.cache.set(FILL_KEY, state, 3650 * DAY_MS);
+  }
+
+  /** A new artist row from a Deezer artist read, with the album's genres (as an artist expansion fills them). */
+  private artistFromRead(a: DeezerArtist, album: CanonicalAlbum): KindItem {
+    const { year, unixSec } = parseReleaseDate(album.releaseDate);
+    return this.buildArtistItem({
+      deezerId: a.id, name: a.name, pictureXL: a.picture_xl || "", pictureBig: a.picture_big || a.picture_medium || "",
+      fans: a.nb_fan || 0, nbAlbum: a.nb_album || 0, genres: album.genres.slice(0, 3), curation: [], chartAlbumIds: [], newReleaseAlbumIds: [],
+      classic: false, era: decadeOfYear(album.year || year), chartBonus: 0, latestReleaseSec: unixSec, latestYear: album.year || year,
+    });
+  }
+
+  /**
+   * The output check for the rows this branch's senders stage (fill queue, chart tags), against the host answers
+   * of this call. Pre-existing senders never pass through it. Returns the rows that may go out:
+   * - artist: only a row built here from a Deezer read or the curated seed, for an id the host provably lacks;
+   * - album, new: only one built here from a full load, for an id the host provably lacks, with all its tracks
+   *   in the staged rows, and its parent held by the host or a passing artist row;
+   * - album, held: only a fill re-send of a track-less summary under the parent the host row has, or a chart-tag
+   *   re-send under that parent;
+   * - track: only with its album passing (a chart-tag track also needs the host to hold it under that album).
+   * Everything else is dropped; a dropped fill album stays queued (its send is not counted).
+   */
+  private checkStaged(rows: KindItem[]): KindItem[] {
+    const lookup = this.hostLookup();
+    if (rows.length === 0) return [];
+    if (lookup.failed || !lookup.usable) return [];
+    const artists = new Set<string>();
+    for (const r of rows) {
+      if (r.level === "artist" && this.fillArtistRows.has(r) && lookup.holds(r.id) === false) artists.add(r.id);
+    }
+    const tracksOf = new Map<string, number>();
+    for (const r of rows) if (r.level === "track" && r.parentId) tracksOf.set(r.parentId, (tracksOf.get(r.parentId) || 0) + 1);
+    const albums = new Set<string>();
+    for (const r of rows) {
+      if (r.level !== "album") continue;
+      const held = lookup.row(r.id);
+      const parent = r.parentId || "";
+      const parentOk = lookup.holds(parent) === true || artists.has(parent);
+      if (held === undefined || !parentOk) continue;
+      if (held === null) {
+        const all = Number(r.leafCount) || 0;
+        if (this.fillNewAlbumRows.has(r) && all > 0 && tracksOf.get(r.id) === all) albums.add(r.id);
+        continue;
+      }
+      if (held.parentId !== parent) continue;
+      if (this.fillExpandRows.has(r) && MusicCatalog.tracklessRow(held) && tracksOf.get(r.id) === (Number(r.leafCount) || 0)) albums.add(r.id);
+      else if (this.chartTagRows.has(r)) albums.add(r.id);
+    }
+    const out: KindItem[] = [];
+    for (const r of rows) {
+      if (r.level === "artist") {
+        if (artists.has(r.id)) out.push(r);
+      } else if (r.level === "album") {
+        if (albums.has(r.id)) out.push(r);
+      } else if (r.level === "track") {
+        if (!r.parentId || !albums.has(r.parentId)) continue;
+        if (this.chartTagRows.has(r) && lookup.row(r.id)?.parentId !== r.parentId) continue;
+        out.push(r);
+      }
+    }
+    const dropped = rows.filter((r) => r.level === "album" && !albums.has(r.id)).length;
+    if (dropped > 0) this.env.log("warn", `music: fill: output check held back ${dropped} album rows`);
+    return out;
+  }
+
+  /** Runs this branch's senders (chart tags, then the fill queue) and adds what passes the output check to the page. */
+  private sendStaged(bucket: string, budgetMs: number, push: (it: KindItem) => void): void {
+    this.refreshChartNow(bucket);
+    this.fillQueue(budgetMs);
+    const passed = this.checkStaged(this.staged);
+    if (this.hostLookup().failed) {
+      this.staged = [];
+      return;
+    }
+    for (const it of passed) push(it);
+    this.fillSent(new Set(passed.filter((r) => r.level === "album").map((r) => r.id)));
+    this.staged = [];
   }
 
   /**

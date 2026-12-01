@@ -115,6 +115,10 @@ export function defaultHostEnv(): HostEnv {
     sources: {
       resolve: (q) => g.sources.resolve(q) || { candidates: [] },
     },
+    // What the host stores for this plugin, read back by external id (src/host-holds.ts).
+    ...(typeof g.kinds?.items === "function"
+      ? { kinds: { items: (kind: string, cursor: string, limit: number) => g.kinds.items(kind, cursor, limit) } }
+      : {}),
   };
 }
 
@@ -777,6 +781,15 @@ export class KVCache {
     return deleted;
   }
 
+  /** One call-level deadline (ms, 0 = none): once it has passed, no network read may start (Deezer and MusicBrainz check it). */
+  private deadlineAt = 0;
+  setDeadline(atMs: number): void {
+    this.deadlineAt = atMs;
+  }
+  pastDeadline(): boolean {
+    return this.deadlineAt > 0 && this.env.now() >= this.deadlineAt;
+  }
+
   /**
    * Sliding-window rate gate stored in KV so concurrent hosted instances respect upstream limits.
    * Returns true if a request may proceed right now, false if the caller should defer or use cache.
@@ -809,6 +822,7 @@ export class KVCache {
   /** How many requests the sliding-window gate would still let through right now (0 while cooling
    * down). Does not take a slot. */
   freeRateSlots(bucketKey: string, maxInWindow: number, windowMs: number): number {
+    if (this.pastDeadline()) return 0;
     const now = this.env.now();
     if (this.getNumber(bucketKey + ":cooldown") > now) return 0;
     let used = 0;
@@ -826,6 +840,7 @@ export class KVCache {
    * Strict interval gate (e.g. MusicBrainz <= 1 req/sec). Returns true if the slot was claimed.
    */
   tryAcquireInterval(bucketKey: string, minIntervalMs: number): boolean {
+    if (this.pastDeadline()) return false;
     const now = this.env.now();
     // A pause set after a 503/429 (setCooldown) holds this gate too, not only the windowed one.
     if (now < this.getNumber(bucketKey + ":cooldown")) return false;

@@ -464,7 +464,7 @@ test("round 2 F4: dateless stubs are dated from a stored copy, the cached Deezer
   assert.deepEqual(lone, []);
 });
 
-test("round 2 F5: a chart refresh keeps hidden tracks out of the playlist members and out of the staged record", () => {
+test("round 2 F5: a chart refresh keeps hidden tracks out of the playlist members (ids only, no member item)", () => {
   const trk = (id: number, album: number) => ({ id, title: `t${id}`, duration: 100, artist: { id: 1, name: "A" }, album: { id: album, title: `Al${album}` } });
   const h = harness((req) => {
     if (/\/playlist\/5$/.test(req.url)) {
@@ -477,10 +477,10 @@ test("round 2 F5: a chart refresh keeps hidden tracks out of the playlist member
   const items = (h.catalog as any).playlistItems({ id: 5, chart: { name: "Testland" } }, true) as KindItem[];
   const pl = items.find((i) => i.id === "pl-5")!;
   assert.ok(pl, "playlist emitted");
-  assert.ok(!(pl.members || []).includes("tr-9010"), `members: ${pl.members}`);
-  assert.ok(!items.some((i) => i.id === "al-41"));
-  const staged = h.cache.get<{ members: string[] }>("dz:chartstage:5");
-  assert.ok(staged && !staged.members.includes("tr-9010"), `staged: ${staged?.members}`);
+  assert.deepEqual(pl.members, ["tr-902"]);
+  assert.deepEqual(items.map((i) => i.id), ["pl-5"]);
+  // Not handed to the fill queue either.
+  assert.deepEqual((h.catalog as any).fillIntake[0].pairs, [[902, 42]]);
 });
 
 test("round 2 F6: held-map writes are merged with what other requests recorded meanwhile", () => {

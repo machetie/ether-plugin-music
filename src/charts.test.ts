@@ -375,17 +375,15 @@ test("browse (strict): a rate-limit answer is thrown for the host to retry the s
   assert.throws(() => h.make("Germany, France", true).browse({ level: "playlist", cursor: "1", limit: 200 }), { name: "RateLimitError" });
 });
 
-test("refresh emits only new tracks for a chart that was emitted before, with the full ordered members", () => {
+test("I3: a chart refresh sends the playlist alone, with every member id in order, on every pass", () => {
   const h = chartHost();
   const cat = h.make("Germany");
   const first = h.sync(cat).upserts;
-  const members = new Set(playlistsOf(first).find((p) => p.id === "pl-1111143121")!.members);
-  assert.equal(first.filter((i) => i.level === "track" && members.has(i.id)).length, 100);
-  // Staged until a later call proves the response was stored (see the lost-response tests).
-  const stageKey = "dz:chartstage:1111143121";
-  assert.equal(kvClass(stageKey), 2);
-  assert.equal(JSON.parse(h.kvMap.get(stageKey)!).v.members.length, 100);
-  assert.equal(h.kvMap.has("dz:chartmem:1111143121"), false);
+  const pl1 = playlistsOf(first).find((p) => p.id === "pl-1111143121")!;
+  assert.equal(pl1.members.length, 100);
+  assert.deepEqual(first.filter((i) => i.level !== "playlist"), [], "no member item, album or artist");
+  // No member record is kept: the list is complete every time.
+  assert.deepEqual([...h.kvMap.keys()].filter((k) => k.includes("chartstage") || k.includes("chartmem")), []);
   // Next bucket: the same chart, one song replaced.
   h.advance(6 * 3600_000);
   const env = h.env as any;
@@ -399,43 +397,31 @@ test("refresh emits only new tracks for a chart that was emitted before, with th
   };
   h.advance(2 * 3600_000); // past the 1 h copy
   const second = h.sync(h.make("Germany")).upserts;
-  const secondMembers = new Set(playlistsOf(second).find((p) => p.id === "pl-1111143121")!.members);
-  assert.deepEqual(second.filter((i) => i.level === "track" && secondMembers.has(i.id) && !i.id.startsWith("tr-9000")).map((i) => i.id), ["tr-424242"]);
-  const albumIds = second.filter((i) => i.level === "album").map((i) => i.id);
-  assert.ok(albumIds.includes("al-8"));
-  assert.ok(!albumIds.some((id) => id.startsWith("al-1111143121")), "no album of an unchanged chart song is re-emitted");
-  const pl = playlistsOf(second)[0];
+  assert.deepEqual(second.filter((i) => i.level !== "playlist"), []);
+  const pl = playlistsOf(second).find((p) => p.id === "pl-1111143121")!;
   assert.equal(pl.members.length, 100);
   assert.equal(pl.members[7], "tr-424242");
   assert.equal(pl.members[0], "tr-900000");
-  // Evicted record: everything again.
-  const key = "dz:chartmem:1111143121";
-  assert.equal(JSON.parse(h.kvMap.get(key)!).v.length, 100);
-  h.kvMap.delete(key);
-  h.kvMap.delete("dz:chartstage:1111143121");
-  h.advance(6 * 3600_000);
-  const third = h.sync(h.make("Germany")).upserts;
-  assert.equal(third.filter((i) => i.level === "track" && secondMembers.has(i.id)).length, 100); // (the 5 shared songs also come with the editorial playlist)
+  assert.deepEqual(pl.members.filter((m, i) => i !== 7), pl1.members.filter((m, i) => i !== 7));
 });
 
-test("refresh: all 70 records stay small (at most 70 x 100 ids) and a steady-state pass is cheap", () => {
+test("refresh: 70 playlists, no member records, and a steady-state pass sends only the playlist items", () => {
   const h = chartHost();
   const cat = h.make("all");
   for (let i = 0; i < 12; i++) h.sync(cat);
-  const recs = [...h.kvMap.keys()].filter((k) => k.startsWith("dz:chartmem:"));
-  assert.equal(recs.length, 69);
-  assert.ok(recs.every((k) => JSON.parse(h.kvMap.get(k)!).v.length <= 100));
-  // Next pass: every chart re-read, nothing new, so only the 70 playlist items, plus the one editorial (non-chart) playlist's 50 songs.
+  assert.deepEqual([...h.kvMap.keys()].filter((k) => k.startsWith("dz:chartmem:") || k.startsWith("dz:chartstage:")), []);
   h.advance(7 * 3600_000);
   let items = 0;
-  let calls = 0;
-  for (; calls < 6; calls++) {
+  let other = 0;
+  for (let calls = 0; calls < 6; calls++) {
     const res = h.sync(cat);
-    items += res.upserts.filter((i) => i.level === "playlist" || i.level === "track").length;
+    items += playlistsOf(res.upserts).length;
+    other += res.upserts.filter((i) => i.level !== "playlist").length;
     h.advance(6 * 3600_000);
     if (playlistsOf(res.upserts).length === 0) break;
   }
-  assert.ok(items <= 70 + 50, `${items} items`);
+  assert.ok(items <= 70, `${items} playlist items`);
+  assert.equal(other, 0);
 });
 
 test("the byte cap counts every item the refresh pushes", () => {
@@ -488,7 +474,7 @@ test("one stored copy per playlist: getPlaylist and the chart refresh share dz:p
   const h = chartHost();
   h.sync(h.make("Germany"));
   const keys = [...h.kvMap.keys()].filter((k) => k.includes("1111143121") && k.startsWith("dz:"));
-  assert.deepEqual(keys.sort(), ["dz:chartstage:1111143121", "dz:playlist:1111143121"]);
+  assert.deepEqual(keys.sort(), ["dz:playlist:1111143121"]);
   const cache = new KVCache(h.env);
   const before = h.fetched.length;
   new DeezerClient(h.env, cache).getPlaylist(1111143121);
@@ -554,27 +540,27 @@ test("selected country charts refresh even when the editorial list cannot be rea
   assert.ok(!sig.includes("777"));
 });
 
-test("a lost /changes response: the next one lists members together with all their track items", () => {
+test("a lost /changes response: the next one lists every member again (ids only)", () => {
   const h = chartHost();
   const bucket = h.bucket();
   const cat = h.make("Germany", true);
   const lost = cat.changes(bucket); // the host never stores this one
-  assert.equal(trackIdsIn(lost.upserts).size >= 100, true);
+  assert.equal(playlistsOf(lost.upserts).find((p) => p.id === "pl-1111143121")!.members.length, 100);
   h.advance(6 * 3600_000);
   const again = h.make("Germany", true).changes(bucket); // so `since` is still the old cursor
   const pl = playlistsOf(again.upserts).find((p) => p.id === "pl-1111143121")!;
-  const have = trackIdsIn(again.upserts);
-  assert.equal(pl.members.filter((m) => have.has(m)).length, 100);
+  assert.equal(pl.members.length, 100);
+  assert.equal(trackIdsIn(again.upserts).size, 0);
 });
 
-test("a stored response proves delivery: the next call emits only new tracks; a lost later one does not undo it", () => {
+test("a stored response, then a lost one: every send still lists all 100 members and no member item", () => {
   const h = chartHost();
   const cat = h.make("Germany", true);
   const first = h.sync(cat); // stored: its cursor comes back as `since`
   h.advance(6 * 3600_000);
   const sinceFirst = `${h.bucket()}${first.nextCursor.slice(first.nextCursor.indexOf("."))}`;
   const second = h.make("Germany", true).changes(sinceFirst); // lost
-  assert.equal(germanyTracks(second.upserts), 0, "nothing new: members are known to be stored");
+  assert.equal(germanyTracks(second.upserts), 0);
   h.advance(6 * 3600_000);
   const third = h.make("Germany", true).changes(`${h.bucket()}${first.nextCursor.slice(first.nextCursor.indexOf("."))}`);
   assert.equal(germanyTracks(third.upserts), 0);
@@ -598,10 +584,11 @@ test("the 'bucket done' marker holds only for a stored response; a lost one is r
 });
 
 test("logging: one line says why a call stopped early, with the position", () => {
+  // Ids-only playlists are small: 70 charts never reach the byte cap; a pass with instant answers stops at the rate gate instead.
   const h = chartHost({ fetchMs: 0 });
   h.sync(h.make("all"));
   assert.equal(chartLogs(h).length, 1);
-  assert.match(chartLogs(h)[0], /stopped at \d+\/70: byte cap/);
+  assert.match(chartLogs(h)[0], /stopped at \d+\/70: gate low/);
   const h2 = chartHost();
   (h2.make("Germany") as any).refreshPlaylists(h2.bucket(), 0, () => {});
   assert.match(chartLogs(h2)[0], /no time left/);
@@ -624,35 +611,31 @@ test("logging: an unexpected error in the refresh is logged, not swallowed", () 
   assert.match(chartLogs(h)[0], /error at 0\/\d+: push exploded/);
 });
 
-test("removing a country clears its member records, so a later re-add emits every track again", () => {
+test("removing a country deletes its playlist; a later re-add lists every member again", () => {
   const h = chartHost();
   const sync = (setting: string) => { const r = h.sync(h.make(setting, true)); h.advance(6 * 3600_000); return r; };
   sync("Germany, France");
-  sync("Germany, France"); // promotes the first records
-  assert.ok(h.kvMap.has("dz:chartmem:1111143121") && h.kvMap.has("dz:chartmem:1109890291"));
+  sync("Germany, France");
   const removal = sync("France");
   assert.deepEqual(removal.deletes, ["pl-1111143121"]);
-  assert.equal(h.kvMap.has("dz:chartmem:1111143121"), false);
-  assert.equal(h.kvMap.has("dz:chartstage:1111143121"), false);
   sync("France");
   const readd = sync("Germany, France");
   const de = playlistsOf(readd.upserts).find((p) => p.id === "pl-1111143121")!;
-  const have = trackIdsIn(readd.upserts);
-  assert.equal(de.members.filter((m) => have.has(m)).length, 100);
+  assert.equal(de.members.length, 100);
+  assert.equal(trackIdsIn(readd.upserts).size, 0);
 });
 
-test("browse emits all items of a chart and neither reads nor writes the incremental record", () => {
+test("I3 browse: a chart page is the playlist alone with all 100 member ids; no record is read or written", () => {
   const h = chartHost();
   const cat = h.make("Germany", true);
   const page = cat.browse({ level: "playlist", limit: 200 } as any);
+  assert.equal(page.items.length, 1);
   assert.equal(playlistsOf(page.items).find((p) => p.id === "pl-1111143121")!.members.length, 100);
   assert.deepEqual([...h.kvMap.keys()].filter((k) => k.includes("chartmem") || k.includes("chartstage")), []);
-  // A trusted record is not consulted by browse either.
   h.sync(h.make("Germany", true));
   h.advance(6 * 3600_000);
   h.sync(h.make("Germany", true));
-  assert.ok(h.kvMap.has("dz:chartmem:1111143121"));
   const again = h.make("Germany", true).browse({ level: "playlist", limit: 200 } as any);
-  const members = new Set(playlistsOf(again.items).find((p) => p.id === "pl-1111143121")!.members);
-  assert.equal(again.items.filter((i) => i.level === "track" && members.has(i.id)).length, 100);
+  assert.deepEqual(again.items.map((i) => i.level), ["playlist"]);
+  assert.equal(playlistsOf(again.items)[0].members.length, 100);
 });

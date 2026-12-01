@@ -258,6 +258,11 @@ export interface HostEnv {
   settings: {
     get: () => Record<string, unknown>;
   };
+  /** Read-back of this plugin's own stored items (host service kinds.items, capability catalog_provider). Absent in
+   * older test fakes; the code that needs it then sends nothing (src/host-holds.ts). */
+  kinds?: {
+    items: (kind: string, cursor: string, limit: number) => { items?: Array<{ id: string; level?: string; parentId?: string; leafCount?: number; childCount?: number; fields?: Record<string, unknown>; hints?: Record<string, unknown> }> | null; nextCursor?: string };
+  };
   sources: {
     resolve: (q: SourceQuery) => {
       candidates?: SourceCandidate[];

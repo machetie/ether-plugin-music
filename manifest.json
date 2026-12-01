@@ -359,8 +359,8 @@
                 "key": "charts",
                 "label": "Charts",
                 "level": "playlist",
-                "sort": "rating",
-                "direction": "desc",
+                "sort": "index",
+                "direction": "asc",
                 "facet": "curation",
                 "value": "Chart"
               },
@@ -370,6 +370,8 @@
                 "level": "track",
                 "sort": "rating",
                 "direction": "desc",
+                "facet": "curation",
+                "value": "Charting",
                 "layout": "tracks"
               },
               {
@@ -382,6 +384,15 @@
                 "value": "Editorial Playlist"
               },
               {
+                "key": "popular-charts",
+                "label": "Popular albums right now",
+                "level": "album",
+                "sort": "rating",
+                "direction": "desc",
+                "facet": "curation",
+                "value": "Charting"
+              },
+              {
                 "key": "trending-artists",
                 "label": "Trending artists",
                 "level": "artist",
@@ -391,76 +402,116 @@
                 "value": "Trending"
               },
               {
-                "key": "pop-charts",
-                "label": "Pop",
-                "level": "album",
-                "sort": "rating",
-                "direction": "desc",
-                "facet": "genres",
-                "value": "Pop"
+                "key": "pop-playlists",
+                "label": "Pop playlists",
+                "level": "playlist",
+                "sort": "index",
+                "direction": "asc",
+                "filters": { "genres": ["Pop"], "curation": ["Genre Playlist"] }
               },
               {
-                "key": "rock-charts",
-                "label": "Rock",
-                "level": "album",
-                "sort": "rating",
-                "direction": "desc",
-                "facet": "genres",
-                "value": "Rock"
+                "key": "hip-hop-playlists",
+                "label": "Hip-Hop playlists",
+                "level": "playlist",
+                "sort": "index",
+                "direction": "asc",
+                "filters": { "genres": ["Hip-Hop"], "curation": ["Genre Playlist"] }
               },
               {
-                "key": "metal-charts",
-                "label": "Metal",
-                "level": "album",
-                "sort": "rating",
-                "direction": "desc",
-                "facet": "genres",
-                "value": "Metal"
+                "key": "rock-playlists",
+                "label": "Rock playlists",
+                "level": "playlist",
+                "sort": "index",
+                "direction": "asc",
+                "filters": { "genres": ["Rock"], "curation": ["Genre Playlist"] }
               },
               {
-                "key": "hip-hop-charts",
-                "label": "Hip-Hop",
-                "level": "album",
-                "sort": "rating",
-                "direction": "desc",
-                "facet": "genres",
-                "value": "Hip-Hop"
+                "key": "dance-playlists",
+                "label": "Dance playlists",
+                "level": "playlist",
+                "sort": "index",
+                "direction": "asc",
+                "filters": { "genres": ["Dance"], "curation": ["Genre Playlist"] }
               },
               {
-                "key": "electronic-charts",
-                "label": "Electronic",
-                "level": "album",
-                "sort": "rating",
-                "direction": "desc",
-                "facet": "genres",
-                "value": "Electronic"
+                "key": "rnb-playlists",
+                "label": "R&B playlists",
+                "level": "playlist",
+                "sort": "index",
+                "direction": "asc",
+                "filters": { "genres": ["R&B"], "curation": ["Genre Playlist"] }
               },
               {
-                "key": "indie-alternative",
-                "label": "Indie & alternative",
-                "level": "album",
-                "sort": "rating",
-                "direction": "desc",
-                "facet": "genres",
-                "value": "Indie & Alternative"
+                "key": "alternative-playlists",
+                "label": "Alternative playlists",
+                "level": "playlist",
+                "sort": "index",
+                "direction": "asc",
+                "filters": { "genres": ["Alternative"], "curation": ["Genre Playlist"] }
               },
               {
-                "key": "rnb-soul",
-                "label": "R&B & soul",
-                "level": "album",
-                "sort": "rating",
-                "direction": "desc",
-                "facet": "genres",
-                "value": "R&B & Soul"
+                "key": "electronic-playlists",
+                "label": "Electronic playlists",
+                "level": "playlist",
+                "sort": "index",
+                "direction": "asc",
+                "filters": { "genres": ["Electronic"], "curation": ["Genre Playlist"] }
               },
               {
-                "key": "jazz-charts",
-                "label": "Jazz",
-                "level": "album",
-                "sort": "rating",
-                "direction": "desc",
-                "facet": "genres",
-                "value": "Jazz"
+                "key": "metal-playlists",
+                "label": "Metal playlists",
+                "level": "playlist",
+                "sort": "index",
+                "direction": "asc",
+                "filters": { "genres": ["Metal"], "curation": ["Genre Playlist"] }
+              },
+              {
+                "key": "jazz-playlists",
+                "label": "Jazz playlists",
+                "level": "playlist",
+                "sort": "index",
+                "direction": "asc",
+                "filters": { "genres": ["Jazz"], "curation": ["Genre Playlist"] }
+              },
+              {
+                "key": "latin-playlists",
+                "label": "Latin playlists",
+                "level": "playlist",
+                "sort": "index",
+                "direction": "asc",
+                "filters": { "genres": ["Latin"], "curation": ["Genre Playlist"] }
+              },
+              {
+                "key": "soul-funk-playlists",
+                "label": "Soul & Funk playlists",
+                "level": "playlist",
+                "sort": "index",
+                "direction": "asc",
+                "filters": { "genres": ["Soul & Funk"], "curation": ["Genre Playlist"] }
+              },
+              {
+                "key": "classical-playlists",
+                "label": "Classical playlists",
+                "level": "playlist",
+                "sort": "index",
+                "direction": "asc",
+                "filters": { "genres": ["Classical"], "curation": ["Genre Playlist"] }
+              },
+              {
+                "key": "folk-playlists",
+                "label": "Country & Folk playlists",
+                "level": "playlist",
+                "sort": "index",
+                "direction": "asc",
+                "filters": { "genres": ["Country & Folk"], "curation": ["Genre Playlist"] }
+              },
+              {
+                "key": "reggae-playlists",
+                "label": "Reggae playlists",
+                "level": "playlist",
+                "sort": "index",
+                "direction": "asc",
+                "filters": { "genres": ["Reggae"], "curation": ["Genre Playlist"] }
               },
               {
                 "key": "classic-albums",
@@ -755,7 +806,7 @@
           },
           "sync": {
             "mode": "pull",
-            "refresh": "6h"
+            "refresh": "15m"
           },
           "match": {
             "thresholdDefault": 0.72
