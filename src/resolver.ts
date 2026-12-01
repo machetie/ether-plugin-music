@@ -720,6 +720,8 @@ interface ResolveStage {
   album: CanonicalAlbum;
   /** The track whose play started this search: a release counts as found when it serves it. */
   wantedId?: string;
+  /** Title of the wanted track, for a track whose id the album's list does not carry. */
+  wantedTitle?: string;
   /** Candidates an earlier search for this album already listed (left out of the shortlist). */
   skipRefs?: string[];
   /** Searches already continued for tracks the cached releases did not serve. */
@@ -3029,7 +3031,22 @@ export class AlbumResolver {
     if (known && upgradeMode && this.env.now() - this.callAt >= UPGRADE_STEP_BUDGET_MS) {
       return this.offerSources(item, known.sources, known.releases, known.again, albumId, excluded);
     }
-    const step = this.stepResolveAlbum(albumId, item, excluded, known ? UPGRADE_STEP_BUDGET_MS : RESOLVE_STEP_BUDGET_MS, true, undefined, upgradeMode);
+    const runStep = () => this.stepResolveAlbum(albumId, item, excluded, known ? UPGRADE_STEP_BUDGET_MS : RESOLVE_STEP_BUDGET_MS, true, undefined, upgradeMode);
+    this.songFirstArmed = cold && !known;
+    let step: ReturnType<typeof runStep>;
+    try {
+      step = runStep();
+      if (step.songFirst) {
+        // A track the album does not list: its song query's candidates are probed first. Only when that
+        // yields nothing playable (and no longer pending) does the album's own search run.
+        const r = this.missOnAlbum(item, excluded, albumId, INCOMPLETE_EMPTY_TTL_SEC, false);
+        if (r.pending || r.sources.length > 0) return r;
+        this.songFirstArmed = false;
+        step = runStep();
+      }
+    } finally {
+      this.songFirstArmed = false;
+    }
     if (!step.done) {
       if (known) this.persistUpgradeProgress(albumId);
       if (known) return this.offerSources(item, known.sources, known.releases, known.again, albumId, excluded);
@@ -4153,7 +4170,7 @@ export class AlbumResolver {
     trackQuery?: string,
     /** A press that answers a known copy and looks for a better one meanwhile: at most one host operation (the search, or one probe). */
     upgradePress = false
-  ): { done: boolean; verifiedCount: number; retryInMs?: number; inconclusive?: boolean; unsettled?: boolean; deferred?: boolean } {
+  ): { done: boolean; verifiedCount: number; retryInMs?: number; inconclusive?: boolean; unsettled?: boolean; deferred?: boolean; songFirst?: boolean } {
     const startMs = this.env.now();
     const excludedSig = excludedSigOf(excluded);
     let stage = this.cache.get<ResolveStage>(this.stageKeyOf(albumId));
@@ -4165,7 +4182,10 @@ export class AlbumResolver {
       this.cache.delete(this.stageKeyOf(albumId));
       stage = null;
     }
-    if (stage) stage.wantedId = item.id;
+    if (stage) {
+      stage.wantedId = item.id;
+      stage.wantedTitle = item.title;
+    }
 
     if (!stage) {
       // Self-heal legacy KV bloat from <=0.2.4 installs before persisting stage/release entries.
@@ -4192,6 +4212,15 @@ export class AlbumResolver {
       if (!album) {
         this.env.log("warn", `resolve-album: could not load metadata for ${albumId}`);
         return { done: true, verifiedCount: 0 };
+      }
+      // The played track is not in the album's list: no album copy can ever be judged to serve it, so the song's
+      // own query goes first (the caller runs it and comes back with songFirstArmed off if it found nothing).
+      if (
+        this.songFirstArmed && !trackQuery && !upgradePress && item.title &&
+        album.tracks.length > 0 && !album.tracks.some((t) => t.id === item.id)
+      ) {
+        this.env.log("debug", `resolve-album: ${item.id} is not on ${album.id}'s track list; the song query goes before the album's copies`);
+        return { done: false, verifiedCount: 0, songFirst: true };
       }
 
       // A search that goes on for another track of an album already listed starts from what the
@@ -4260,6 +4289,7 @@ export class AlbumResolver {
       stage = {
         album,
         wantedId: item.id,
+        wantedTitle: item.title,
         skipRefs,
         resumes: trackQuery ? (priorRec?.resumes || 0) : earlier ? (earlier.resumes || 0) + 1 : 0,
         ...(trackQuery ? { trackPhase: true, priorExhausted: Boolean(priorRec?.exhausted) } : {}),
@@ -4564,6 +4594,8 @@ export class AlbumResolver {
 
   /** Set by loadAlbumForResolve when the provider failed to answer (as opposed to "no such album"). */
   private albumLoadFailed = false;
+  /** Set by resolveAlbumItem around its album step: a track missing from the album's list may go to the song phase first. */
+  private songFirstArmed = false;
 
   private loadAlbumForResolve(albumId: string, item: KindItem): CanonicalAlbum | null {
     this.albumLoadFailed = false;
@@ -5004,6 +5036,17 @@ export class AlbumResolver {
         if (folderHit || (discRe && discRe.test(r.cand.title || ""))) r.score += 40;
       }
     }
+    if (trackQuery && !wantedTrack && songTitle) {
+      // The track is not on the album's list, so an album edition cannot be judged to hold it: the releases
+      // whose name carries the song (a single, the song's own folder) are probed before the album-like names.
+      const songWords = normalizeTitleKey(coreTrackTitle(songTitle)).split(" ").filter((w) => w.length >= 2);
+      if (songWords.length >= 2) {
+        for (const r of preRanked) {
+          const key = ` ${normalizeTitleKey(r.cand.title || "")} `;
+          if (songWords.every((w) => key.includes(` ${w} `))) r.score += 100;
+        }
+      }
+    }
     preRanked.sort((a, b) => b.score - a.score);
     // Guarantee cached Debrid candidates are probed first (up to 6) before Usenet NZB fetches,
     // and deduplicate Usenet candidates by normalized release title so 4 identical scene RAR reposts
@@ -5234,6 +5277,13 @@ export class AlbumResolver {
     const matchAt = this.env.now();
     const rawMatch = listed.match ?? this.matchRelease(album, cand.title || "", files);
     let match = rawMatch;
+    if (stage.wantedId && stage.wantedTitle && !match.tracks[stage.wantedId] && !album.tracks.some((t) => t.id === stage.wantedId)) {
+      // The played track's id is not on the album's list: the file that holds the song by its title is the one
+      // the album lists under that title (a relinked copy of the same song).
+      const want = normalizeText(coreTrackTitle(stage.wantedTitle));
+      const twin = want ? album.tracks.find((t) => match.tracks[t.id] && normalizeText(coreTrackTitle(t.title)) === want) : undefined;
+      if (twin) match = { ...match, tracks: { ...match.tracks, [stage.wantedId]: match.tracks[twin.id] } };
+    }
     this.env.log(
       "debug",
       `resolve-album: probe ${album.id} "${(cand.title || "").slice(0, 60)}" files=${files.length} listed in ${listedMs}ms matched in ${this.env.now() - matchAt}ms at=${this.env.now() - startMs}ms`
