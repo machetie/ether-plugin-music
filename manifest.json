@@ -73,6 +73,34 @@
           ],
           "default": "uhd_preferred"
         },
+        "resolverBudget": {
+          "type": "string",
+          "title": "Play call budget",
+          "description": "How much of a play's /resolve call the plugin may use. Deadline uses the host's real call deadline; Legacy keeps the old 5-second limits.",
+          "kind": "select",
+          "options": [
+            { "value": "deadline", "label": "From the host deadline" },
+            { "value": "legacy", "label": "Legacy (5 s limits)" }
+          ],
+          "enum": ["deadline", "legacy"],
+          "default": "deadline"
+        },
+        "resolverProbesPerCall": {
+          "type": "integer",
+          "title": "File listings per play call",
+          "description": "How many file listings one play call may start when the host deadline is 10 s or more (1-4). Ignored in Legacy.",
+          "minimum": 1,
+          "maximum": 4,
+          "default": 2
+        },
+        "resolverProbeWorstMs": {
+          "type": "integer",
+          "title": "Worst-case file listing time (ms)",
+          "description": "A listing starts only if this many ms still fit before the call's budget ends.",
+          "minimum": 500,
+          "maximum": 12000,
+          "default": 5000
+        },
         "concertNewznabCategories": {
           "type": "string",
           "title": "Concert video indexer categories",

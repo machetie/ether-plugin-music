@@ -9,7 +9,7 @@ import type {
   SourceQuery,
   VerifiedAlbumRelease,
 } from "./types.ts";
-import { KVCache, isHostFaultOrAbort } from "./kv.ts";
+import { KVCache, isHostFaultOrAbort, parseDeadlineMs, readSettings } from "./kv.ts";
 import { DeezerClient } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
 import { MusicCatalog } from "./catalog.ts";
@@ -44,6 +44,7 @@ import {
   searchIncomplete,
   searchMemoKey,
   setMaxBlockingOpsPerCall,
+  callBudgetFor,
 } from "./resolver.ts";
 
 // The fake host here has no latency, so most tests here check WHAT is accepted, not how a play is split into
@@ -5202,6 +5203,10 @@ function coldStartHost(opts: {
   slskListMs?: number;
   /** Extra time a search of this query blocks (a slow indexer). */
   searchMs?: (query: string) => number;
+  /** What the host's runtime.limits() returns as the call deadline (a Go duration string); none: the host has no runtime.limits. */
+  deadline?: string;
+  /** Plugin settings on top of the defaults (resolverBudget, resolverProbesPerCall, resolverProbeWorstMs). */
+  settings?: Record<string, unknown>;
 }) {
   const album = albumOf("al-7001", "ADÉLA", "PRIMA", 2024, ["Nicole Kidman", ...trackTitles("Prima Song", 10, 2)], {}, 200);
   const usenet: SourceCandidate = { title: "ADELA - PRIMA (2024) [FLAC]", indexer: "NZBgeek", nzbUrl: "https://nzb.test/prima", size: 300_000_000 };
@@ -5261,7 +5266,8 @@ function coldStartHost(opts: {
   };
   const cache = new KVCache(env);
   cache.set(`album_v2:${album.id}`, album, 600_000);
-  const settings = review3Settings();
+  const settings = { ...review3Settings(), ...(opts.settings || {}) };
+  if (opts.deadline) env.runtime = { limits: () => ({ deadline: opts.deadline }) };
   const make = (bulk = true) => {
     const c = new KVCache(env);
     (c as unknown as { setBulkEviction?: (b: boolean) => void }).setBulkEviction?.(bulk);
@@ -5325,7 +5331,7 @@ coldTest("cold start T1: a track found only by its song query on a source that a
   assert.ok(songSends.slice(1).every((s) => (s.timeoutMs ?? 0) <= 500), JSON.stringify(songSends));
   for (let i = 1; i < songSends.length; i++) assert.ok(songSends[i].at - songSends[i - 1].at >= 700, JSON.stringify(songSends));
   assert.ok(h.logs.some((l) => /^debug resolve: tr-\d+ kick-off song query "ADELA Nicole Kidman"/.test(l)), h.logs.join("\n"));
-  assert.ok(h.logs.some((l) => new RegExp(`^info resolve: ${h.item.id} served after \\d+ms via song-query path=(cold|cache) calls=\\d+ call=\\d+ search=\\d+\\/\\d+ probe=\\d+\\/\\d+ fetch=\\d+ pending=\\d+$`).test(l)), h.logs.join("\n"));
+  assert.ok(h.logs.some((l) => new RegExp(`^info resolve: ${h.item.id} served after \\d+ms via song-query path=(cold|cache) calls=\\d+ call=\\d+ search=\\d+\\/\\d+ probe=\\d+\\/\\d+ fetch=\\d+ pending=\\d+ budget=\\d+\\/\\d+$`).test(l)), h.logs.join("\n"));
   assert.equal(r.last.res.sources[0].release?.candidate?.pluginRelease?.id, "nk");
 });
 
@@ -5350,7 +5356,7 @@ coldTest("cold start T2: a track only on another release of its recording is ser
   const recSend = h.sends.find((s) => normalizeText(s.query) === recQuery);
   assert.ok(recSend && recSend.at <= 3000, `the other release's first query was sent at ${recSend?.at} ms`);
   for (const c of r.calls) assert.ok(c.ops <= 2, `a call at ${c.at} started ${c.ops} blocking operations`);
-  assert.ok(h.logs.some((l) => new RegExp(`^info resolve: ${h.item.id} served after \\d+ms via other-release path=(cold|cache) calls=\\d+ call=\\d+ search=\\d+\\/\\d+ probe=\\d+\\/\\d+ fetch=\\d+ pending=\\d+$`).test(l)), h.logs.join("\n"));
+  assert.ok(h.logs.some((l) => new RegExp(`^info resolve: ${h.item.id} served after \\d+ms via other-release path=(cold|cache) calls=\\d+ call=\\d+ search=\\d+\\/\\d+ probe=\\d+\\/\\d+ fetch=\\d+ pending=\\d+ budget=\\d+\\/\\d+$`).test(l)), h.logs.join("\n"));
 });
 
 coldTest("cold start T3: nothing anywhere: every query completes empty, the plugin answers empty within 18 s and sends at most 24 distinct searches", () => {
@@ -5412,7 +5418,7 @@ coldTest("cold start T4b: a play still pending at 15 s logs one 'still pending' 
   assert.equal(h.logs.filter((l) => /still pending after/.test(l)).length, 0, h.logs.join("\n"));
   const gave = h.logs.filter((l) => /gave up after/.test(l));
   assert.equal(gave.length, 1, `${pend} pending calls\n${h.logs.join("\n")}`);
-  assert.match(gave[0], new RegExp(`^info resolve: ${h.item.id} gave up after \\d+ms via \\S+ path=cold calls=${r.calls.length} call=\\d+ search=\\d+/\\d+ probe=\\d+/\\d+ fetch=\\d+ pending=\\d+$`));
+  assert.match(gave[0], new RegExp(`^info resolve: ${h.item.id} gave up after \\d+ms via \\S+ path=cold calls=${r.calls.length} call=\\d+ search=\\d+/\\d+ probe=\\d+/\\d+ fetch=\\d+ pending=\\d+ budget=\\d+\\/\\d+$`));
 });
 
 coldTest("cold start T4d: the first pending answer of a play 15 s old logs 'still pending' once, further pending calls log nothing", () => {
@@ -5429,7 +5435,7 @@ coldTest("cold start T4d: the first pending answer of a play 15 s old logs 'stil
   const lines = h.logs.filter((l) => /still pending after/.test(l));
   assert.ok(out.filter((x) => x.pending).length >= 3, JSON.stringify(out));
   assert.equal(lines.length, 1, h.logs.join("\n"));
-  assert.match(lines[0], new RegExp(`^info resolve: ${first} still pending after \\d+ms via \\S+ path=cold calls=\\d+ call=\\d+ search=\\d+/\\d+ probe=\\d+/\\d+ fetch=\\d+ pending=\\d+$`));
+  assert.match(lines[0], new RegExp(`^info resolve: ${first} still pending after \\d+ms via \\S+ path=cold calls=\\d+ call=\\d+ search=\\d+/\\d+ probe=\\d+/\\d+ fetch=\\d+ pending=\\d+ budget=\\d+\\/\\d+$`));
   assert.ok(Number(/after (\d+)ms/.exec(lines[0])![1]) >= 15_000, lines[0]);
 });
 
@@ -5458,6 +5464,72 @@ coldTest("cold start T4c: a cold play with a search and two probes over several 
   assert.ok(Number(m![5]) >= 2, lines[0]);
   assert.ok(Number(m![6]) >= 1400, `700 ms listings: ${lines[0]}`);
   assert.ok(Number(m![8]) > 0, `time between calls: ${lines[0]}`);
+});
+
+/** Three usenet copies that all list as the wrong release: each one is a file listing (a long operation). */
+function threeCopiesHost(opts: { deadline?: string; settings?: Record<string, unknown> }) {
+  const copies: SourceCandidate[] = [1, 2, 3].map((n) => ({ title: `ADELA - PRIMA (2024) copy ${n} [FLAC]`, indexer: "NZBgeek", nzbUrl: `https://nzb.test/prima-${n}`, size: 300_000_000 + n }));
+  return coldStartHost({
+    isrc: false,
+    listMs: 700,
+    deadline: opts.deadline,
+    settings: opts.settings,
+    answer: (query) => (query === albumQueryOf ? { candidates: copies } : { candidates: [] }),
+  });
+}
+const listingsPerCall = (r: { calls: Array<{ seq: string[] }> }): number[] => r.calls.map((c) => c.seq.filter((k) => k === "release_files").length);
+
+coldTest("budget B1: with a 12 s call deadline and resolverProbesPerCall=3, three file listings run in one call, and the line shows budget=9000/3", () => {
+  const h = threeCopiesHost({ deadline: "12s", settings: { resolverProbesPerCall: 3 } });
+  const r = h.play();
+  const per = listingsPerCall(r);
+  assert.equal(Math.max(...per), 3, `listings per call ${per.join(",")}`);
+  assert.equal(per.reduce((a, b) => a + b, 0), 3, per.join(","));
+  for (const c of r.calls) assert.ok(c.tookMs < 9000, `a call blocked ${c.tookMs} ms`);
+  const line = h.logs.find((l) => /(gave up|served) after/.test(l));
+  assert.match(line || "", / budget=9000\/3$/, h.logs.join("\n"));
+});
+
+coldTest("budget B2: with a 12 s call deadline and the default setting, two file listings run in one call (at most)", () => {
+  const h = threeCopiesHost({ deadline: "12s" });
+  const r = h.play();
+  const per = listingsPerCall(r);
+  assert.equal(Math.max(...per), 2, `listings per call ${per.join(",")}`);
+  assert.ok(h.logs.some((l) => / budget=9000\/2$/.test(l)), h.logs.join("\n"));
+});
+
+coldTest("budget B3: without runtime.limits (old host, test fake) a call starts one file listing, as before", () => {
+  const h = threeCopiesHost({});
+  const r = h.play();
+  const per = listingsPerCall(r);
+  assert.equal(Math.max(...per), 1, `listings per call ${per.join(",")}`);
+  assert.ok(h.logs.some((l) => / budget=4300\/1$/.test(l)), h.logs.join("\n"));
+});
+
+coldTest("budget B4: resolverBudget=legacy with a 12 s deadline keeps one file listing per call; a deadline under 10 s too", () => {
+  const legacy = threeCopiesHost({ deadline: "12s", settings: { resolverBudget: "legacy", resolverProbesPerCall: 4 } });
+  assert.equal(Math.max(...listingsPerCall(legacy.play())), 1);
+  assert.ok(legacy.logs.some((l) => / budget=4300\/1$/.test(l)), legacy.logs.join("\n"));
+  const short = threeCopiesHost({ deadline: "5s", settings: { resolverProbesPerCall: 4 } });
+  assert.equal(Math.max(...listingsPerCall(short.play())), 1);
+});
+
+test("budget B5: callBudgetFor, parseDeadlineMs and the settings", () => {
+  assert.deepEqual(callBudgetFor(12_000, 2), { hardMs: 9000, total: 3, long: 2, cutoffMs: 5000 });
+  assert.deepEqual(callBudgetFor(12_000, 9), { hardMs: 9000, total: 5, long: 4, cutoffMs: 5000 });
+  assert.deepEqual(callBudgetFor(9_999, 3), { hardMs: 4300, total: 2, long: 1, cutoffMs: 1500 });
+  assert.equal(parseDeadlineMs("12s"), 12_000);
+  assert.equal(parseDeadlineMs("1m0s"), 60_000);
+  assert.equal(parseDeadlineMs("500ms"), 500);
+  assert.equal(parseDeadlineMs("12.5s"), 12_500);
+  assert.equal(parseDeadlineMs(12_000), 12_000);
+  assert.equal(parseDeadlineMs("soon"), null);
+  assert.equal(parseDeadlineMs(undefined), null);
+  const env = makeFakeHost().env;
+  const d = readSettings(env, { qualityPreference: "flac_preferred" });
+  assert.deepEqual([d.resolverBudget, d.resolverProbesPerCall, d.resolverProbeWorstMs], ["deadline", 2, 5000]);
+  const c = readSettings(env, { resolverBudget: "legacy", resolverProbesPerCall: 9, resolverProbeWorstMs: 100 });
+  assert.deepEqual([c.resolverBudget, c.resolverProbesPerCall, c.resolverProbeWorstMs], ["legacy", 4, 500]);
 });
 
 coldTest("cold start T5: two overlapping resolve calls for the same track do not send the same query twice", () => {

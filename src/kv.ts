@@ -115,11 +115,26 @@ export function defaultHostEnv(): HostEnv {
     sources: {
       resolve: (q) => g.sources.resolve(q) || { candidates: [] },
     },
+    // The call's effective limits (deadline); absent on hosts without runtime.limits.
+    ...(typeof g.runtime?.limits === "function" ? { runtime: { limits: () => g.runtime.limits() || {} } } : {}),
     // What the host stores for this plugin, read back by external id (src/host-holds.ts).
     ...(typeof g.kinds?.items === "function"
       ? { kinds: { items: (kind: string, cursor: string, limit: number) => g.kinds.items(kind, cursor, limit) } }
       : {}),
   };
+}
+
+/** The ms of a host deadline: a number of ms, or a Go duration string ("12s", "1m0s", "500ms", "1.5s"); null when unreadable. */
+export function parseDeadlineMs(v: unknown): number | null {
+  if (typeof v === "number") return Number.isFinite(v) && v > 0 ? v : null;
+  if (typeof v !== "string" || !v.trim()) return null;
+  const re = /(\d+(?:\.\d+)?)(ms|us|µs|ns|h|m|s)/g;
+  const unit: Record<string, number> = { h: 3_600_000, m: 60_000, s: 1000, ms: 1, us: 0.001, "µs": 0.001, ns: 0.000001 };
+  let total = 0;
+  let used = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(v.trim()))) { total += Number(m[1]) * unit[m[2]]; used += m[0].length; }
+  return used === v.trim().length && total > 0 ? Math.round(total) : null;
 }
 
 export function readSettings(env: HostEnv, reqSettings?: Record<string, unknown>): PluginSettings {
@@ -141,7 +156,15 @@ export function readSettings(env: HostEnv, reqSettings?: Record<string, unknown>
     "2000,2040,2045,3020,5000";
   const enrichMusicBrainz = base?.enrichMusicBrainz !== false;
   const chartCountries = typeof base?.chartCountries === "string" ? base.chartCountries : DEFAULT_CHART_COUNTRIES;
+  const resolverBudget = base?.resolverBudget === "legacy" ? "legacy" : "deadline";
+  const probesRaw = Math.round(Number(base?.resolverProbesPerCall));
+  const resolverProbesPerCall = Number.isFinite(probesRaw) ? Math.min(4, Math.max(1, probesRaw)) : 2;
+  const worstRaw = Math.round(Number(base?.resolverProbeWorstMs));
+  const resolverProbeWorstMs = Number.isFinite(worstRaw) && worstRaw > 0 ? Math.min(12_000, Math.max(500, worstRaw)) : 5000;
   return {
+    resolverBudget,
+    resolverProbesPerCall,
+    resolverProbeWorstMs,
     qualityPreference,
     newznabCategories: cats,
     videoQualityPreference,

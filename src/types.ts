@@ -258,6 +258,9 @@ export interface HostEnv {
   settings: {
     get: () => Record<string, unknown>;
   };
+  /** The effective limits of the current host call (ether.runtime.limits). `deadline` is a Go duration string such as "12s"
+   * (a number is read as ms). Absent in older hosts and test fakes: the resolver then assumes a 5 s call. */
+  runtime?: { limits: () => { deadline?: number | string; unitBudget?: number } };
   /** Read-back of this plugin's own stored items (host service kinds.items, capability catalog_provider). Absent in
    * older test fakes; the code that needs it then sends nothing (src/host-holds.ts). */
   kinds?: {
@@ -290,6 +293,12 @@ export interface PluginSettings {
   enrichMusicBrainz: boolean;
   /** Country charts to offer: names or ISO codes, "all" or "none". */
   chartCountries: string;
+  /** /resolve call budget: "deadline" (default) derives it from the host's call deadline, "legacy" keeps the 5 s-era numbers. */
+  resolverBudget?: "deadline" | "legacy";
+  /** Long operations (file listings, fetches) one /resolve call may start when the deadline allows (1-4, default 2). */
+  resolverProbesPerCall?: number;
+  /** Worst-case ms assumed for one file listing when deciding whether it still fits in the call (default 5000). */
+  resolverProbeWorstMs?: number;
 }
 
 export interface CanonicalTrack {

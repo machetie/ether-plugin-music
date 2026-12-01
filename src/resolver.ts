@@ -21,7 +21,7 @@ import type {
   VerifiedConcertRelease,
   VideoQualityPreference,
 } from "./types.ts";
-import { KVCache, HOUR_MS, rethrowHostFault } from "./kv.ts";
+import { KVCache, HOUR_MS, parseDeadlineMs, rethrowHostFault } from "./kv.ts";
 import { KV_KEYS } from "./kvkeys.ts";
 import { MusicCatalog, parseNumericId, albumExternalId, recordingOf } from "./catalog.ts";
 import type { MBRecordingRelease } from "./musicbrainz.ts";
@@ -100,7 +100,7 @@ const MAX_INCONCLUSIVE_SEARCHES_LEGACY = 8;
  * listing, a usenet_check) starts unless its worst case ends before this many ms from the start
  * of the call: the host kills a call at 5 s.
  */
-const CALL_HARD_BUDGET_MS = 4300;
+const CALL_HARD_BUDGET_MS = 4300; // the legacy budget (host deadline unknown or under 10 s, or resolverBudget=legacy)
 const MB_LOOKUP_WORST_MS = 3500;
 const NZB_LISTING_WORST_MS = 3000;
 const USENET_CHECK_WORST_MS = 3000;
@@ -121,6 +121,23 @@ const DEBRID_CHECK_WORST_MS = 3000;
 const MAX_BLOCKING_OPS_PER_CALL = 2;
 const MAX_LONG_OPS_PER_CALL = 1;
 const LONG_OP_CUTOFF_MS = 1500;
+/**
+ * The limits of one play call. The numbers above assume a 5 s kill. With the host's real /resolve deadline
+ * (12 s since v0.3.25) of 10 s or more: hard budget = deadline - 3 s, `probes` long operations (the setting
+ * resolverProbesPerCall) plus one short, and no long operation once deadline - 7 s of blocking time is used.
+ * Without a deadline (old host, test fake) or with resolverBudget=legacy: today's numbers.
+ */
+const DEADLINE_MARGIN_MS = 3000;
+const DEADLINE_CUTOFF_MARGIN_MS = 7000;
+const MIN_DEADLINE_BUDGET_MS = 10_000;
+const DEFAULT_CALL_DEADLINE_MS = 5000;
+export function callBudgetFor(deadlineMs: number, probes: number): { hardMs: number; total: number; long: number; cutoffMs: number } {
+  if (deadlineMs >= MIN_DEADLINE_BUDGET_MS) {
+    const long = Math.min(4, Math.max(1, Math.round(probes) || 2));
+    return { hardMs: deadlineMs - DEADLINE_MARGIN_MS, total: long + 1, long, cutoffMs: deadlineMs - DEADLINE_CUTOFF_MARGIN_MS };
+  }
+  return { hardMs: CALL_HARD_BUDGET_MS, total: MAX_BLOCKING_OPS_PER_CALL, long: MAX_LONG_OPS_PER_CALL, cutoffMs: LONG_OP_CUTOFF_MS };
+}
 /** The first album search of a play waits this long at most: Usenet indexers answer in under 1 s, the rest is read again later. */
 const FAST_SEARCH_WAIT_MS = 900;
 /**
@@ -2641,6 +2658,11 @@ export class AlbumResolver {
   private longOps = 0;
   /** A metadata or MusicBrainz fetch (3.5-4 s real) has started in this call: nothing blocking starts after it. */
   private heavyStarted = false;
+  /** This call's limits (see callBudgetFor), set where callAt is. */
+  private budget = { hardMs: CALL_HARD_BUDGET_MS, total: MAX_BLOCKING_OPS_PER_CALL, long: MAX_LONG_OPS_PER_CALL, cutoffMs: LONG_OP_CUTOFF_MS };
+  private probeWorstMs = 5000;
+  /** True when this call's budget comes from a host deadline of 10 s or more (and resolverBudget is not legacy). */
+  private deadlineMode = false;
   private blockingMs = 0;
   /** This call's blocking time by kind (added to the play record in finishCall) and the kind of the operation in flight. */
   private callStats = { sN: 0, sMs: 0, pN: 0, pMs: 0, fMs: 0 };
@@ -2729,7 +2751,38 @@ export class AlbumResolver {
 
   /** Whether a blocking step of at most `worstMs` would not end before the call's hard budget (play calls only). */
   private tooLateFor(worstMs: number): boolean {
-    return this.fast && this.env.now() - this.callAt + worstMs > CALL_HARD_BUDGET_MS;
+    return this.fast && this.env.now() - this.callAt + worstMs > this.limits().hardMs;
+  }
+
+  /**
+   * The numbers {hardMs, total, long, cutoffMs} canStart and tooLateFor use. A test that set its own ceiling
+   * (setMaxBlockingOpsPerCall) keeps it; otherwise they come from this call's budget.
+   */
+  private limits(): { hardMs: number; total: number; long: number; cutoffMs: number } {
+    const b = this.budget;
+    const real = blockingLimits.total === MAX_BLOCKING_OPS_PER_CALL && !blockingLimits.afterFetch;
+    if (real) return b;
+    return { hardMs: b.hardMs, total: blockingLimits.total, long: blockingLimits.long, cutoffMs: blockingLimits.cutoffMs };
+  }
+
+  /** Reads the call's deadline and settings into this.budget; today's limits when no deadline is known. */
+  private setCallBudget(): void {
+    const s = this.settings;
+    this.probeWorstMs = s.resolverProbeWorstMs ?? 5000;
+    let deadlineMs = DEFAULT_CALL_DEADLINE_MS;
+    if (s.resolverBudget !== "legacy" && typeof this.env.runtime?.limits === "function") {
+      try {
+        deadlineMs = parseDeadlineMs(this.env.runtime.limits()?.deadline) ?? DEFAULT_CALL_DEADLINE_MS;
+      } catch { /* a host without runtime.limits: today's limits */ }
+    }
+    this.budget = callBudgetFor(deadlineMs, s.resolverProbesPerCall ?? 2);
+    // A file listing takes 2-7 s on the live server: with the deadline-based budget it is assumed to take resolverProbeWorstMs.
+    this.deadlineMode = deadlineMs >= MIN_DEADLINE_BUDGET_MS;
+  }
+
+  /** Worst case assumed for one file listing: resolverProbeWorstMs with a deadline-based budget, else the fixed constant. */
+  private listingWorstMs(fixedMs: number): number {
+    return this.deadlineMode ? this.probeWorstMs : fixedMs;
   }
 
   /**
@@ -2741,8 +2794,9 @@ export class AlbumResolver {
     if (!this.fast) return true;
     // A metadata or MusicBrainz fetch can take 3.5-4 s real whatever the clock says: nothing else blocking starts after one.
     if (this.heavyStarted && !blockingLimits.afterFetch) return false;
-    if (this.blockingOps >= blockingLimits.total) return false;
-    if (kind === "long" && (this.longOps >= blockingLimits.long || this.blockingMs >= blockingLimits.cutoffMs)) return false;
+    const lim = this.limits();
+    if (this.blockingOps >= lim.total) return false;
+    if (kind === "long" && (this.longOps >= lim.long || this.blockingMs >= lim.cutoffMs)) return false;
     return !this.tooLateFor(worstMs);
   }
 
@@ -2919,6 +2973,7 @@ export class AlbumResolver {
     this.holdSources = false;
     this.playDirty = false;
     this.callAt = this.env.now();
+    this.setCallBudget();
     if (!item || !item.id) return { sources: [] };
 
     if (item.level === "concert" || item.id.startsWith("co-")) {
@@ -2960,7 +3015,7 @@ export class AlbumResolver {
     const known = this.playStored || play.first < this.callAt;
     if (known) this.playDirty = true;
     const summary = (what: string): void => {
-      this.env.log("info", `resolve: ${itemId} ${what} after ${Math.max(0, endAt - play.first)}ms via ${play.via || "album"} path=${play.path || "cold"} calls=${play.calls} call=${play.cMs} search=${play.sN}/${play.sMs} probe=${play.pN}/${play.pMs} fetch=${play.fMs} pending=${play.wMs || 0}`);
+      this.env.log("info", `resolve: ${itemId} ${what} after ${Math.max(0, endAt - play.first)}ms via ${play.via || "album"} path=${play.path || "cold"} calls=${play.calls} call=${play.cMs} search=${play.sN}/${play.sMs} probe=${play.pN}/${play.pMs} fetch=${play.fMs} pending=${play.wMs || 0} budget=${this.limits().hardMs}/${this.limits().long}`);
     };
     if (res.sources.length > 0) {
       // Said only for a play that had something to wait for (not for an answer from a cached record
@@ -4242,6 +4297,9 @@ export class AlbumResolver {
     upgradePress = false
   ): { done: boolean; verifiedCount: number; retryInMs?: number; inconclusive?: boolean; unsettled?: boolean; deferred?: boolean; songFirst?: boolean } {
     const startMs = this.env.now();
+    // With a deadline-based call budget a play's step is not cut at the 5 s-era marks (the step budget, 900 ms and
+    // 1500 ms before a listing): canStart enforces the call's count, cutoff and hard budget at every listing.
+    const wide = this.fast && this.deadlineMode && budgetMs === RESOLVE_STEP_BUDGET_MS;
     const excludedSig = excludedSigOf(excluded);
     let stage = this.cache.get<ResolveStage>(this.stageKeyOf(albumId));
     if (stage && stage.excludedSig !== excludedSig) {
@@ -4391,7 +4449,7 @@ export class AlbumResolver {
       if (upgradePress && stage.upgrading && searchedNow) return { done: false, verifiedCount: 0 };
       // If search + debrid_check already spent most of the 5s route budget, pause cleanly
       // and probe release_files on the very next 250ms poll with a fresh 5s deadline.
-      if (this.env.now() - startMs >= budgetMs) {
+      if (!wide && this.env.now() - startMs >= budgetMs) {
         return { done: false, verifiedCount: 0 };
       }
     }
@@ -4407,7 +4465,7 @@ export class AlbumResolver {
       // The song's query, the play may answer from it now: what is verified goes out, no further listing.
       if (stage.trackPhase && serving.length > 0 && this.songMayAnswer()) break;
       // Always allow at least 1 probe on a fresh continuation call; stop before blowing budget.
-      if (stage.nextIdx > 0 && this.env.now() - startMs >= budgetMs) {
+      if (!wide && stage.nextIdx > 0 && this.env.now() - startMs >= budgetMs) {
         if (this.enoughServing(stage, serving)) {
           // We already have a verified match — return it immediately rather than waiting!
           break;
@@ -4441,7 +4499,7 @@ export class AlbumResolver {
       // of them used up, or too late in the call for it, the next call continues.
       const listingKept = stage.listed?.ref === candidateRefOf(cand);
       const usenetCand = isUsenetCandidate(cand);
-      if (!listingKept && !this.canStart("long", usenetCand ? NZB_LISTING_WORST_MS : SLOW_LISTING_WORST_MS)) {
+      if (!listingKept && !this.canStart("long", this.listingWorstMs(usenetCand ? NZB_LISTING_WORST_MS : SLOW_LISTING_WORST_MS))) {
         if (this.enoughServing(stage, serving)) break;
         this.cache.set(this.stageKeyOf(albumId), stage, STAGE_CACHE_TTL_MS);
         return { done: false, verifiedCount: 0, unsettled: this.stalledForSong(stage, serving.length) };
@@ -4449,12 +4507,12 @@ export class AlbumResolver {
       // Usenet release_files fetches an NZB over HTTP (1-3s), and unconfirmed Debrid probes
       // (Real-Debrid / AllDebrid / Debrid-Link) may invoke acquireOn (~0.5-1.5s); yield
       // cleanly if we already consumed part of the 5s route budget.
-      if (usenetCand && this.env.now() - startMs >= 900) {
+      if (!wide && usenetCand && this.env.now() - startMs >= 900) {
         if (this.enoughServing(stage, serving)) break;
         this.cache.set(this.stageKeyOf(albumId), stage, STAGE_CACHE_TTL_MS);
         return { done: false, verifiedCount: 0, unsettled: this.stalledForSong(stage, serving.length) };
       }
-      if (!usenetCand && !cand.cached && this.env.now() - startMs >= 1500) {
+      if (!wide && !usenetCand && !cand.cached && this.env.now() - startMs >= 1500) {
         if (this.enoughServing(stage, serving)) break;
         this.cache.set(this.stageKeyOf(albumId), stage, STAGE_CACHE_TTL_MS);
         return { done: false, verifiedCount: 0, unsettled: this.stalledForSong(stage, serving.length) };
