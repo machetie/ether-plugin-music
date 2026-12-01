@@ -6495,3 +6495,94 @@ test("song-first: a track the album lists still resolves via the album, no song 
   assert.ok(/oral/.test(listed[0]), `album copy probed first: ${listed.join(" ")}`);
   assert.ok(!listed.includes("https://nzb.test/cds"), `the single is not probed: ${listed.join(" ")}`);
 });
+
+// Round 2 of song-first: the alias must not pick a different version, the album search must not wait on the song phase,
+// and the single's name boost needs the whole title.
+function aliasFixture(titles: string[], files: string[], wantedTitle: string) {
+  const album = albumOf("al-73323", "Shakira", "Oral Fixation, Vol. 2 (Expanded Edition)", 2005, titles, {}, 218);
+  const item = { ...trackItemFor(album, 0), id: "tr-562487", title: wantedTitle };
+  const cand: SourceCandidate = { title: "Shakira - Oral Fixation Vol. 2 (2005) FLAC", indexer: "NZBgeek", nzbUrl: "https://nzb.test/oral", size: 400_000_000 };
+  const h = harness(album, (q) => {
+    if (q.kind === "indexer_search") return { candidates: [cand] };
+    if (q.kind === "release_files") return { candidates: [{ ...q.candidate!, files: filesOf(files) }] };
+    if (q.kind === "usenet_check") return usenetOk(q.candidate!);
+    return { candidates: [] };
+  });
+  return { h, item };
+}
+
+test("song-first alias: an album with a live and a studio version serves the studio file for the studio title", () => {
+  const titles = ["Don't Bother", "Hips Don't Lie (Live)", "Hips Don't Lie", ...trackTitles("Oral Song", 13)];
+  const files = titles.map((t, i) => `${pad2(i + 1)} - ${t}.flac`);
+  const { h, item } = aliasFixture(titles, files, "Hips Don't Lie");
+  const r = h.play(item);
+  assert.ok(r.sources.length > 0, h.logs.join("\n"));
+  const idx = r.sources[0].release?.fileIndex;
+  assert.equal(idx, 2, `the studio file, not the live one (index ${idx})`);
+});
+
+test("song-first alias: two same-titled tracks leave the unlisted id unaliased", () => {
+  const titles = ["Don't Bother", "Hips Don't Lie", "Hips Don't Lie", ...trackTitles("Oral Song", 13)];
+  const files = titles.map((t, i) => `${pad2(i + 1)} - ${t}.flac`);
+  const { h, item } = aliasFixture(titles, files, "Hips Don't Lie");
+  const r = h.play(item);
+  assert.equal(r.sources.length, 0, "no source for an ambiguous title");
+});
+
+test("song-first alias: only a live version on the album is not aliased to a studio title", () => {
+  const titles = ["Don't Bother", "Hips Don't Lie (Live)", ...trackTitles("Oral Song", 14)];
+  const files = titles.map((t, i) => `${pad2(i + 1)} - ${t}.flac`);
+  const { h, item } = aliasFixture(titles, files, "Hips Don't Lie");
+  assert.equal(h.play(item).sources.length, 0);
+});
+
+test("song-first: a pending song query does not hold the album search back past ALBUM_VERDICT_WAIT_MS", () => {
+  const titles = ["Don't Bother", ...trackTitles("Oral Song", 14), "Hips Don't Lie"];
+  const album = albumOf("al-73323", "Shakira", "Oral Fixation, Vol. 2 (Expanded Edition)", 2005, titles, {}, 218);
+  const item = { ...trackItemFor(album, 15), id: "tr-562487" };
+  let clock = 1_760_000_000_000;
+  let albumSearches = 0;
+  const { env } = makeFakeHost({
+    onResolve: (q) => {
+      if (q.kind === "indexer_search") {
+        if (/hips/i.test(q.query || "")) return { candidates: [], pending: [{ indexerId: "slow", indexer: "Slow" }], indexers: [{ indexerId: "slow", status: "pending" }] };
+        albumSearches++;
+        return { candidates: [] };
+      }
+      return { candidates: [] };
+    },
+  });
+  env.now = () => clock;
+  const cache = new KVCache(env);
+  cache.set(`album_v2:${album.id}`, album, 600_000);
+  const settings = {
+    qualityPreference: "flac_preferred" as const, newznabCategories: "3000,3010,3040", videoQualityPreference: "uhd_preferred" as const,
+    concertNewznabCategories: "2000,2040,2045,3020,5000", curatedSize: "standard" as const, enrichMusicBrainz: false,
+  };
+  const resolver = new AlbumResolver(env, cache, new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings), settings);
+  let ranAt = -1;
+  for (let i = 0; i < 30 && albumSearches === 0; i++) {
+    resolver.resolve({ item });
+    if (albumSearches > 0) ranAt = clock - 1_760_000_000_000;
+    clock += 700;
+  }
+  assert.ok(albumSearches > 0, "the album search ran");
+  assert.ok(ranAt <= 12_000, `the album search ran within 12 s of the first call (${ranAt} ms)`);
+});
+
+test("song-first boost: the song title as a whole phrase, not 'Love Story Again' for 'Love Story'", () => {
+  const titles = ["Fearless", ...trackTitles("Fearless Song", 13), "Love Story"];
+  const album = albumOf("al-9001", "Taylor Swift", "Fearless (Taylor's Version)", 2021, titles, {}, 235);
+  const item = { ...trackItemFor(album, 14), id: "tr-424242" };
+  const again: SourceCandidate = { title: "Taylor.Swift-Love.Story.Again-CDS-FLAC-2009-GRP", indexer: "A", nzbUrl: "https://nzb.test/again", size: 40_000_000 };
+  const single: SourceCandidate = { title: "Taylor.Swift-Love.Story-CDS-FLAC-2008-GRP", indexer: "A", nzbUrl: "https://nzb.test/single", size: 30_000_000 };
+  const listed: string[] = [];
+  const h = harness(album, (q) => {
+    if (q.kind === "indexer_search") return { candidates: /love story/i.test(q.query || "") ? [again, single] : [] };
+    if (q.kind === "release_files") { listed.push(q.candidate!.nzbUrl || ""); return { candidates: [{ ...q.candidate!, files: filesOf(["01 - Love Story.flac"]) }] }; }
+    if (q.kind === "usenet_check") return usenetOk(q.candidate!);
+    return { candidates: [] };
+  });
+  h.play(item);
+  assert.equal(listed[0], "https://nzb.test/single", `the exact title first: ${listed.join(" ")}\n${h.logs.join("\n")}`);
+});
