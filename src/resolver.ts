@@ -321,6 +321,12 @@ export function albumCacheKey(albumId: string): string {
   return `${KV_KEYS.albumRelease}${albumId}`;
 }
 
+const TITLE_VERSION_WORDS_RE = /\b(?:live|remix(?:ed)?|acoustic|demo|edit|instrumental|remaster(?:ed)?|version|mix|session|radio|mono|stereo|unplugged|cover|karaoke|a cappella|acapella)\b/g;
+/** The version words a title carries, sorted (a title without any gives ""). */
+function titleVersionWords(title: string): string {
+  return Array.from(new Set(normalizeText(title).match(TITLE_VERSION_WORDS_RE) || [])).sort().join(",");
+}
+
 /**
  * The releases kept for an album: the best up to MAX_SOURCES_PER_TRACK of those serving the
  * wanted track, then others up to MAX_CACHED_RELEASES while they add a track nothing kept serves
@@ -3032,7 +3038,9 @@ export class AlbumResolver {
       return this.offerSources(item, known.sources, known.releases, known.again, albumId, excluded);
     }
     const runStep = () => this.stepResolveAlbum(albumId, item, excluded, known ? UPGRADE_STEP_BUDGET_MS : RESOLVE_STEP_BUDGET_MS, true, undefined, upgradeMode);
-    this.songFirstArmed = cold && !known;
+    // The song phase goes first only for the first ALBUM_VERDICT_WAIT_MS of the play: a pending or refused song query
+    // must not hold the album's own search back.
+    this.songFirstArmed = cold && !known && this.env.now() - (this.play?.first ?? this.callAt) < ALBUM_VERDICT_WAIT_MS;
     let step: ReturnType<typeof runStep>;
     try {
       step = runStep();
@@ -5039,11 +5047,13 @@ export class AlbumResolver {
     if (trackQuery && !wantedTrack && songTitle) {
       // The track is not on the album's list, so an album edition cannot be judged to hold it: the releases
       // whose name carries the song (a single, the song's own folder) are probed before the album-like names.
-      const songWords = normalizeTitleKey(coreTrackTitle(songTitle)).split(" ").filter((w) => w.length >= 2);
-      if (songWords.length >= 2) {
+      const songKey = normalizeTitleKey(coreTrackTitle(songTitle));
+      if (songKey.split(" ").length >= 2) {
+        // The whole song title as a phrase in the name, not followed by more title words ("Love Story Again").
+        const phraseRe = new RegExp(`(?:^|[\\s\\-_.\\[(])${songKey.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=$|\\s*[-_\\[(]|\\s+(?:feat|ft|featuring|with|cds|cdm|cds|single|flac|mp3|web|\\d{4})\\b)`);
         for (const r of preRanked) {
-          const key = ` ${normalizeTitleKey(r.cand.title || "")} `;
-          if (songWords.every((w) => key.includes(` ${w} `))) r.score += 100;
+          const raw = String(r.cand.title || "").toLowerCase().replace(/['’`´]/g, "").replace(/[._]+/g, " ").replace(/\s+/g, " ");
+          if (phraseRe.test(raw)) r.score += 100;
         }
       }
     }
@@ -5279,10 +5289,19 @@ export class AlbumResolver {
     let match = rawMatch;
     if (stage.wantedId && stage.wantedTitle && !match.tracks[stage.wantedId] && !album.tracks.some((t) => t.id === stage.wantedId)) {
       // The played track's id is not on the album's list: the file that holds the song by its title is the one
-      // the album lists under that title (a relinked copy of the same song).
-      const want = normalizeText(coreTrackTitle(stage.wantedTitle));
-      const twin = want ? album.tracks.find((t) => match.tracks[t.id] && normalizeText(coreTrackTitle(t.title)) === want) : undefined;
-      if (twin) match = { ...match, tracks: { ...match.tracks, [stage.wantedId]: match.tracks[twin.id] } };
+      // the album lists under that same title (a relinked copy of the song). Version words are kept: "(Live)" or a
+      // remix is not the studio song, and two tracks with the title leave it undecided (no alias).
+      const wantKey = normalizeTitleKey(stage.wantedTitle);
+      const held = album.tracks.filter((t) => match.tracks[t.id]);
+      let twins = held.filter((t) => normalizeTitleKey(t.title) === wantKey);
+      if (twins.length === 0) {
+        const wantCore = normalizeText(coreTrackTitle(stage.wantedTitle));
+        const wantVer = titleVersionWords(stage.wantedTitle);
+        twins = wantCore
+          ? held.filter((t) => normalizeText(coreTrackTitle(t.title)) === wantCore && titleVersionWords(t.title) === wantVer)
+          : [];
+      }
+      if (twins.length === 1) match = { ...match, tracks: { ...match.tracks, [stage.wantedId]: match.tracks[twins[0].id] } };
     }
     this.env.log(
       "debug",
