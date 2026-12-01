@@ -5222,6 +5222,8 @@ function coldStartHost(opts: {
   /** How long an NZB file listing takes, and whether the Usenet release holds the whole album. */
   listMs?: number;
   usenetServes?: boolean;
+  /** The Usenet release lists only this many of the album's tracks (a partial copy). */
+  usenetTracks?: number;
   /** How long a usenet_check takes. */
   checkMs?: number;
   /** How long a Soulseek folder listing takes. */
@@ -5274,6 +5276,7 @@ function coldStartHost(opts: {
       clock += c.pluginRelease ? opts.slskListMs ?? 50 : opts.listMs ?? 50;
       if (c.pluginRelease?.id.startsWith("bad")) return { candidates: [{ ...c, files: [{ index: 0, path: "Somebody Else - Another Song.flac", size: 30_000_000 }] }] };
       if (c.pluginRelease) return { candidates: [{ ...c, files: [{ index: 0, path: "ADÉLA - Nicole Kidman.flac", size: 30_000_000 }] }] };
+      if (opts.usenetTracks && c.nzbUrl === usenet.nzbUrl) return { candidates: [{ ...c, files: filesOf(album.tracks.slice(0, opts.usenetTracks).map((t, i) => `ADELA - PRIMA/${pad2(i + 1)} - ${t.title}.flac`)) }] };
       if (opts.usenetServes) return { candidates: [{ ...c, files: filesOf(album.tracks.map((t, i) => `ADELA - PRIMA/${pad2(i + 1)} - ${t.title}.flac`)) }] };
       return { candidates: [{ ...c, files: filesOf(["Other Artist - Unrelated/01 - Something Else.flac"], 30_000_000) }] };
     }
@@ -6820,4 +6823,39 @@ coldTest("holds PL2 defaults: the summary line says hold=sss and an accepted age
   const r = h.play();
   assert.ok(r.servedAtMs >= 0);
   assert.ok(h.logs.some((l) => /served after \d+ms .* hold=sss accepted=[1-9]\d*$/.test(l)), h.logs.join("\n"));
+});
+
+coldTest("PL3a: a checked weak partial copy is served by the press after the stage expired, without listing and matching again", () => {
+  // Real play (ab 35): a 16 of 42 track copy was listed, matched and checked in the first press, which gave up
+  // pending; the press two minutes later started over and ended pending again.
+  const more: SourceCandidate[] = Array.from({ length: 12 }, (_, i) => i + 2).map((n) => ({ title: `ADELA - PRIMA (2024) [FLAC] r${n}`, indexer: "NZBgeek", nzbUrl: `https://nzb.test/prima${n}`, size: 290_000_000 }));
+  const h = coldStartHost({
+    listMs: 1500,
+    usenetTracks: 4,
+    answer: (query) => (query === albumQueryOf || query === songQueryOf ? { candidates: [h.usenet, ...more] } : { candidates: [] }),
+  });
+  // The runner's press: calls as the host would, given up after 12 s (the real press gave up 13 s in).
+  const press = (limitMs: number) => {
+    const start = h.now();
+    const calls: Array<{ pending?: boolean; sources: number; seq: string[] }> = [];
+    let res = h.resolver.resolve({ item: h.item });
+    calls.push({ pending: res.pending, sources: res.sources.length, seq: [] });
+    while (res.pending && h.now() - start < limitMs) {
+      h.advance(Math.min(2000, Math.max(250, res.retryInMs ?? 250)));
+      res = h.resolver.resolve({ item: h.item });
+      calls.push({ pending: res.pending, sources: res.sources.length, seq: [] });
+    }
+    return { res, calls };
+  };
+  const first = press(12_000);
+  assert.equal(first.res.sources.length, 0, "precondition: the first press gave up pending");
+  assert.ok(h.logs.some((l) => /usenet_check ok/.test(l)), "precondition: the copy was accepted and checked");
+  assert.ok(!h.logs.some((l) => /resolve-album: done/.test(l)), "precondition: the album stage did not finish");
+  // The next press comes just after the stage's 2 minutes.
+  h.advance(122_000);
+  const logsBefore = h.logs.length;
+  const second = press(12_000);
+  const probes = h.logs.slice(logsBefore).filter((l) => /probe al-7001 "ADELA - PRIMA \(2024\) \[FLAC\]"/.test(l));
+  assert.equal(second.calls[0].sources, 1, "the accepted copy is served in the press's first call");
+  assert.equal(probes.length, 0, "the accepted copy is not listed and matched again");
 });

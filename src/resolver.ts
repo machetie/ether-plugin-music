@@ -78,6 +78,16 @@ const NEGATIVE_RESPONSE_EMPTY_TTL_SEC = 600;
 const INCOMPLETE_EMPTY_TTL_SEC = 30;
 const NEGATIVE_RESPONSE_UNMATCHED_TTL_SEC = 900;
 const STAGE_CACHE_TTL_MS = 2 * 60 * 1000;
+/** A copy a play's stage accepted (listed, matched, checked) outlives the stage by this long: the next press starts from it. */
+const ACCEPTED_KEEP_MS = 30 * 60 * 1000;
+/** What a stage keeps of its accepted copies when a slice ends unfinished (see saveStage). */
+interface AcceptedCopies {
+  verified: VerifiedAlbumRelease[];
+  probedRefs: string[];
+  startedAt: number;
+  usenetChecksUsed: number;
+  excludedSig?: string;
+}
 const SEARCH_DEDUP_WINDOW_MS = 5 * 60 * 1000;
 /**
  * A query whose first answer is still empty and unfinished is asked of the host again after this
@@ -783,6 +793,8 @@ interface ConcertResolveStage {
 }
 
 interface ResolveStage {
+  /** The stage began from copies an earlier stage accepted (see saveStage). */
+  restoredAccepted?: boolean;
   album: CanonicalAlbum;
   /** The track whose play started this search: a release counts as found when it serves it. */
   wantedId?: string;
@@ -4419,7 +4431,11 @@ export class AlbumResolver {
       const prior = excluded.size === 0 || trackQuery ? priorRec : null;
       const earlier = prior && !prior.negative && prior.releases.length > 0 ? prior : null;
       const queryState = trackQuery ? this.cache.get<TrackQueryState>(trackQueryKey(albumId, item.id)) : null;
-      const skipRefs = trackQuery ? [...(priorRec?.probedRefs || []), ...(queryState?.probed || [])] : earlier?.probedRefs || [];
+      // Copies an earlier stage of this album accepted before it expired: the new stage starts from them.
+      const acceptedKept = upgradePress || this.backgroundJob || earlier ? null : this.cache.get<AcceptedCopies>(this.stageKeyOf(albumId) + "~accepted");
+      const restored = acceptedKept && (acceptedKept.excludedSig ?? "") === excludedSig && acceptedKept.verified.some((v) => v.tracks[item.id]) ? acceptedKept : null;
+      const skipRefs0 = trackQuery ? [...(priorRec?.probedRefs || []), ...(queryState?.probed || [])] : earlier?.probedRefs || [];
+      const skipRefs = restored ? [...new Set([...skipRefs0, ...restored.probedRefs])] : skipRefs0;
       // An upgrade press goes on with the shortlist the last one kept (no search): one probe is its one operation.
       const queued = upgradePress && !trackQuery && earlier?.upgradeQueue
         ? earlier.upgradeQueue.filter((q) => !skipRefs.includes(candidateRefOf(q.cand)))
@@ -4472,7 +4488,7 @@ export class AlbumResolver {
       );
       // Nothing to go on with from an unfinished search: no verdict, with or without releases
       // found earlier (those hold other tracks; whether more exist is not known yet).
-      if (searched.incomplete && searched.ordered.length === 0) {
+      if (searched.incomplete && searched.ordered.length === 0 && !restored) {
         return this.inconclusive(albumId);
       }
       }
@@ -4485,7 +4501,10 @@ export class AlbumResolver {
         ...(trackQuery ? { trackPhase: true, priorExhausted: Boolean(priorRec?.exhausted) } : {}),
         preRanked: searched.ordered.slice(0, MAX_FILE_LIST_PROBES),
         nextIdx: 0,
-        verified: earlier ? earlier.releases.filter((r) => !r.isArchiveFallback && !r.isUnconfirmedDebridFallback).map((r) => ({ ...r })) : [],
+        verified: [
+          ...(earlier ? earlier.releases.filter((r) => !r.isArchiveFallback && !r.isUnconfirmedDebridFallback).map((r) => ({ ...r })) : []),
+          ...(restored ? restored.verified.filter((r) => !earlier?.releases.some((e) => e.releaseId === r.releaseId)).map((r) => ({ ...r })) : []),
+        ],
         archiveFallbacks: [],
         debridFallbacks: [],
         excludedSig,
@@ -4495,14 +4514,16 @@ export class AlbumResolver {
         ...(searched.unscored ? { hadUnscored: true } : {}),
         ...(earlier ? { earlierReleases: earlier.releases.map((r) => ({ ...r })) } : {}),
         ...(earlier && !trackQuery && !earlier.releases.some((r) => r.qualityTier === "flac" || r.qualityTier === "flac24") ? { upgrading: true } : {}),
-        usenetChecksUsed: 0,
+        usenetChecksUsed: restored?.usenetChecksUsed ?? 0,
         usenetCheckDisabled: false,
-        startedAt: this.env.now(),
+        startedAt: restored ? Math.min(restored.startedAt, this.env.now()) : this.env.now(),
       };
+      if (restored) stage.restoredAccepted = true;
+      if (restored) this.env.log("debug", `resolve-album: ${albumId} starts from ${restored.verified.length} copy(ies) an earlier stage accepted; ${restored.probedRefs.length} candidates are not listed again`);
       // The listing and match a deferred candidate of the last upgrade press left: its check starts first.
       const keptListing = earlier?.upgradeListed as ListedCandidate | undefined;
       if (stage.upgrading && keptListing && stage.preRanked[0] && candidateRefOf(stage.preRanked[0].cand) === keptListing.ref) stage.listed = keptListing;
-      this.cache.set(this.stageKeyOf(albumId), stage, STAGE_CACHE_TTL_MS);
+      this.saveStage(albumId, stage);
 
       if (stage.preRanked.length === 0) {
         return this.finalizeAlbumResolution(albumId, stage);
@@ -4524,6 +4545,8 @@ export class AlbumResolver {
       if (serving.length >= MAX_VERIFIED_TO_STOP && hasLossless) {
         break;
       }
+      // A stage that began from a copy accepted earlier asks first whether that copy is enough now (its wait began with the old stage).
+      if (stage.restoredAccepted && stage.nextIdx === 0 && serving.length > 0 && this.enoughServing(stage, serving)) break;
       // The song's query, the play may answer from it now: what is verified goes out, no further listing.
       if (stage.trackPhase && serving.length > 0 && (this.songMayAnswer() || this.fastSongCopy(stage, serving.length))) break;
       // Always allow at least 1 probe on a fresh continuation call; stop before blowing budget.
@@ -4532,7 +4555,7 @@ export class AlbumResolver {
           // We already have a verified match — return it immediately rather than waiting!
           break;
         }
-        this.cache.set(this.stageKeyOf(albumId), stage, STAGE_CACHE_TTL_MS);
+        this.saveStage(albumId, stage);
         return { done: false, verifiedCount: 0, unsettled: this.stalledForSong(stage, serving.length) };
       }
 
@@ -4563,7 +4586,7 @@ export class AlbumResolver {
       const usenetCand = isUsenetCandidate(cand);
       if (!listingKept && !this.canStart("long", this.listingWorstMs(usenetCand ? NZB_LISTING_WORST_MS : SLOW_LISTING_WORST_MS))) {
         if (this.enoughServing(stage, serving)) break;
-        this.cache.set(this.stageKeyOf(albumId), stage, STAGE_CACHE_TTL_MS);
+        this.saveStage(albumId, stage);
         return { done: false, verifiedCount: 0, unsettled: this.stalledForSong(stage, serving.length) };
       }
       // Usenet release_files fetches an NZB over HTTP (1-3s), and unconfirmed Debrid probes
@@ -4571,12 +4594,12 @@ export class AlbumResolver {
       // cleanly if we already consumed part of the 5s route budget.
       if (!wide && usenetCand && this.env.now() - startMs >= 900) {
         if (this.enoughServing(stage, serving)) break;
-        this.cache.set(this.stageKeyOf(albumId), stage, STAGE_CACHE_TTL_MS);
+        this.saveStage(albumId, stage);
         return { done: false, verifiedCount: 0, unsettled: this.stalledForSong(stage, serving.length) };
       }
       if (!wide && !usenetCand && !cand.cached && this.env.now() - startMs >= 1500) {
         if (this.enoughServing(stage, serving)) break;
-        this.cache.set(this.stageKeyOf(albumId), stage, STAGE_CACHE_TTL_MS);
+        this.saveStage(albumId, stage);
         return { done: false, verifiedCount: 0, unsettled: this.stalledForSong(stage, serving.length) };
       }
       stage.nextIdx++;
@@ -4585,14 +4608,14 @@ export class AlbumResolver {
         // Its usenet_check did not fit this slice: it runs first in the next one.
         serving = stage.verified.filter((v) => !stage.wantedId || v.tracks[stage.wantedId]);
         if (this.enoughServing(stage, serving)) break;
-        this.cache.set(this.stageKeyOf(albumId), stage, STAGE_CACHE_TTL_MS);
+        this.saveStage(albumId, stage);
         return { done: false, verifiedCount: 0, unsettled: this.stalledForSong(stage, serving.length) };
       }
 
       // An upgrade press does one probe: a lossless release verified by it ends the stage, else the next press goes on.
       if (upgradePress) {
         if (stage.verified.some((v) => (v.qualityTier === "flac" || v.qualityTier === "flac24") && !v.isArchiveFallback && !v.isUnconfirmedDebridFallback && (!stage.wantedId || v.tracks[stage.wantedId]))) break;
-        this.cache.set(this.stageKeyOf(albumId), stage, STAGE_CACHE_TTL_MS);
+        this.saveStage(albumId, stage);
         return { done: false, verifiedCount: 0 };
       }
 
@@ -4622,6 +4645,25 @@ export class AlbumResolver {
     }
 
     return this.finalizeAlbumResolution(albumId, stage);
+  }
+
+  /**
+   * The stage is kept for STAGE_CACHE_TTL_MS; a press that comes later (the host gave up on the play and the
+   * listener pressed again) would list, match and check the copy it accepted all over, and wait for a second
+   * source from its own start. So a stage that ends a slice with a copy of the wanted track verified keeps that
+   * copy, what was listed and when the stage began beside it for ACCEPTED_KEEP_MS (restoreAccepted).
+   */
+  private saveStage(albumId: string, stage: ResolveStage): void {
+    this.cache.set(this.stageKeyOf(albumId), stage, STAGE_CACHE_TTL_MS);
+    if (this.backgroundJob || !stage.wantedId || !stage.verified.some((v) => v.tracks[stage.wantedId!])) return;
+    const kept: AcceptedCopies = {
+      verified: stage.verified,
+      probedRefs: [...(stage.skipRefs || []), ...stage.preRanked.slice(0, stage.nextIdx).map((x) => candidateRefOf(x.cand))].slice(-80),
+      startedAt: stage.startedAt ?? this.env.now(),
+      usenetChecksUsed: stage.usenetChecksUsed || 0,
+      excludedSig: stage.excludedSig,
+    };
+    this.cache.set(this.stageKeyOf(albumId) + "~accepted", kept, ACCEPTED_KEEP_MS);
   }
 
   /**
@@ -4776,6 +4818,7 @@ export class AlbumResolver {
     };
     this.cache.set(this.recordKeyOf(albumId), record, ttlMs);
     this.cache.delete(this.stageKeyOf(albumId));
+    this.cache.delete(this.stageKeyOf(albumId) + "~accepted");
 
     this.env.log(
       "info",
