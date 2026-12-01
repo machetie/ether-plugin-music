@@ -101,6 +101,42 @@
           "maximum": 12000,
           "default": 5000
         },
+        "holdSongCopy": {
+          "type": "string",
+          "title": "Hold on a single-song copy",
+          "description": "Strict waits up to 6 s for the album's verdict before a verified single-song copy answers. Fast answers at once.",
+          "kind": "select",
+          "options": [
+            { "value": "strict", "label": "Strict (today)" },
+            { "value": "fast", "label": "Fast" }
+          ],
+          "enum": ["strict", "fast"],
+          "default": "strict"
+        },
+        "holdWeakCopy": {
+          "type": "string",
+          "title": "Hold on a weak copy",
+          "description": "Strict keeps probing (up to 20 s) before a lone archive-member or partial copy answers. Fast answers with it at once; if the host refuses it the next call offers another.",
+          "kind": "select",
+          "options": [
+            { "value": "strict", "label": "Strict (today)" },
+            { "value": "fast", "label": "Fast" }
+          ],
+          "enum": ["strict", "fast"],
+          "default": "strict"
+        },
+        "checkInSameCall": {
+          "type": "string",
+          "title": "Availability check in the same call",
+          "description": "Strict puts the Usenet availability check of an accepted copy off to a later call when the call has used its long operation. Fast runs it in the same call while the hard budget allows.",
+          "kind": "select",
+          "options": [
+            { "value": "strict", "label": "Strict (today)" },
+            { "value": "fast", "label": "Fast" }
+          ],
+          "enum": ["strict", "fast"],
+          "default": "strict"
+        },
         "concertNewznabCategories": {
           "type": "string",
           "title": "Concert video indexer categories",

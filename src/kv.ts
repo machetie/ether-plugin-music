@@ -161,7 +161,11 @@ export function readSettings(env: HostEnv, reqSettings?: Record<string, unknown>
   const resolverProbesPerCall = Number.isFinite(probesRaw) ? Math.min(4, Math.max(1, probesRaw)) : 2;
   const worstRaw = Math.round(Number(base?.resolverProbeWorstMs));
   const resolverProbeWorstMs = Number.isFinite(worstRaw) && worstRaw > 0 ? Math.min(12_000, Math.max(500, worstRaw)) : 5000;
+  const hold = (v: unknown): "strict" | "fast" => (v === "fast" ? "fast" : "strict");
   return {
+    holdSongCopy: hold(base?.holdSongCopy),
+    holdWeakCopy: hold(base?.holdWeakCopy),
+    checkInSameCall: hold(base?.checkInSameCall),
     resolverBudget,
     resolverProbesPerCall,
     resolverProbeWorstMs,

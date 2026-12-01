@@ -286,6 +286,8 @@ interface PlayRecord {
   /** The "still pending" and "gave up" summary lines have been logged. */
   sp?: boolean;
   gu?: boolean;
+  /** Play age in ms when the first copy of the wanted track was accepted (listed, matched and checked); absent when none was. */
+  acc?: number;
 }
 /** A play this old that is still answered "pending" gets one summary line (Plexamp hangs up at about 15 s). */
 const PLAY_LATE_LOG_MS = 15_000;
@@ -2695,6 +2697,8 @@ export class AlbumResolver {
    * to the album's record when the play may answer from them (see missOnAlbum).
    */
   private holdKey = "";
+  /** The key of the held song record of the missOnAlbum call in progress (holdSongCopy=fast reads it). */
+  private heldRecordKey = "";
   /** The album has no verdict yet in this call: the song's results are held until songMayAnswer(). */
   private songHoldActive = false;
   /** The play record could not be stored (a full store): the first-call time is unknown, so nothing is held back for it. */
@@ -2763,6 +2767,7 @@ export class AlbumResolver {
       rec.served = rec.served || stored.served;
       rec.via = rec.via ?? stored.via;
       rec.recEmptyTtlSec = rec.recEmptyTtlSec ?? stored.recEmptyTtlSec;
+      rec.acc = rec.acc ?? stored.acc;
     }
     const stored = this.cache.set(playKey(this.playItemId), rec, PLAY_MAX_MS);
     // A store that cannot take the record (full, nothing to free): the play's first-call time is lost between
@@ -2812,20 +2817,30 @@ export class AlbumResolver {
    * within the call's operation quota, not too late in the call, and (for a long one) only one per
    * call and none once the call's blocking time has used up LONG_OP_CUTOFF_MS. Not a play call: always.
    */
-  private canStart(kind: "short" | "long", worstMs: number): boolean {
+  private canStart(kind: "short" | "long", worstMs: number, checkOfAccepted = false): boolean {
     if (!this.fast) return true;
     // A metadata or MusicBrainz fetch can take 3.5-4 s real whatever the clock says: nothing else blocking starts after one.
     if (this.heavyStarted && !blockingLimits.afterFetch) return false;
     const lim = this.limits();
     if (this.blockingOps >= lim.total) return false;
-    if (kind === "long" && (this.longOps >= lim.long || this.blockingMs >= lim.cutoffMs)) return false;
+    if (kind === "long" && !checkOfAccepted && (this.longOps >= lim.long || this.blockingMs >= lim.cutoffMs)) return false;
     return !this.tooLateFor(worstMs);
   }
 
   /** The play may answer from the song's query or other releases: the album has a verdict, or its stage has run ALBUM_VERDICT_WAIT_MS. */
   private songMayAnswer(): boolean {
     if (!this.songHoldActive || this.playUnpersisted) return true;
+    if (this.fastSongCopy()) return true;
     return this.env.now() - (this.play?.first ?? this.callAt) >= ALBUM_VERDICT_WAIT_MS;
+  }
+
+  /** holdSongCopy=fast: a verified copy held from the song's query answers without waiting for the album's verdict. */
+  private fastSongCopy(stage?: ResolveStage, serving?: number): boolean {
+    if (this.settings.holdSongCopy !== "fast") return false;
+    if (stage) return Boolean(stage.trackPhase) && (serving ?? 0) > 0;
+    if (!this.heldRecordKey) return false;
+    const held = this.cache.get<CachedAlbumResolution>(this.heldRecordKey);
+    return Boolean(held && !held.negative && held.releases.length > 0);
   }
 
   /**
@@ -3037,7 +3052,7 @@ export class AlbumResolver {
     const known = this.playStored || play.first < this.callAt;
     if (known) this.playDirty = true;
     const summary = (what: string): void => {
-      this.env.log("info", `resolve: ${itemId} ${what} after ${Math.max(0, endAt - play.first)}ms via ${play.via || "album"} path=${play.path || "cold"} calls=${play.calls} call=${play.cMs} search=${play.sN}/${play.sMs} probe=${play.pN}/${play.pMs} fetch=${play.fMs} pending=${play.wMs || 0} budget=${this.limits().hardMs}/${this.limits().long}`);
+      this.env.log("info", `resolve: ${itemId} ${what} after ${Math.max(0, endAt - play.first)}ms via ${play.via || "album"} path=${play.path || "cold"} calls=${play.calls} call=${play.cMs} search=${play.sN}/${play.sMs} probe=${play.pN}/${play.pMs} fetch=${play.fMs} pending=${play.wMs || 0} budget=${this.limits().hardMs}/${this.limits().long} hold=${this.holdLetters()} accepted=${play.acc ?? 0}`);
     };
     if (res.sources.length > 0) {
       // Said only for a play that had something to wait for (not for an answer from a cached record
@@ -3064,6 +3079,19 @@ export class AlbumResolver {
     this.noteLatePending(play, summary, endAt);
     if (open > 0) return { ...res, retryInMs: Math.min(500, Math.max(250, res.retryInMs ?? 250)) };
     return res;
+  }
+
+  /** The play's age when its first copy of the wanted track was accepted and checked (the summary line's accepted=). */
+  /** One letter per hold setting (s strict, f fast): holdSongCopy, holdWeakCopy, checkInSameCall. */
+  private holdLetters(): string {
+    const f = (v: unknown) => (v === "fast" ? "f" : "s");
+    return f(this.settings.holdSongCopy) + f(this.settings.holdWeakCopy) + f(this.settings.checkInSameCall);
+  }
+
+  private noteAccepted(): void {
+    if (!this.play || this.play.acc !== undefined) return;
+    const age = Math.max(0, this.env.now() - this.play.first);
+    this.mutatePlay((p) => { p.acc = age; });
   }
 
   /** The first pending answer of a play that is PLAY_LATE_LOG_MS old logs its summary line, once. */
@@ -3476,6 +3504,7 @@ export class AlbumResolver {
     const prevMode = this.sendMode;
     this.sendMode = "short";
     this.songHoldActive = noMemory;
+    this.heldRecordKey = albumCacheKey(albumId) + heldKey;
     try {
       // A song query whose candidates are being probed (held, or not): finish that first.
       const realStage = this.cache.get<ResolveStage>(albumStageKey(albumId));
@@ -3566,6 +3595,7 @@ export class AlbumResolver {
     } finally {
       this.sendMode = prevMode;
       this.songHoldActive = false;
+      this.heldRecordKey = "";
     }
   }
 
@@ -4495,7 +4525,7 @@ export class AlbumResolver {
         break;
       }
       // The song's query, the play may answer from it now: what is verified goes out, no further listing.
-      if (stage.trackPhase && serving.length > 0 && this.songMayAnswer()) break;
+      if (stage.trackPhase && serving.length > 0 && (this.songMayAnswer() || this.fastSongCopy(stage, serving.length))) break;
       // Always allow at least 1 probe on a fresh continuation call; stop before blowing budget.
       if (!wide && stage.nextIdx > 0 && this.env.now() - startMs >= budgetMs) {
         if (this.enoughServing(stage, serving)) {
@@ -4617,10 +4647,12 @@ export class AlbumResolver {
     const solid = (v: VerifiedAlbumRelease) =>
       !(wanted && v.tracks[wanted]?.isArchiveMember) && (!v.partial || Object.keys(v.tracks).length >= trackCount * 0.6);
     if (serving.some(solid)) return true;
+    // holdWeakCopy=fast: a verified weak copy answers at once (the refused-copy path finds another if the host refuses it).
+    if (this.settings.holdWeakCopy === "fast") return true;
     // The song's own query: ahead of the album's verdict its candidates are listed meanwhile (held), once
     // the play may answer from it whatever is verified goes out at once (more fallbacks are best effort:
     // only those already listed). Not worth a call each.
-    if (stage.trackPhase) return this.songMayAnswer() ? serving.length > 0 : serving.length >= MAX_SOURCES_PER_TRACK;
+    if (stage.trackPhase) return this.songMayAnswer() || this.fastSongCopy(stage, serving.length) ? serving.length > 0 : serving.length >= MAX_SOURCES_PER_TRACK;
     if (serving.length >= 2) return true;
     return this.env.now() - (stage.startedAt ?? this.env.now()) >= MORE_PROBING_MAX_MS;
   }
@@ -5290,7 +5322,9 @@ export class AlbumResolver {
     const used = stage.usenetChecksUsed || 0;
     if (used >= MAX_USENET_CHECKS_PER_ALBUM) return "unknown";
     // Too late in this slice to fit inside Ether's 5 s deadline: check first thing next slice.
-    if (this.env.now() - startMs >= USENET_CHECK_START_CUTOFF_MS || !this.canStart("long", USENET_CHECK_WORST_MS)) {
+    // checkInSameCall=fast: a play call's check ignores the slice cutoff and the long-operation quota (the hard budget still applies).
+    const sameCall = this.fast && this.settings.checkInSameCall === "fast";
+    if (sameCall ? !this.canStart("long", USENET_CHECK_WORST_MS, true) : this.env.now() - startMs >= USENET_CHECK_START_CUTOFF_MS || !this.canStart("long", USENET_CHECK_WORST_MS)) {
       // A candidate is put off at most MAX_CHECK_DEFERRALS times: then it is verified unchecked (no health bonus).
       const ref = candidateRefOf(cand);
       const deferrals = stage.deferrals || (stage.deferrals = {});
@@ -5552,6 +5586,7 @@ export class AlbumResolver {
         ...(stage.trackPhase ? { viaSong: true } : {}),
         tracks: match.tracks,
       });
+      if (servesWanted) this.noteAccepted();
       // Volumes whose members were listed only in part: the release's other tracks may still be
       // picked by the host at open time (the archive fallback below, used if no verified release
       // serves the wanted track).

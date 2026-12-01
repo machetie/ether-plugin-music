@@ -299,6 +299,12 @@ export interface PluginSettings {
   resolverProbesPerCall?: number;
   /** Worst-case ms assumed for one file listing when deciding whether it still fits in the call (default 5000). */
   resolverProbeWorstMs?: number;
+  /** "fast": a verified single-song copy answers without waiting ALBUM_VERDICT_WAIT_MS for the album's verdict. Default "strict". */
+  holdSongCopy?: "strict" | "fast";
+  /** "fast": a verified weak partial copy (archive member, under 60% of the album) answers at once. Default "strict". */
+  holdWeakCopy?: "strict" | "fast";
+  /** "fast": the usenet_check of an accepted copy runs in the same call when the hard budget allows. Default "strict". */
+  checkInSameCall?: "strict" | "fast";
 }
 
 export interface CanonicalTrack {

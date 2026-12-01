@@ -5356,7 +5356,7 @@ coldTest("cold start T1: a track found only by its song query on a source that a
   assert.ok(songSends.slice(1).every((s) => (s.timeoutMs ?? 0) <= 500), JSON.stringify(songSends));
   for (let i = 1; i < songSends.length; i++) assert.ok(songSends[i].at - songSends[i - 1].at >= 700, JSON.stringify(songSends));
   assert.ok(h.logs.some((l) => /^debug resolve: tr-\d+ kick-off song query "ADELA Nicole Kidman"/.test(l)), h.logs.join("\n"));
-  assert.ok(h.logs.some((l) => new RegExp(`^info resolve: ${h.item.id} served after \\d+ms via song-query path=(cold|cache) calls=\\d+ call=\\d+ search=\\d+\\/\\d+ probe=\\d+\\/\\d+ fetch=\\d+ pending=\\d+ budget=\\d+\\/\\d+$`).test(l)), h.logs.join("\n"));
+  assert.ok(h.logs.some((l) => new RegExp(`^info resolve: ${h.item.id} served after \\d+ms via song-query path=(cold|cache) calls=\\d+ call=\\d+ search=\\d+\\/\\d+ probe=\\d+\\/\\d+ fetch=\\d+ pending=\\d+ budget=\\d+\\/\\d+ hold=[sf]{3} accepted=\\d+$`).test(l)), h.logs.join("\n"));
   assert.equal(r.last.res.sources[0].release?.candidate?.pluginRelease?.id, "nk");
 });
 
@@ -5381,7 +5381,7 @@ coldTest("cold start T2: a track only on another release of its recording is ser
   const recSend = h.sends.find((s) => normalizeText(s.query) === recQuery);
   assert.ok(recSend && recSend.at <= 3000, `the other release's first query was sent at ${recSend?.at} ms`);
   for (const c of r.calls) assert.ok(c.ops <= 2, `a call at ${c.at} started ${c.ops} blocking operations`);
-  assert.ok(h.logs.some((l) => new RegExp(`^info resolve: ${h.item.id} served after \\d+ms via other-release path=(cold|cache) calls=\\d+ call=\\d+ search=\\d+\\/\\d+ probe=\\d+\\/\\d+ fetch=\\d+ pending=\\d+ budget=\\d+\\/\\d+$`).test(l)), h.logs.join("\n"));
+  assert.ok(h.logs.some((l) => new RegExp(`^info resolve: ${h.item.id} served after \\d+ms via other-release path=(cold|cache) calls=\\d+ call=\\d+ search=\\d+\\/\\d+ probe=\\d+\\/\\d+ fetch=\\d+ pending=\\d+ budget=\\d+\\/\\d+ hold=[sf]{3} accepted=\\d+$`).test(l)), h.logs.join("\n"));
 });
 
 coldTest("cold start T3: nothing anywhere: every query completes empty, the plugin answers empty within 18 s and sends at most 24 distinct searches", () => {
@@ -5443,7 +5443,7 @@ coldTest("cold start T4b: a play still pending at 15 s logs one 'still pending' 
   assert.equal(h.logs.filter((l) => /still pending after/.test(l)).length, 0, h.logs.join("\n"));
   const gave = h.logs.filter((l) => /gave up after/.test(l));
   assert.equal(gave.length, 1, `${pend} pending calls\n${h.logs.join("\n")}`);
-  assert.match(gave[0], new RegExp(`^info resolve: ${h.item.id} gave up after \\d+ms via \\S+ path=cold calls=${r.calls.length} call=\\d+ search=\\d+/\\d+ probe=\\d+/\\d+ fetch=\\d+ pending=\\d+ budget=\\d+\\/\\d+$`));
+  assert.match(gave[0], new RegExp(`^info resolve: ${h.item.id} gave up after \\d+ms via \\S+ path=cold calls=${r.calls.length} call=\\d+ search=\\d+/\\d+ probe=\\d+/\\d+ fetch=\\d+ pending=\\d+ budget=\\d+\\/\\d+ hold=[sf]{3} accepted=\\d+$`));
 });
 
 coldTest("cold start T4d: the first pending answer of a play 15 s old logs 'still pending' once, further pending calls log nothing", () => {
@@ -5460,7 +5460,7 @@ coldTest("cold start T4d: the first pending answer of a play 15 s old logs 'stil
   const lines = h.logs.filter((l) => /still pending after/.test(l));
   assert.ok(out.filter((x) => x.pending).length >= 3, JSON.stringify(out));
   assert.equal(lines.length, 1, h.logs.join("\n"));
-  assert.match(lines[0], new RegExp(`^info resolve: ${first} still pending after \\d+ms via \\S+ path=cold calls=\\d+ call=\\d+ search=\\d+/\\d+ probe=\\d+/\\d+ fetch=\\d+ pending=\\d+ budget=\\d+\\/\\d+$`));
+  assert.match(lines[0], new RegExp(`^info resolve: ${first} still pending after \\d+ms via \\S+ path=cold calls=\\d+ call=\\d+ search=\\d+/\\d+ probe=\\d+/\\d+ fetch=\\d+ pending=\\d+ budget=\\d+\\/\\d+ hold=[sf]{3} accepted=\\d+$`));
   assert.ok(Number(/after (\d+)ms/.exec(lines[0])![1]) >= 15_000, lines[0]);
 });
 
@@ -5512,7 +5512,7 @@ coldTest("budget B1: with a 12 s call deadline and resolverProbesPerCall=3, thre
   assert.equal(per.reduce((a, b) => a + b, 0), 3, per.join(","));
   for (const c of r.calls) assert.ok(c.tookMs < 9000, `a call blocked ${c.tookMs} ms`);
   const line = h.logs.find((l) => /(gave up|served) after/.test(l));
-  assert.match(line || "", / budget=9000\/3$/, h.logs.join("\n"));
+  assert.match(line || "", / budget=9000\/3 hold=sss accepted=\d+$/, h.logs.join("\n"));
 });
 
 coldTest("budget B2: with a 12 s call deadline and the default setting, two file listings run in one call (at most)", () => {
@@ -5520,7 +5520,7 @@ coldTest("budget B2: with a 12 s call deadline and the default setting, two file
   const r = h.play();
   const per = listingsPerCall(r);
   assert.equal(Math.max(...per), 2, `listings per call ${per.join(",")}`);
-  assert.ok(h.logs.some((l) => / budget=9000\/2$/.test(l)), h.logs.join("\n"));
+  assert.ok(h.logs.some((l) => / budget=9000\/2 hold=sss accepted=\d+$/.test(l)), h.logs.join("\n"));
 });
 
 coldTest("budget B3: without runtime.limits (old host, test fake) a call starts one file listing, as before", () => {
@@ -5528,13 +5528,13 @@ coldTest("budget B3: without runtime.limits (old host, test fake) a call starts 
   const r = h.play();
   const per = listingsPerCall(r);
   assert.equal(Math.max(...per), 1, `listings per call ${per.join(",")}`);
-  assert.ok(h.logs.some((l) => / budget=4300\/1$/.test(l)), h.logs.join("\n"));
+  assert.ok(h.logs.some((l) => / budget=4300\/1 hold=sss accepted=\d+$/.test(l)), h.logs.join("\n"));
 });
 
 coldTest("budget B4: resolverBudget=legacy with a 12 s deadline keeps one file listing per call; a deadline under 10 s too", () => {
   const legacy = threeCopiesHost({ deadline: "12s", settings: { resolverBudget: "legacy", resolverProbesPerCall: 4 } });
   assert.equal(Math.max(...listingsPerCall(legacy.play())), 1);
-  assert.ok(legacy.logs.some((l) => / budget=4300\/1$/.test(l)), legacy.logs.join("\n"));
+  assert.ok(legacy.logs.some((l) => / budget=4300\/1 hold=sss accepted=\d+$/.test(l)), legacy.logs.join("\n"));
   const short = threeCopiesHost({ deadline: "5s", settings: { resolverProbesPerCall: 4 } });
   assert.equal(Math.max(...listingsPerCall(short.play())), 1);
 });
@@ -6738,4 +6738,86 @@ test("song-first boost: the song title as a whole phrase, not 'Love Story Again'
   });
   h.play(item);
   assert.equal(listed[0], "https://nzb.test/single", `the exact title first: ${listed.join(" ")}\n${h.logs.join("\n")}`);
+});
+
+// ---- PL2: the holds on an accepted copy (holdSongCopy, holdWeakCopy, checkInSameCall) ----
+
+/** coldStartHost whose Usenet candidates list by name: ".../weak" holds 3 of the album's tracks, ".../full" all of them, others nothing. */
+function holdHost(settings: Record<string, unknown>, opts: { songOnly?: boolean; checkMs?: number; listMs?: number; second?: "full" | "junk" } = {}) {
+  const weak: SourceCandidate = { title: "ADELA - PRIMA (2024) [FLAC] weak", indexer: "NZBgeek", nzbUrl: "https://nzb.test/weak", size: 100_000_000 };
+  const other: SourceCandidate = { title: "ADELA - PRIMA (2024) [FLAC] other", indexer: "NZBgeek", nzbUrl: opts.second === "junk" ? "https://nzb.test/junk" : "https://nzb.test/full", size: 90_000_000 };
+  const h = coldStartHost({
+    settings,
+    usenetServes: true,
+    listMs: opts.listMs ?? 400,
+    checkMs: opts.checkMs ?? 500,
+    answer: (query) => {
+      if (query === albumQueryOf) return opts.songOnly ? { candidates: [], incomplete: true } : { candidates: [weak, other] };
+      if (query === songQueryOf) return opts.songOnly ? { candidates: [weak] } : { candidates: [] };
+      return { candidates: [] };
+    },
+  });
+  const prev = h.env.sources.resolve;
+  h.env.sources.resolve = (q: SourceQuery) => {
+    if (q.kind === "release_files" && q.candidate?.nzbUrl === weak.nzbUrl) {
+      return { candidates: [{ ...(q.candidate as SourceCandidate), files: filesOf(h.album.tracks.slice(0, 3).map((t, i) => `ADELA - PRIMA/${pad2(i + 1)} - ${t.title}.flac`)) }] } as never;
+    }
+    if (q.kind === "release_files" && q.candidate?.nzbUrl === "https://nzb.test/junk") return { candidates: [{ ...(q.candidate as SourceCandidate), files: filesOf(["readme.nfo"], 1000) }] } as never;
+    return prev(q);
+  };
+  return { h, weak, other };
+}
+
+coldTest("holds PL2 song: strict waits for the album's verdict (6 s) on a verified single-song copy, fast serves it earlier", () => {
+  const strict = holdHost({}, { songOnly: true });
+  const fast = holdHost({ holdSongCopy: "fast" }, { songOnly: true });
+  const a = strict.h.play();
+  const b = fast.h.play();
+  assert.ok(a.servedAtMs >= 6000, `strict served at ${a.servedAtMs}: ${strict.h.logs.join("\n")}`);
+  assert.ok(b.servedAtMs >= 0 && b.servedAtMs < a.servedAtMs, `fast ${b.servedAtMs} against strict ${a.servedAtMs}: ${fast.h.logs.join("\n")}`);
+  assert.ok(fast.h.logs.some((l) => / hold=fss accepted=\d+$/.test(l)), fast.h.logs.join("\n"));
+});
+
+coldTest("holds PL2 weak: strict probes on past a lone weak copy, fast serves it at once", () => {
+  const strict = holdHost({}, { second: "junk", listMs: 3000, checkMs: 200 });
+  const fast = holdHost({ holdWeakCopy: "fast" }, { second: "junk", listMs: 3000, checkMs: 200 });
+  const a = strict.h.play();
+  const b = fast.h.play();
+  assert.ok(a.servedAtMs >= 0 && b.servedAtMs >= 0, `${a.servedAtMs} ${b.servedAtMs}\n${strict.h.logs.join("\n")}`);
+  assert.ok(b.servedAtMs < a.servedAtMs, `fast ${b.servedAtMs} against strict ${a.servedAtMs}`);
+  assert.ok(b.calls.length < a.calls.length, `calls fast ${b.calls.length} strict ${a.calls.length}`);
+  assert.ok(fast.h.logs.some((l) => / hold=sfs accepted=\d+$/.test(l)), fast.h.logs.join("\n"));
+});
+
+coldTest("holds PL2 check: strict puts the usenet_check off to a later call, fast runs it in the listing's call", () => {
+  const strict = holdHost({}, { second: "full", listMs: 400, checkMs: 500 });
+  const fast = holdHost({ checkInSameCall: "fast" }, { second: "full", listMs: 400, checkMs: 500 });
+  const a = strict.h.play();
+  const b = fast.h.play();
+  const sameCall = (r: typeof a) => r.calls.some((c) => c.seq.includes("release_files") && c.seq.includes("usenet_check"));
+  assert.ok(!sameCall(a), JSON.stringify(a.calls.map((c) => c.seq)));
+  assert.ok(sameCall(b), JSON.stringify(b.calls.map((c) => c.seq)));
+  assert.ok(b.servedAtMs >= 0 && b.servedAtMs <= a.servedAtMs, `fast ${b.servedAtMs} strict ${a.servedAtMs}`);
+  for (const c of b.calls) assert.ok(c.tookMs <= 4300, `a call took ${c.tookMs} ms`);
+});
+
+coldTest("holds PL2 refusal: in fast mode a lone weak copy is served, and when the host refuses it the next call offers another candidate", () => {
+  const { h, weak, other } = holdHost({ holdWeakCopy: "fast" }, { second: "full", listMs: 400, checkMs: 200 });
+  const r = h.play();
+  assert.ok(r.servedAtMs >= 0, h.logs.join("\n"));
+  const first = r.last.res.sources;
+  assert.equal(first[0].release?.candidate?.nzbUrl, weak.nzbUrl, first.map((s) => s.id).join(","));
+  const refused = first.map((s) => s.id);
+  let again = h.resolver.resolve({ item: h.item, client: { exclude: refused } });
+  for (let i = 0; i < 8 && again.pending; i++) { h.advance(500); again = h.resolver.resolve({ item: h.item, client: { exclude: refused } }); }
+  assert.ok(again.sources.length > 0, `nothing offered after the refusal\n${h.logs.join("\n")}`);
+  assert.ok(again.sources.some((s) => s.release?.candidate?.nzbUrl === other.nzbUrl), again.sources.map((s) => s.id).join(","));
+  assert.ok(!again.sources.some((s) => refused.includes(s.id)));
+});
+
+coldTest("holds PL2 defaults: the summary line says hold=sss and an accepted age", () => {
+  const { h } = holdHost({}, { second: "full" });
+  const r = h.play();
+  assert.ok(r.servedAtMs >= 0);
+  assert.ok(h.logs.some((l) => /served after \d+ms .* hold=sss accepted=[1-9]\d*$/.test(l)), h.logs.join("\n"));
 });
