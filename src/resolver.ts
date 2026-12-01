@@ -5260,12 +5260,10 @@ export class AlbumResolver {
       `resolve-album: ${album.id} raw=${rawCandidates.length} debridChecked=${hashesToCheck.length} preRanked=${preRanked.length} debrid=${debridRanked.length} usenet=${usenetDedup.length} unconfirmedDebrid=${Math.min(4, unconfirmedDebrid.length)} plugin=${pluginRanked.length} maybe=${maybeRanked.length}/${maybes.length} volume=${Math.min(volumeRanked.length, MAX_VOLUME_PROBES)}${unscored > 0 ? ` unscored=${unscored}` : ""} took=${this.env.now() - startMs}ms`
     );
     {
-      const scoreOfCand = new Map<SourceCandidate, number>();
-      for (const r of [...preRanked, ...maybeRanked, ...volumeRanked, ...unconfirmedDebrid]) scoreOfCand.set(r.cand, r.score);
       const rankedLine = formatRankedCandidates(
         album.id,
         trackQuery ? "song" : "album",
-        ordered.map((cand) => ({ title: cand.title, indexer: cand.indexer, size: cand.size, score: scoreOfCand.get(cand) ?? 0 }))
+        ordered.map((r) => ({ title: r.cand.title, indexer: r.cand.indexer, size: r.cand.size, score: r.score }))
       );
       if (rankedLine) this.env.log("debug", rankedLine);
     }

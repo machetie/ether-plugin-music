@@ -2942,6 +2942,14 @@ test("ranked-candidates line: one line, up to 8 in rank order, name cut to 40, s
   assert.ok(!line.includes("\n"));
 });
 
+test("ranked-candidates line from a real ranking call carries each candidate's name, indexer, size and a non-zero score", () => {
+  const f = walkingFixture();
+  const line = f.h.logs.find((l) => /candidates ranked:/.test(l));
+  assert.ok(line, f.h.logs.join("\n"));
+  assert.ok(!/""\|\?\|0MB\|0/.test(line!), line);
+  assert.match(line!, /1\. "Red Hot Chili Peppers - Californication "\|NZBgeek\|467MB\|[1-9]\d*; .*\|SlskSource\|114MB\|[1-9]\d*/, line);
+});
+
 test("names dropped at ranking are logged once per shortlist build, not per poll", () => {
   const album = sampleDiscoveryAlbum();
   const bad: SourceCandidate[] = [
