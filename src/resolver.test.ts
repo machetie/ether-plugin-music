@@ -6454,3 +6454,44 @@ test("song-tie: the song query ties names to the song asked for, even when the a
   assert.ok(at >= 0, `the single is probed: ${listed.join(" ")}\n${h.logs.join("\n")}`);
   assert.ok(listed.slice(0, at).every((u) => /oral/.test(u)), `no maybe is probed before the single: ${listed.join(" ")}`);
 });
+
+// Live failure 2026-12-01 20:09 AEDT: the played track is not in the album's track list (idx 0, added separately),
+// so no album copy can ever serve it. The song's own query must be probed first, not after the album's shortlist.
+function songFirstFixture(listedId: boolean) {
+  const titles = ["Don't Bother", ...trackTitles("Oral Song", 14), "Hips Don't Lie (feat. Wyclef Jean)"];
+  const album = albumOf("al-73323", "Shakira", "Oral Fixation, Vol. 2 (Expanded Edition)", 2005, titles, {}, 218);
+  const item = listedId ? trackItemFor(album, 3) : { ...trackItemFor(album, 15), id: "tr-562487" };
+  const editions = Array.from({ length: 13 }, (_, i) => ({
+    title: `Shakira - Oral Fixation Vol. 2 (2005) FLAC ${i}`, indexer: "NZBgeek", nzbUrl: `https://nzb.test/oral${i}`, size: (500 - i) * 1_000_000,
+  }));
+  const cds: SourceCandidate = { title: HIPS_RELEASES.cds, indexer: "DrunkenSlug", nzbUrl: "https://nzb.test/cds", size: 30_000_000 };
+  const listed: string[] = [];
+  const h = harness(album, (q) => {
+    if (q.kind === "indexer_search") return { candidates: /hips/i.test(q.query || "") ? [cds, ...editions.slice(0, 2)] : editions };
+    if (q.kind === "release_files") {
+      listed.push(q.candidate!.nzbUrl || "");
+      if (q.candidate!.nzbUrl === "https://nzb.test/cds") return { candidates: [{ ...q.candidate!, files: filesOf(["01-shakira_feat._wyclef_jean-hips_dont_lie.flac"], 30_000_000) }] };
+      return { candidates: [{ ...q.candidate!, files: filesOf(titles.slice(0, 12).map((t, i) => `${pad2(i + 1)} - ${t}.flac`)) }] };
+    }
+    if (q.kind === "usenet_check") return usenetOk(q.candidate!);
+    return { candidates: [] };
+  });
+  return { h, item, listed };
+}
+
+test("song-first: a track missing from the album's list is served from the song query's single within two probes", () => {
+  const { h, item, listed } = songFirstFixture(false);
+  const r = h.play(item);
+  const at = listed.indexOf("https://nzb.test/cds");
+  assert.ok(at >= 0 && at <= 1, `the single is probed within the first two listings: ${listed.join(" ")}\n${h.logs.join("\n")}`);
+  assert.ok(r.sources.length > 0, `the single is served\n${h.logs.join("\n")}`);
+  assert.match(String(r.sources[0].release?.candidate?.title || r.sources[0].label || ""), /Hips|hips/);
+});
+
+test("song-first: a track the album lists still resolves via the album, no song query listed first", () => {
+  const { h, item, listed } = songFirstFixture(true);
+  const r = h.play(item);
+  assert.ok(r.sources.length > 0, `served\n${h.logs.join("\n")}`);
+  assert.ok(/oral/.test(listed[0]), `album copy probed first: ${listed.join(" ")}`);
+  assert.ok(!listed.includes("https://nzb.test/cds"), `the single is not probed: ${listed.join(" ")}`);
+});
