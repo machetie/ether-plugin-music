@@ -248,6 +248,8 @@ const ALBUM_REFRESH_MS = 1000;
 /** The host allows 24 distinct indexer searches per play (kindresolver_indexer_lookup.go). */
 const MAX_SEARCHES_PER_PLAY = 24;
 /** Calls for one track this far apart are one play; a play older than the max is a new one. */
+/** A wait of the accepted copy shorter than this is not named in the summary line (wait=none). */
+const WAIT_NOTE_MS = 2000;
 const PLAY_GAP_MS = 30_000;
 const PLAY_MAX_MS = 60_000;
 /** Answer "pending" with this retry while a search runs (the host clamps to at least 250 ms). */
@@ -296,8 +298,11 @@ interface PlayRecord {
   /** The "still pending" and "gave up" summary lines have been logged. */
   sp?: boolean;
   gu?: boolean;
-  /** Play age in ms when the first copy of the wanted track was accepted (listed, matched and checked); absent when none was. */
-  acc?: number;
+  /** Per copy of the wanted track (by release ref): play age in ms when it passed listing and matching (a) and when its availability check passed (c). */
+  cp?: Record<string, { a: number; c?: number }>;
+  /** Play age in ms when the last listing of a candidate started, and when a verified song copy was last held back by the album gate. */
+  ls?: number;
+  sg?: number;
 }
 /** A play this old that is still answered "pending" gets one summary line (Plexamp hangs up at about 15 s). */
 const PLAY_LATE_LOG_MS = 15_000;
@@ -2765,6 +2770,12 @@ export class AlbumResolver {
       rec && !rec.served && now - rec.last <= PLAY_GAP_MS && now - rec.first <= PLAY_MAX_MS
         ? { ...rec, last: now, wMs: (rec.wMs || 0) + (rec.end ? Math.max(0, now - rec.end) : 0) }
         : { first: now, last: now, queries: {} };
+    // A fast-hold play: a call the host killed (the 12 s deadline) never writes its record, so two of them in a row leave
+    // `last` older than PLAY_GAP_MS and the next call would start the play afresh (its clock, its summary). A call that
+    // continues a record gone quiet for a third of the gap writes its time at once.
+    if (this.play.first < now && this.holdLetters() !== "sss" && rec && now - rec.last > PLAY_GAP_MS / 3) {
+      this.cache.set(playKey(itemId), this.play, PLAY_MAX_MS - (now - this.play.first));
+    }
   }
 
   /**
@@ -2802,7 +2813,12 @@ export class AlbumResolver {
       rec.served = rec.served || stored.served;
       rec.via = rec.via ?? stored.via;
       rec.recEmptyTtlSec = rec.recEmptyTtlSec ?? stored.recEmptyTtlSec;
-      rec.acc = rec.acc ?? stored.acc;
+      if (stored.cp) {
+        rec.cp = rec.cp || {};
+        for (const [k, v] of Object.entries(stored.cp)) if (!rec.cp[k]) rec.cp[k] = v;
+      }
+      rec.ls = Math.max(rec.ls ?? 0, stored.ls ?? 0) || undefined;
+      rec.sg = Math.max(rec.sg ?? 0, stored.sg ?? 0) || undefined;
     }
     const stored = this.cache.set(playKey(this.playItemId), rec, PLAY_MAX_MS);
     // A store that cannot take the record (full, nothing to free): the play's first-call time is lost between
@@ -2857,7 +2873,9 @@ export class AlbumResolver {
     // A metadata or MusicBrainz fetch can take 3.5-4 s real whatever the clock says: nothing else blocking starts after one.
     if (this.heavyStarted && !blockingLimits.afterFetch) return false;
     const lim = this.limits();
-    if (this.blockingOps >= lim.total) return false;
+    // The check of an accepted copy (checkInSameCall=fast) is not counted against the call's operations when the call
+    // has a real deadline: its time test (tooLateFor) still holds.
+    if (this.blockingOps >= lim.total && !(checkOfAccepted && this.deadlineMode)) return false;
     if (kind === "long" && !checkOfAccepted && (this.longOps >= lim.long || this.blockingMs >= lim.cutoffMs)) return false;
     return !this.tooLateFor(worstMs);
   }
@@ -3087,7 +3105,7 @@ export class AlbumResolver {
     const known = this.playStored || play.first < this.callAt;
     if (known) this.playDirty = true;
     const summary = (what: string): void => {
-      this.env.log("info", `resolve: ${itemId} ${what} after ${Math.max(0, endAt - play.first)}ms via ${play.via || "album"} path=${play.path || "cold"} calls=${play.calls} call=${play.cMs} search=${play.sN}/${play.sMs} probe=${play.pN}/${play.pMs} fetch=${play.fMs} pending=${play.wMs || 0} budget=${this.limits().hardMs}/${this.limits().long} hold=${this.holdLetters()} accepted=${play.acc ?? 0} lprobe=${this.settings.listingProbe === "skip" ? "s" : "a"}`);
+      this.env.log("info", `resolve: ${itemId} ${what} after ${Math.max(0, endAt - play.first)}ms via ${play.via || "album"} path=${play.path || "cold"} calls=${play.calls} call=${play.cMs} search=${play.sN}/${play.sMs} probe=${play.pN}/${play.pMs} fetch=${play.fMs} pending=${play.wMs || 0} budget=${this.limits().hardMs}/${this.limits().long} hold=${this.holdLetters()} ${this.copyTimes(play, res)} lprobe=${this.settings.listingProbe === "skip" ? "s" : "a"}`);
     };
     if (res.sources.length > 0) {
       // Said only for a play that had something to wait for (not for an answer from a cached record
@@ -3116,17 +3134,61 @@ export class AlbumResolver {
     return res;
   }
 
-  /** The play's age when its first copy of the wanted track was accepted and checked (the summary line's accepted=). */
   /** One letter per hold setting (s strict, f fast): holdSongCopy, holdWeakCopy, checkInSameCall. */
   private holdLetters(): string {
     const f = (v: unknown) => (v === "fast" ? "f" : "s");
     return f(this.settings.holdSongCopy) + f(this.settings.holdWeakCopy) + f(this.settings.checkInSameCall);
   }
 
-  private noteAccepted(): void {
-    if (!this.play || this.play.acc !== undefined) return;
+  /** A copy of the wanted track passed listing and matching (acc=): its play age, noted once per copy. */
+  private noteAccepted(ref: string): void {
+    if (!this.play || this.play.cp?.[ref]) return;
     const age = Math.max(0, this.env.now() - this.play.first);
-    this.mutatePlay((p) => { p.acc = age; });
+    this.mutatePlay((p) => { p.cp = p.cp || {}; if (Object.keys(p.cp).length < 8) p.cp[ref] = { a: age }; });
+  }
+
+  /** That copy's availability check passed, or it needed none (chk=). */
+  private noteChecked(ref: string): void {
+    const e = this.play?.cp?.[ref];
+    if (!this.play || !e || e.c !== undefined) return;
+    const age = Math.max(0, this.env.now() - this.play.first);
+    this.mutatePlay((p) => { if (p.cp?.[ref]) p.cp[ref].c = age; });
+  }
+
+  /** A candidate's listing starts: a copy verified before it that is not served yet is waiting for it (wait=second). */
+  private noteListing(): void {
+    // Not for a play record this call has not stored yet (a cached answer's first call writes nothing).
+    if (!this.play || !this.fast || (!this.playStored && this.play.first === this.callAt)) return;
+    const age = Math.max(0, this.env.now() - this.play.first);
+    this.mutatePlay((p) => { p.ls = age; });
+  }
+
+  /**
+   * "acc=<ms> chk=<ms> wait=<cause>" of the summary line, for the copy that is served (the first source), else the
+   * first copy accepted. acc: play age when that copy passed listing and matching; chk: when its availability check
+   * passed. wait is the longer of acc to chk (check) and chk to serve, when it is 2 s or more: second (another
+   * candidate was listed after chk), song (the album's gate held the copy back), else other; none when both are short.
+   */
+  private copyTimes(play: PlayRecord, res: KindResolveResponse): string {
+    const cp = play.cp || {};
+    const served = res.sources[0]?.release?.candidate ? candidateRefOf(res.sources[0].release.candidate) : "";
+    const ref = cp[served] ? served : Object.keys(cp).sort((x, y) => cp[x].a - cp[y].a)[0];
+    const e = ref ? cp[ref] : undefined;
+    if (!e) return "acc=0 chk=0 wait=none";
+    const chk = e.c ?? 0;
+    let wait = "none";
+    if (res.sources.length > 0) {
+      const age = Math.max(0, this.env.now() - play.first);
+      const checkGap = e.c !== undefined ? e.c - e.a : age - e.a;
+      const serveGap = e.c !== undefined ? age - e.c : 0;
+      if (Math.max(checkGap, serveGap) >= WAIT_NOTE_MS) {
+        if (checkGap >= serveGap) wait = "check";
+        else if ((play.ls ?? 0) > e.c!) wait = "second";
+        else if ((play.sg ?? 0) >= e.c!) wait = "song";
+        else wait = "other";
+      }
+    }
+    return `acc=${e.a} chk=${chk} wait=${wait}`;
   }
 
   /** The first pending answer of a play that is PLAY_LATE_LOG_MS old logs its summary line, once. */
@@ -3222,6 +3284,12 @@ export class AlbumResolver {
     // album's own search, so a slow source (Soulseek answers 4-7 s after it is asked) works
     // meanwhile and its answer is read from the memo when the song phase gets to it.
     if (cold && !known) this.kickOffSongQuery(item, albumId);
+    // checkInSameCall=fast: the song copy a call accepted but could not check comes first in the next call, ahead of
+    // the album's own candidates (their listings took 5 to 9 s each before it ran).
+    if (cold && !known && this.fast && this.settings.checkInSameCall === "fast") {
+      const r = this.checkHeldSongCopy(item, excluded, albumId);
+      if (r) return r;
+    }
 
     // The album's own search came back without a verdict on an earlier call. The album stage goes first
     // (refreshed at most every ALBUM_REFRESH_MS, and not in a call that has used much of its 5 s); in the
@@ -3478,6 +3546,30 @@ export class AlbumResolver {
     return answer(this.buildTrackSources(item, fresh.releases, excluded, fresh.usenetExtra), fresh.releases);
   }
 
+  /** The held song stage has an accepted copy whose usenet_check was put off: run it now. An answer when the play may serve it. */
+  private checkHeldSongCopy(item: KindItem, excluded: Set<string>, albumId: string): KindResolveResponse | null {
+    const heldKey = `~held:${item.id}`;
+    const heldStage = this.cache.get<ResolveStage>(albumStageKey(albumId) + heldKey);
+    if (!heldStage?.listed || heldStage.nextIdx >= heldStage.preRanked.length) return null;
+    const prevKey = this.holdKey;
+    const prevHold = this.songHoldActive;
+    this.holdKey = heldKey;
+    this.songHoldActive = true;
+    this.heldRecordKey = albumCacheKey(albumId) + heldKey;
+    let step: ReturnType<AlbumResolver["stepResolveAlbum"]>;
+    try {
+      step = this.stepResolveAlbum(albumId, item, excluded, RESOLVE_STEP_BUDGET_MS, true);
+    } finally {
+      this.holdKey = prevKey;
+      this.songHoldActive = prevHold;
+      this.heldRecordKey = "";
+    }
+    // Finished or not, missOnAlbum promotes and serves what the play may answer from (the song gate is its own setting).
+    if (!step.done) return null;
+    const r = this.missOnAlbum(item, excluded, albumId, INCOMPLETE_EMPTY_TTL_SEC, true);
+    return r.sources.length > 0 ? r : null;
+  }
+
   /**
    * The album's own search gave nothing that serves this song (or has no verdict yet): the song
    * itself is searched for ("artist title"). The searches run side by side on the host: a song
@@ -3528,7 +3620,11 @@ export class AlbumResolver {
     };
     const answered = (): KindResolveResponse | null => {
       promote();
-      if (useHold && !this.songMayAnswer()) return null;
+      if (useHold && !this.songMayAnswer()) {
+        const held = this.cache.get<CachedAlbumResolution>(albumCacheKey(albumId) + heldKey);
+        if (held && !held.negative && held.releases.length > 0) this.mutatePlay((p) => { p.sg = Math.max(0, this.env.now() - p.first); });
+        return null;
+      }
       const fresh = this.cache.get<CachedAlbumResolution>(albumCacheKey(albumId));
       const sources = fresh && !fresh.negative ? this.buildTrackSources(item, fresh.releases, excluded, fresh.usenetExtra) : [];
       if (!fresh || sources.length === 0) return null;
@@ -4595,6 +4691,9 @@ export class AlbumResolver {
       }
       // A stage that began from a copy accepted earlier asks first whether that copy is enough now (its wait began with the old stage).
       if (stage.restoredAccepted && stage.nextIdx === 0 && serving.length > 0 && this.enoughServing(stage, serving)) break;
+      // holdWeakCopy=fast: a copy that is servable under the fast rules goes out before the next listing starts
+      // (the yield points below are not reached while the call has time left).
+      if (this.fast && this.settings.holdWeakCopy === "fast" && serving.length > 0 && stage.nextIdx > 0 && this.enoughServing(stage, serving)) break;
       // The song's query, the play may answer from it now: what is verified goes out, no further listing.
       if (stage.trackPhase && serving.length > 0 && (this.songMayAnswer() || this.fastSongCopy(stage, serving.length))) break;
       // Always allow at least 1 probe on a fresh continuation call; stop before blowing budget.
@@ -5487,6 +5586,7 @@ export class AlbumResolver {
       return early;
     }
     const listAt = this.fast ? this.beginBlocking("long") : 0;
+    this.noteListing();
     try {
       let res: ReturnType<HostEnv["sources"]["resolve"]>;
       try {
@@ -5706,6 +5806,7 @@ export class AlbumResolver {
         );
       }
       let healthBonus = 0;
+      if (servesWanted) this.noteAccepted(candidateRefOf(cand));
       // A release that does not hold the wanted track is kept for the album's other tracks
       // without spending one of the few availability checks on it.
       if (isUsenet && servesWanted) {
@@ -5735,7 +5836,7 @@ export class AlbumResolver {
         ...(stage.trackPhase ? { viaSong: true } : {}),
         tracks: match.tracks,
       });
-      if (servesWanted) this.noteAccepted();
+      if (servesWanted) this.noteChecked(candidateRefOf(cand));
       // Volumes whose members were listed only in part: the release's other tracks may still be
       // picked by the host at open time (the archive fallback below, used if no verified release
       // serves the wanted track).
@@ -5772,11 +5873,13 @@ export class AlbumResolver {
     ) {
       const qual = classifyReleaseQuality(cand.title || "", undefined, this.settings.qualityPreference);
       if (qual.points >= 0) {
+        this.noteAccepted(candidateRefOf(cand));
         const health = this.checkUsenetAvailability(album.id, cand, stage, allowUsenetCheck, checkStartMs);
         if (health === "defer") return this.deferProbe(stage, listed, rawMatch);
         if (health === "dead") {
           return false;
         }
+        this.noteChecked(candidateRefOf(cand));
         const healthBonus = health === "available" ? 8 : 0;
         const trackMap: Record<string, TrackFileMapping> = {};
         for (const tr of album.tracks) {
