@@ -342,7 +342,7 @@ test("refused: the next foreground call searches for real and serves the source"
     clock.t += 30_000;
   }
   // The refusals taught (twice or more, minutes apart) which add-ons cannot answer: the queue-time job
-  // leaves them out beside the Stremio add-on and Anime Tosho; a play leaves out only the latter two.
+  // leaves them out beside the Stremio add-on and Anime Tosho, and so does a play (Newznab and SlskSource stay).
   calls.length = 0;
   resolver.runAlbumResolveJob({ item });
   assert.deepEqual([...(searches(calls)[0].skipIndexers || [])].sort(), ["alldebrid", "animetosho", "idx-n5o37w", "rusource"]);
@@ -360,7 +360,7 @@ test("refused: the next foreground call searches for real and serves the source"
   assert.equal(album!.firstResults, true, "a search, not a cache read");
   assert.equal(album!.timeoutMs, 900, "sent afresh (a read of a running search would wait 500 ms)");
   for (const c of searches(calls)) {
-    assert.deepEqual([...(c.skipIndexers || [])].sort(), ["animetosho", "idx-n5o37w"], "a play applies no learned skip");
+    assert.deepEqual([...(c.skipIndexers || [])].sort(), ["alldebrid", "animetosho", "idx-n5o37w", "rusource"], "a play leaves out the learned add-ons too");
     assert.ok(!(c.skipIndexers || []).includes("slsk"), "SlskSource is never left out");
     assert.ok(!(c.skipIndexers || []).some((x) => x.startsWith("prowlarr-")), "Newznab is never left out");
   }
@@ -477,7 +477,7 @@ test("refused (review R1): SlskSource answering category_unsupported (an add-on 
   assert.ok(!rec || !/"negative":true/.test(rec), "no miss stored for the album");
 });
 
-test("refused: one category_unsupported answer teaches nothing; two a minute apart do (job only), and any answer wipes them", () => {
+test("refused: one category_unsupported answer teaches nothing; two a minute apart do (job and play), and any answer wipes them", () => {
   const clock = { t: 1_760_000_000_000 };
   const fleet = [
     { indexerId: "nzb1", indexer: "NZBgeek", kind: "newznab" },
@@ -510,10 +510,49 @@ test("refused: one category_unsupported answer teaches nothing; two a minute apa
   assert.deepEqual(jobSkip("d"), ["ru"], "learned after answers a minute apart");
   calls.length = 0;
   resolver.resolve({ item });
-  for (const c of searches(calls)) assert.deepEqual(c.skipIndexers || [], [], "a play applies no learned skip");
+  for (const c of searches(calls)) assert.deepEqual(c.skipIndexers || [], ["ru"], "a play leaves the learned add-on out too");
   // It answers once (a play's search) and is asked again by the job.
   state.ruAnswers = true;
   clock.t += 1000;
   resolver.resolve({ item: { ...item, id: "tr-e", parentId: "al-e" } as KindItem });
   assert.deepEqual(jobSkip("f"), [], "an answer wipes what was learned");
+});
+
+test("skip-nocat: Newznab, Torznab and Soulseek stay however often they answer category_unsupported; an add-on that answered once stays", () => {
+  const clock = { t: 1_760_000_000_000 };
+  const fleet = [
+    { indexerId: "nzb1", indexer: "NZBgeek", kind: "newznab" },
+    { indexerId: "tz1", indexer: "Jackett", kind: "torznab" },
+    { indexerId: "slsk", indexer: "SlskSource", kind: "addon" },
+    { indexerId: "ru", indexer: "RuSource", kind: "addon" },
+    { indexerId: "ok", indexer: "Other Add-on", kind: "addon" },
+  ];
+  const state = { okAnswers: true };
+  const { resolver, calls, item } = setup((q) => {
+    if (q.kind === "indexers") return { candidates: [], indexers: fleet };
+    if (q.kind === "indexer_search") {
+      const err = (id: string) => ({ indexerId: id, status: "error", error: "category_unsupported" });
+      return {
+        candidates: [],
+        indexers: [err("nzb1"), err("tz1"), err("slsk"), err("ru"), state.okAnswers ? { indexerId: "ok", status: "answered" } : err("ok")],
+      };
+    }
+    return { candidates: [] };
+  }, clock);
+  const playSkip = (n: string) => {
+    calls.length = 0;
+    resolver.resolve({ item: { ...item, id: `tr-${n}`, parentId: `al-${n}` } as KindItem });
+    return [...(searches(calls)[0]?.skipIndexers || [])].sort();
+  };
+  for (let i = 0; i < 4; i++) {
+    playSkip(`p${i}`);
+    clock.t += 70_000;
+  }
+  assert.deepEqual(playSkip("last"), ["ru"], "only the add-on that never answered is left out of a play");
+  state.okAnswers = false;
+  for (let i = 0; i < 4; i++) {
+    playSkip(`q${i}`);
+    clock.t += 70_000;
+  }
+  assert.deepEqual(playSkip("end"), ["ru"], "an add-on that answered once is never left out on the error alone");
 });
