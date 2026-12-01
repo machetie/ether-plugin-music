@@ -1679,3 +1679,43 @@ test("new release: the sweep stops at 50 upserts and carries on from there on th
   assert.ok(second.length <= 12, `second call emitted ${second.length}`);
   assert.equal(new Set([...first, ...second]).size, 60);
 });
+
+function timeoutHost(fault: string, calls: string[]) {
+  const kv = new Map<string, string>();
+  const env: HostEnv = {
+    now: () => 1_760_000_000_000,
+    log: () => {},
+    kv: {
+      get: (k) => kv.get(k) ?? null,
+      put: (k, v) => { kv.set(k, v); },
+      delete: (k) => { kv.delete(k); },
+      list: (p = "") => [...kv.keys()].filter((k) => k.startsWith(p)),
+    },
+    settings: { get: () => ({}) },
+    sources: { resolve: () => ({}) },
+    http: {
+      fetch: (r) => {
+        calls.push(r.url);
+        throw new Error(`__ETHER_FAULT__${JSON.stringify({ code: fault, message: "host call timed out" })}`);
+      },
+    },
+  } as unknown as HostEnv;
+  const cache = new KVCache(env);
+  const settings: any = { enrichMusicBrainz: false, qualityPreference: "flac_preferred" };
+  return new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings);
+}
+
+test("expand: a host timeout on the Deezer fetch (our own timeoutMs) leaves the album unexpanded without failing the job", () => {
+  const calls: string[] = [];
+  const catalog = timeoutHost("timeout", calls);
+  const res = catalog.expand({ parentId: "al-7708566", level: "album" } as any);
+  assert.deepEqual(res.items, []);
+  assert.equal(calls.length, 1, "a spent timeout budget is not retried");
+});
+
+test("expand: governance, aborted, cancelled and deadline_exceeded faults still fail the job", () => {
+  for (const code of ["governance", "aborted", "cancelled", "deadline_exceeded"]) {
+    const catalog = timeoutHost(code, []);
+    assert.throws(() => catalog.expand({ parentId: "al-7708566", level: "album" } as any), /__ETHER_FAULT__/, code);
+  }
+});
