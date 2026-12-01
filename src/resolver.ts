@@ -252,7 +252,26 @@ interface PlayRecord {
   recEmptyTtlSec?: number;
   /** The other releases were looked at in an earlier call of this play. */
   recStarted?: boolean;
+  /** Timing counters accumulated across the play's calls (see finishCall); ms from the plugin's own clock. */
+  calls?: number;
+  /** Total start-to-end ms of the calls, and when the last one ended (for the wait between calls). */
+  cMs?: number;
+  end?: number;
+  /** Blocking searches: count, ms. File listings and checks: count, ms. Metadata and MusicBrainz fetches: ms. Wait between calls: ms. */
+  sN?: number;
+  sMs?: number;
+  pN?: number;
+  pMs?: number;
+  fMs?: number;
+  wMs?: number;
+  /** How the play started: "cache" (a cached album record on the first call) or "cold". */
+  path?: string;
+  /** The "still pending" and "gave up" summary lines have been logged. */
+  sp?: boolean;
+  gu?: boolean;
 }
+/** A play this old that is still answered "pending" gets one summary line (Plexamp hangs up at about 15 s). */
+const PLAY_LATE_LOG_MS = 15_000;
 /** A search that starts afresh for an album the host keeps asking about: at most once per this long. */
 const FRESH_SEARCH_TTL_MS = 10 * 60 * 1000;
 function freshSearchKey(albumId: string): string {
@@ -2623,6 +2642,9 @@ export class AlbumResolver {
   /** A metadata or MusicBrainz fetch (3.5-4 s real) has started in this call: nothing blocking starts after it. */
   private heavyStarted = false;
   private blockingMs = 0;
+  /** This call's blocking time by kind (added to the play record in finishCall) and the kind of the operation in flight. */
+  private callStats = { sN: 0, sMs: 0, pN: 0, pMs: 0, fMs: 0 };
+  private openKind: "search" | "probe" | "fetch" = "probe";
   /**
    * "" normally. While the song's own query is processed ahead of the album's verdict it is "~held:<item>":
    * that stage and its record are kept under their own keys (stageKeyOf / recordKeyOf) and only promoted
@@ -2658,7 +2680,7 @@ export class AlbumResolver {
     this.playDirty = false;
     this.play =
       rec && !rec.served && now - rec.last <= PLAY_GAP_MS && now - rec.first <= PLAY_MAX_MS
-        ? { ...rec, last: now }
+        ? { ...rec, last: now, wMs: (rec.wMs || 0) + (rec.end ? Math.max(0, now - rec.end) : 0) }
         : { first: now, last: now, queries: {} };
   }
 
@@ -2786,11 +2808,17 @@ export class AlbumResolver {
     this.blockingOps++;
     if (kind === "long") this.longOps++;
     if (heavy) this.heavyStarted = true;
+    this.openKind = heavy ? "fetch" : kind === "long" ? "probe" : "search";
     return this.env.now();
   }
 
   private endBlocking(startedAt: number): void {
-    this.blockingMs += Math.max(0, this.env.now() - startedAt);
+    const took = Math.max(0, this.env.now() - startedAt);
+    this.blockingMs += took;
+    const st = this.callStats;
+    if (this.openKind === "fetch") st.fMs += took;
+    else if (this.openKind === "probe") { st.pN++; st.pMs += took; }
+    else { st.sN++; st.sMs += took; }
   }
 
   /** Counts one more distinct search for this play; false when the host's cap would be passed. */
@@ -2885,6 +2913,7 @@ export class AlbumResolver {
     this.blockingOps = 0;
     this.longOps = 0;
     this.blockingMs = 0;
+    this.callStats = { sN: 0, sMs: 0, pN: 0, pMs: 0, fMs: 0 };
     this.heavyStarted = false;
     this.playUnpersisted = false;
     this.holdSources = false;
@@ -2916,24 +2945,55 @@ export class AlbumResolver {
   private finishCall(itemId: string, res: KindResolveResponse): KindResolveResponse {
     const play = this.play;
     if (!play) return res;
+    const endAt = this.env.now();
+    // Counters of the play: the call's own, added to what earlier calls recorded. Nothing is written for a
+    // play that has no record (a cached answer in its first call): the counters then only feed this call's line.
+    const st = this.callStats;
+    play.calls = (play.calls || 0) + 1;
+    play.cMs = (play.cMs || 0) + Math.max(0, endAt - this.callAt);
+    play.sN = (play.sN || 0) + st.sN;
+    play.sMs = (play.sMs || 0) + st.sMs;
+    play.pN = (play.pN || 0) + st.pN;
+    play.pMs = (play.pMs || 0) + st.pMs;
+    play.fMs = (play.fMs || 0) + st.fMs;
+    play.end = endAt;
+    const known = this.playStored || play.first < this.callAt;
+    if (known) this.playDirty = true;
+    const summary = (what: string): void => {
+      this.env.log("info", `resolve: ${itemId} ${what} after ${Math.max(0, endAt - play.first)}ms via ${play.via || "album"} path=${play.path || "cold"} calls=${play.calls} call=${play.cMs} search=${play.sN}/${play.sMs} probe=${play.pN}/${play.pMs} fetch=${play.fMs} pending=${play.wMs || 0}`);
+    };
     if (res.sources.length > 0) {
       // Said only for a play that had something to wait for (not for an answer from a cached record
       // in its first call): the plugin's log keeps few lines.
-      if (!play.served && (this.playStored || play.first < this.callAt)) {
-        const via = play.via || "album";
-        this.env.log("info", `resolve: ${itemId} served after ${Math.max(0, this.env.now() - play.first)}ms via ${via}`);
+      if (!play.served && known) {
+        summary("served");
         this.mutatePlay((p) => { p.served = true; });
       }
       return res;
     }
     const open = this.openPlaySearches();
     if (!res.pending) {
-      if (open === 0) return res;
+      if (open === 0) {
+        if (known && !play.gu) {
+          summary("gave up");
+          play.gu = true;
+        }
+        return res;
+      }
       this.env.log("debug", `resolve: ${itemId} nothing yet, ${open} search(es) still running on the host; answering pending instead of empty`);
+      this.noteLatePending(play, summary, endAt);
       return { pending: true, retryInMs: PENDING_RETRY_MS, sources: [] };
     }
+    this.noteLatePending(play, summary, endAt);
     if (open > 0) return { ...res, retryInMs: Math.min(500, Math.max(250, res.retryInMs ?? 250)) };
     return res;
+  }
+
+  /** The first pending answer of a play that is PLAY_LATE_LOG_MS old logs its summary line, once. */
+  private noteLatePending(play: PlayRecord, summary: (what: string) => void, endAt: number): void {
+    if (play.sp || endAt - play.first < PLAY_LATE_LOG_MS) return;
+    summary("still pending");
+    play.sp = true;
   }
 
   private resolveAlbumItem(req: KindResolveRequest): KindResolveResponse {
@@ -2956,6 +3016,8 @@ export class AlbumResolver {
     let known: { sources: PlayableSource[]; releases: VerifiedAlbumRelease[]; again: { refused: Set<string>; offered: string[] } | null } | null = null;
     let cached = this.cache.get<CachedAlbumResolution>(albumCacheKey(albumId));
     const cold = !cached;
+    // How the play started, noted on its first call only (not written by itself: it rides along with the next write).
+    if (this.play && this.play.first === this.callAt && !this.play.path) this.play.path = cold ? "cold" : "cache";
     /** This press is an upgrade press: it answers the known lossy copy and does at most one host operation looking for FLAC. */
     let upgradeMode = false;
     if (cached) {

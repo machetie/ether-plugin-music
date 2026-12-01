@@ -5325,7 +5325,7 @@ coldTest("cold start T1: a track found only by its song query on a source that a
   assert.ok(songSends.slice(1).every((s) => (s.timeoutMs ?? 0) <= 500), JSON.stringify(songSends));
   for (let i = 1; i < songSends.length; i++) assert.ok(songSends[i].at - songSends[i - 1].at >= 700, JSON.stringify(songSends));
   assert.ok(h.logs.some((l) => /^debug resolve: tr-\d+ kick-off song query "ADELA Nicole Kidman"/.test(l)), h.logs.join("\n"));
-  assert.ok(h.logs.some((l) => new RegExp(`^info resolve: ${h.item.id} served after \\d+ms via song-query$`).test(l)), h.logs.join("\n"));
+  assert.ok(h.logs.some((l) => new RegExp(`^info resolve: ${h.item.id} served after \\d+ms via song-query path=(cold|cache) calls=\\d+ call=\\d+ search=\\d+\\/\\d+ probe=\\d+\\/\\d+ fetch=\\d+ pending=\\d+$`).test(l)), h.logs.join("\n"));
   assert.equal(r.last.res.sources[0].release?.candidate?.pluginRelease?.id, "nk");
 });
 
@@ -5350,7 +5350,7 @@ coldTest("cold start T2: a track only on another release of its recording is ser
   const recSend = h.sends.find((s) => normalizeText(s.query) === recQuery);
   assert.ok(recSend && recSend.at <= 3000, `the other release's first query was sent at ${recSend?.at} ms`);
   for (const c of r.calls) assert.ok(c.ops <= 2, `a call at ${c.at} started ${c.ops} blocking operations`);
-  assert.ok(h.logs.some((l) => new RegExp(`^info resolve: ${h.item.id} served after \\d+ms via other-release$`).test(l)), h.logs.join("\n"));
+  assert.ok(h.logs.some((l) => new RegExp(`^info resolve: ${h.item.id} served after \\d+ms via other-release path=(cold|cache) calls=\\d+ call=\\d+ search=\\d+\\/\\d+ probe=\\d+\\/\\d+ fetch=\\d+ pending=\\d+$`).test(l)), h.logs.join("\n"));
 });
 
 coldTest("cold start T3: nothing anywhere: every query completes empty, the plugin answers empty within 18 s and sends at most 24 distinct searches", () => {
@@ -5402,6 +5402,62 @@ coldTest("cold start T4: a warm album (a record that serves the track) sends no 
   assert.ok(r.last.res.sources.length > 0 && !r.last.res.pending);
   assert.equal(h.sends.length, 0, `no search was sent: ${h.sends.map((s) => s.query).join(" | ")}`);
   assert.ok(!h.logs.some((l) => /served after/.test(l)), `a warm hit logs nothing new: ${h.logs.join(" | ")}`);
+});
+
+coldTest("cold start T4b: a play still pending at 15 s logs one 'still pending' summary, and the play that ends empty logs 'gave up'", () => {
+  const h = coldStartHost({ answer: () => ({ candidates: [], incomplete: true }) });
+  const r = h.play();
+  const pend = r.calls.filter((c) => c.res.pending).length;
+  // The plugin ends this play empty at about 12 s: no 'still pending' yet, one 'gave up'.
+  assert.equal(h.logs.filter((l) => /still pending after/.test(l)).length, 0, h.logs.join("\n"));
+  const gave = h.logs.filter((l) => /gave up after/.test(l));
+  assert.equal(gave.length, 1, `${pend} pending calls\n${h.logs.join("\n")}`);
+  assert.match(gave[0], new RegExp(`^info resolve: ${h.item.id} gave up after \\d+ms via \\S+ path=cold calls=${r.calls.length} call=\\d+ search=\\d+/\\d+ probe=\\d+/\\d+ fetch=\\d+ pending=\\d+$`));
+});
+
+coldTest("cold start T4d: the first pending answer of a play 15 s old logs 'still pending' once, further pending calls log nothing", () => {
+  const h = coldStartHost({ answer: () => ({ candidates: [], incomplete: true }) });
+  const first = h.item.id;
+  // A play that began 14 s ago and has a search of its own still running on the host.
+  const t = 1_760_000_000_000;
+  h.cache.set(`play_v1:${first}`, { first: t - 14_000, last: t, kicked: true, queries: { [`${albumQueryOf}|3000,3010,3040`]: { at: t - 14_000, done: false } } }, 60_000);
+  const out: Array<{ pending?: boolean }> = [];
+  for (let i = 0; i < 6; i++) {
+    out.push(h.resolver.resolve({ item: h.item }));
+    h.advance(600);
+  }
+  const lines = h.logs.filter((l) => /still pending after/.test(l));
+  assert.ok(out.filter((x) => x.pending).length >= 3, JSON.stringify(out));
+  assert.equal(lines.length, 1, h.logs.join("\n"));
+  assert.match(lines[0], new RegExp(`^info resolve: ${first} still pending after \\d+ms via \\S+ path=cold calls=\\d+ call=\\d+ search=\\d+/\\d+ probe=\\d+/\\d+ fetch=\\d+ pending=\\d+$`));
+  assert.ok(Number(/after (\d+)ms/.exec(lines[0])![1]) >= 15_000, lines[0]);
+});
+
+coldTest("cold start T4c: a cold play with a search and two probes over several calls logs one served summary with the counters", () => {
+  const other: SourceCandidate = { title: "ADELA - PRIMA (2024) WEB", indexer: "NZBgeek", nzbUrl: "https://nzb.test/prima2", size: 280_000_000 };
+  const h = coldStartHost({
+    listMs: 700,
+    answer: (query, age) => {
+      if (query === albumQueryOf) return { candidates: [h.usenet, other] };
+      if (query === songQueryOf) return age >= 6000 ? { candidates: [h.slsk] } : { candidates: [], incomplete: true };
+      return { candidates: [] };
+    },
+  });
+  const r = h.play();
+  assert.ok(r.servedAtMs >= 0, `not served\n${h.logs.join("\n")}`);
+  assert.ok(r.calls.length > 1, "several calls");
+  const lines = h.logs.filter((l) => / served after /.test(l));
+  assert.equal(lines.length, 1, h.logs.join("\n"));
+  const m = /calls=(\d+) call=(\d+) search=(\d+)\/(\d+) probe=(\d+)\/(\d+) fetch=(\d+) pending=(\d+)/.exec(lines[0]);
+  assert.ok(m, lines[0]);
+  assert.equal(Number(m![1]), r.calls.length, lines[0]);
+  // The counters agree with what the host saw of the blocking operations.
+  const seen = r.calls.flatMap((c) => c.seq);
+  assert.equal(Number(m![3]), seen.filter((k) => k === "indexer_search").length, `${lines[0]} vs ${seen.join(",")}`);
+  assert.equal(Number(m![5]), seen.filter((k) => k === "release_files").length, `${lines[0]} vs ${seen.join(",")}`);
+  assert.ok(Number(m![5]) >= 2, lines[0]);
+  assert.ok(Number(m![6]) >= 1400, `700 ms listings: ${lines[0]}`);
+  assert.ok(Number(m![8]) > 0, `time between calls: ${lines[0]}`);
 });
 
 coldTest("cold start T5: two overlapping resolve calls for the same track do not send the same query twice", () => {
