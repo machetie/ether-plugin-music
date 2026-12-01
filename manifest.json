@@ -101,6 +101,14 @@
           "maximum": 12000,
           "default": 5000
         },
+        "emptyMemorySec": {
+          "type": "integer",
+          "title": "Remember \"nothing found\" for (s)",
+          "description": "How long an album search that found no candidate at all is remembered before the next play searches again. 1800 is today's 30 minutes; a smaller value lets a retry search again sooner.",
+          "minimum": 30,
+          "maximum": 1800,
+          "default": 1800
+        },
         "holdSongCopy": {
           "type": "string",
           "title": "Hold on a single-song copy",

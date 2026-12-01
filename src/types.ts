@@ -299,6 +299,8 @@ export interface PluginSettings {
   resolverProbesPerCall?: number;
   /** Worst-case ms assumed for one file listing when deciding whether it still fits in the call (default 5000). */
   resolverProbeWorstMs?: number;
+  /** Seconds an album search that found no candidate at all is remembered as "nothing" (30 to 1800, default 1800 = 30 min). */
+  emptyMemorySec?: number;
   /** "fast": a verified single-song copy answers without waiting ALBUM_VERDICT_WAIT_MS for the album's verdict. Default "strict". */
   holdSongCopy?: "strict" | "fast";
   /** "fast": a verified weak partial copy (archive member, under 60% of the album) answers at once. Default "strict". */

@@ -2001,6 +2001,64 @@ test("0.2.6: stops at the first query that yields a well-matched release and ski
   assert.deepEqual(noisyQueries, ["Daft Punk Discovery", "Daft Punk Discovery 2001"]);
 });
 
+function emptyMemoryCase(short: boolean): void {
+  const album = sampleDiscoveryAlbum();
+  let now = 1_760_000_000_000;
+  let emptySearches = 0;
+  const kvMap = new Map<string, string>();
+  const env: HostEnv = {
+    now: () => now,
+    log: () => {},
+    kv: {
+      get: (k) => kvMap.get(k) ?? null,
+      put: (k, v) => { kvMap.set(k, v); },
+      delete: (k) => { kvMap.delete(k); },
+      list: (p = "") => Array.from(kvMap.keys()).filter((k) => k.startsWith(p)),
+    },
+    http: { fetch: () => ({ status: 404, body: "" }) },
+    settings: { get: () => (short ? { emptyMemorySec: 60 } : {}) },
+    sources: {
+      resolve: (q) => {
+        if (q.kind === "indexer_search") {
+          // Only the album's own query counts here: the song queries that follow are another matter.
+          if (/discovery/i.test(q.query || "")) emptySearches++;
+          return { candidates: [] };
+        }
+        return { candidates: [] };
+      },
+    },
+  };
+  const cache = new KVCache(env);
+  cache.set("album_v2:al-302127", album, 24 * 60 * 60 * 1000);
+  const settings = {
+    qualityPreference: "flac_preferred" as const,
+    newznabCategories: "3000,3010,3040",
+    videoQualityPreference: "uhd_preferred" as const,
+    concertNewznabCategories: "2000,2040,2045,3020,5000",
+    curatedSize: "standard" as const,
+    enrichMusicBrainz: false,
+    ...(short ? { emptyMemorySec: 60 } : {}),
+  };
+  const catalog = new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings);
+  const resolver = new AlbumResolver(env, cache, catalog, settings);
+
+  let r1 = resolver.resolve({ item: trackItemFor(album, 0) });
+  for (let i = 0; i < 6 && r1.pending; i++) r1 = resolver.resolve({ item: trackItemFor(album, 0) });
+  assert.equal(r1.sources.length, 0);
+  assert.equal(emptySearches, 1);
+  now += 2 * 60 * 1000;
+  let r2 = resolver.resolve({ item: trackItemFor(album, 0) });
+  for (let i = 0; i < 6 && r2.pending; i++) r2 = resolver.resolve({ item: trackItemFor(album, 0) });
+  assert.equal(emptySearches, short ? 2 : 1, short ? "60 s memory: searched again after 2 min" : "default: still remembered after 2 min");
+  assert.equal(readSettings(env, { x: 1 }).emptyMemorySec, 1800);
+  assert.equal(readSettings(env, { emptyMemorySec: 5 }).emptyMemorySec, 30);
+  assert.equal(readSettings(env, { emptyMemorySec: 99999 }).emptyMemorySec, 1800);
+}
+test("emptyMemorySec: a search that found no candidate is remembered for that many seconds (default 30 min); 60 s lets the next press search again", () => {
+  emptyMemoryCase(false);
+  emptyMemoryCase(true);
+});
+
 test("0.2.6: negative results are cached per album for 30m (empty) / 60m (unmatched) and survive exclude retries", () => {
   const album = sampleDiscoveryAlbum();
   let now = 1_760_000_000_000;
@@ -4360,6 +4418,26 @@ test("rejected copy: a single source the host came back for is remembered; the n
   const later = h.play(item);
   assert.equal(later.sources[0].release?.candidate?.nzbUrl, otherUrl);
   assert.equal(later.sources[later.sources.length - 1].id, ghId);
+});
+
+test("rejected copy: a sibling release that serves the very file the host refused is refused with it; one with another file is not", () => {
+  for (const sameFile of [true, false]) {
+    const { item, album, h, put, ghId, rejKey, otherUrl } = rejectedCopyHarness(true);
+    h.play(item);
+    // A later search adds a second release of the same single: the refused file, or another file.
+    put([verifiedFor(album, "gh", { all: true }), verifiedFor(album, "gh2", { all: true, file: sameFile ? undefined : "01 Hit Song 1 (other rip).flac" })]);
+    advance(h, 10_000);
+    const again = h.play(item);
+    assert.deepEqual(h.cache.get<{ ids: string[]; files?: string[] }>(rejKey)?.files?.length, 1, "the refused file is remembered");
+    const ids = again.sources.map((s) => s.id);
+    if (sameFile) {
+      assert.equal(again.sources[0].release?.candidate?.nzbUrl, otherUrl, `the other release of the song leads, not the sibling: ${ids.join(",")}`);
+      assert.ok(ids.includes(ghId) && ids.includes("nzb:https://nzb.test/gh2"), "both stay, after it");
+    } else {
+      assert.equal(ids[0], "nzb:https://nzb.test/gh2", "a sibling with another file leads");
+      assert.equal(ids[ids.length - 1], ghId);
+    }
+  }
 });
 
 test("rejected copy: when no other copy exists the refused one is still answered alone, and the search is not run again within FRESH_SEARCH_TTL_MS", () => {

@@ -318,7 +318,15 @@ function rejectedKey(itemId: string): string {
 interface RejectedRecord {
   /** Source ids, oldest first. */
   ids: string[];
+  /** File keys (see fileKeyOf) of the refused copies: a sibling release that serves the same file was refused with it. */
+  files?: string[];
   at: number;
+}
+/** A served copy's file as the host sees it: base name and size, lower case; "" when the source names no file. */
+function fileKeyOf(s: PlayableSource | undefined): string {
+  const rel = s?.release;
+  const name = String(rel?.fileHint || rel?.file || "").replace(/\\/g, "/").split("/").pop() || "";
+  return name === "" ? "" : `${name.toLowerCase()}|${s?.size || 0}`;
 }
 interface ServedRecord {
   at: number;
@@ -3636,8 +3644,19 @@ export class AlbumResolver {
     return new Set(rec.ids.filter((x) => typeof x === "string"));
   }
 
-  private isRejected(rejected: Set<string>, s: PlayableSource): boolean {
-    return rejected.size > 0 && isReleaseExcluded(rejected, s.id, s.release?.candidate);
+  private isRejected(rejected: Set<string>, s: PlayableSource, item?: KindItem): boolean {
+    if (rejected.size === 0) return false;
+    if (isReleaseExcluded(rejected, s.id, s.release?.candidate)) return true;
+    // Another release serving the very file the host refused is the same wrong audio again.
+    const key = item ? fileKeyOf(s) : "";
+    return key !== "" && this.rejectedFiles(item as KindItem).has(key);
+  }
+
+  /** The files (name and size) of the copies the host refused for this track. */
+  private rejectedFiles(item: KindItem): Set<string> {
+    const rec = this.cache.get<RejectedRecord>(rejectedKey(item.id));
+    if (!rec || typeof rec.at !== "number" || this.env.now() - rec.at > REJECTED_TTL_MS || !Array.isArray(rec.files)) return new Set();
+    return new Set(rec.files.filter((x) => typeof x === "string"));
   }
 
   /** Rejected copies after the others, each group in its order; never drops one. */
@@ -3645,9 +3664,9 @@ export class AlbumResolver {
     if (sources.length < 2) return sources;
     const rej = this.rejectedIds(item);
     if (rej.size === 0) return sources;
-    const good = sources.filter((s) => !this.isRejected(rej, s));
+    const good = sources.filter((s) => !this.isRejected(rej, s, item));
     if (good.length === 0 || good.length === sources.length) return sources;
-    return [...good, ...sources.filter((s) => this.isRejected(rej, s))];
+    return [...good, ...sources.filter((s) => this.isRejected(rej, s, item))];
   }
 
   /**
@@ -3666,7 +3685,14 @@ export class AlbumResolver {
     if (known[known.length - 1] === id) return;
     const ids = known.filter((x) => x !== id);
     ids.push(id);
-    this.cache.set<RejectedRecord>(rejectedKey(item.id), { ids: ids.slice(-MAX_REJECTED_PER_TRACK), at: this.env.now() }, REJECTED_TTL_MS);
+    const fileKey = fileKeyOf(sources.find((s) => s.id === id));
+    const files = [...this.rejectedFiles(item)].filter((x) => x !== fileKey);
+    if (fileKey) files.push(fileKey);
+    this.cache.set<RejectedRecord>(
+      rejectedKey(item.id),
+      { ids: ids.slice(-MAX_REJECTED_PER_TRACK), files: files.slice(-MAX_REJECTED_PER_TRACK), at: this.env.now() },
+      REJECTED_TTL_MS
+    );
   }
 
   /**
@@ -3717,7 +3743,7 @@ export class AlbumResolver {
     out = this.demoteRejected(item, out);
     // Every copy there is was refused by the host: the song's other releases are looked at, and a copy found there leads.
     const rej = this.rejectedIds(item);
-    if (excluded && excluded.size === 0 && out.length > 0 && out.every((s) => this.isRejected(rej, s))) {
+    if (excluded && excluded.size === 0 && out.length > 0 && out.every((s) => this.isRejected(rej, s, item))) {
       const other = this.otherCopiesFor(item);
       if (other.pending) return other.pending;
       if (other.sources.length > 0) out = [...other.sources, ...out.filter((o) => !other.sources.some((a) => a.id === o.id))];
@@ -3731,7 +3757,7 @@ export class AlbumResolver {
     }, SERVED_TTL_MS);
     if (rej.size > 0 && out.length > 1) {
       for (const s of out) {
-        if (this.isRejected(rej, s)) this.env.log("debug", `rejected-copy ${item.id} "${String(s.release?.candidate?.title || s.id).slice(0, 50)}" demoted (n=${rej.size})`);
+        if (this.isRejected(rej, s, item)) this.env.log("debug", `rejected-copy ${item.id} "${String(s.release?.candidate?.title || s.id).slice(0, 50)}" demoted (n=${rej.size})`);
       }
     }
     const tag = again ? "repeat" : "first";
@@ -4298,7 +4324,11 @@ export class AlbumResolver {
       this.cache.set<SearchQueryMemo>(
         memoKey,
         { status: "done", at: this.env.now(), since, rawCount: list.length, candidates: compacted, incomplete: incomplete || undefined },
-        incomplete ? INCOMPLETE_MEMO_TTL_MS : SEARCH_DEDUP_WINDOW_MS
+        incomplete
+          ? INCOMPLETE_MEMO_TTL_MS
+          : list.length === 0
+            ? Math.min(SEARCH_DEDUP_WINDOW_MS, (this.settings.emptyMemorySec ?? 1800) * 1000)
+            : SEARCH_DEDUP_WINDOW_MS
       );
       return {
         candidates: list,
@@ -4781,7 +4811,7 @@ export class AlbumResolver {
     const negTtlMs = this.missTtlMs(
       (stage.rawCandidateCount || 0) > 0
         ? NEGATIVE_UNMATCHED_CACHE_TTL_MS
-        : NEGATIVE_EMPTY_CACHE_TTL_MS
+        : Math.min(NEGATIVE_EMPTY_CACHE_TTL_MS, (this.settings.emptyMemorySec ?? 1800) * 1000)
     );
     const ttlMs = finalReleases.length > 0 ? ALBUM_CACHE_TTL_MS : negTtlMs;
     // Which candidates were listed, and whether that was all of the shortlist: a later play of
