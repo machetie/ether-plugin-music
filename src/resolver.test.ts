@@ -6400,3 +6400,57 @@ test("any-copy 6e: with no FLAC anywhere the search stops after MAX_ALBUM_RESUME
   assert.equal(searchesOf(f.h), searches, "no search after the limit");
   assert.equal(listingsOf(f.h), listings, "no listing after the limit");
 });
+
+// Live failure 2026-12-01: "Hips Don't Lie" on "Oral Fixation, Vol. 2 (Expanded Edition)" (a bonus track).
+// The CD single's release name carries the song, but it was listed behind size-sorted "maybes".
+const HIPS_RELEASES = {
+  cds: "Shakira.feat..Wyclef.Jean-Hips.Dont.Lie-(82876.81739.2)-CDS-FLAC-2006-XXX",
+  paren: "Shakira - Hips Don't Lie (feat. Wyclef Jean) [FLAC]",
+  underscore: "Shakira-Hips_Dont_Lie-CDS-2006",
+  other: "Shakira-Whenever.Wherever-CDS-FLAC",
+};
+
+test("song-tie: a release name carrying the song title is tied to a song query, apostrophe dropped or kept", () => {
+  const album = { artistName: "Shakira", title: "Oral Fixation, Vol. 2 (Expanded Edition)", year: 2005, releaseType: "album" as const, durationSec: 3600,
+    recording: true, lenient: true, trackCount: 16, otherArtists: ["Wyclef Jean"] };
+  for (const altTitle of ["Hips Don't Lie", "Hips Don’t Lie", "Hips Don't Lie (feat. Wyclef Jean)"]) {
+    for (const name of [HIPS_RELEASES.cds, HIPS_RELEASES.paren, HIPS_RELEASES.underscore]) {
+      const pre = preScoreAlbumCandidate({ title: name, nzbUrl: "https://x.test/1", indexer: "x" }, { ...album, altTitle }, "flac_preferred");
+      assert.equal(pre.accepted, true, `${name} / ${altTitle}`);
+      assert.ok(!pre.maybe, `${name} is tied to "${altTitle}", not a maybe: ${pre.reasons.join(", ")}`);
+    }
+    const other = preScoreAlbumCandidate({ title: HIPS_RELEASES.other, nzbUrl: "https://x.test/1", indexer: "x" }, { ...album, altTitle }, "flac_preferred");
+    assert.equal(other.maybe, true, "an unrelated Shakira single stays untied");
+  }
+});
+
+test("song-tie: the song query ties names to the song asked for, even when the album's track list lacks that id", () => {
+  const titles = ["Don't Bother", ...trackTitles("Oral Song", 14), "Hips Don't Lie (feat. Wyclef Jean)"];
+  const album = albumOf("al-73323", "Shakira", "Oral Fixation, Vol. 2 (Expanded Edition)", 2005, titles);
+  // The player's track is not under the id the album lists (a relinked copy of the song).
+  const item = { ...trackItemFor(album, 15), id: "tr-562487" };
+  const editions = Array.from({ length: 12 }, (_, i) => ({
+    title: `Shakira - Oral Fixation Vol. 2 (2005) [FLAC] ${i}`, indexer: "NZBgeek", nzbUrl: `https://nzb.test/oral${i}`, size: (500 - i) * 1_000_000,
+  }));
+  const cds: SourceCandidate = { title: HIPS_RELEASES.cds, indexer: "DrunkenSlug", nzbUrl: "https://nzb.test/cds", size: 25_000_000 };
+  const maybes = Array.from({ length: 6 }, (_, i) => ({
+    title: `Shakira-Other.Single.${i}-CDS-FLAC-2006-GRP`, indexer: "DrunkenSlug", nzbUrl: `https://nzb.test/other${i}`, size: (300 + i) * 1_000_000,
+  }));
+  const listed: string[] = [];
+  const h = harness(album, (q) => {
+    if (q.kind === "indexer_search") return { candidates: /hips/i.test(q.query || "") ? [...maybes, cds] : editions };
+    if (q.kind === "release_files") {
+      listed.push(q.candidate!.nzbUrl || "");
+      if (q.candidate!.nzbUrl === "https://nzb.test/cds") return { candidates: [{ ...q.candidate!, files: filesOf(["Shakira - Hips Dont Lie (feat. Wyclef Jean).flac"], 25_000_000) }] };
+      return { candidates: [{ ...q.candidate!, files: filesOf(titles.slice(0, 12).map((t, i) => `${pad2(i + 1)} - ${t}.flac`)) }] };
+    }
+    if (q.kind === "usenet_check") return usenetOk(q.candidate!);
+    return { candidates: [] };
+  });
+  h.play(item);
+  // The album's own shortlist is probed first (a separate phase); among the song query's releases the
+  // single comes before every size-sorted maybe (before the fix it was dropped, or listed after them).
+  const at = listed.indexOf("https://nzb.test/cds");
+  assert.ok(at >= 0, `the single is probed: ${listed.join(" ")}\n${h.logs.join("\n")}`);
+  assert.ok(listed.slice(0, at).every((u) => /oral/.test(u)), `no maybe is probed before the single: ${listed.join(" ")}`);
+});

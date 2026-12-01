@@ -4215,7 +4215,7 @@ export class AlbumResolver {
             unscored: 0,
             refused: false,
           }
-        : this.searchAndRankCandidates(album, excluded, startMs, budgetMs, new Set(skipRefs), item.id, trackQuery, this.placeHintOf(item, priorRec));
+        : this.searchAndRankCandidates(album, excluded, startMs, budgetMs, new Set(skipRefs), item.id, trackQuery, this.placeHintOf(item, priorRec), item.title);
       const searchedNow = queued.length === 0;
       if (searched.deferredInFlight) {
         // Another worker is currently running the same album search; yield briefly without
@@ -4636,7 +4636,9 @@ export class AlbumResolver {
     /** The song query phase: only this query is sent, and names are judged leniently. */
     trackQuery?: string,
     /** Where an already verified release holds the wanted track: its folder and disc point to the right part of a box set. */
-    placeHint?: { folderWords: string[]; disc: number }
+    placeHint?: { folderWords: string[]; disc: number },
+    /** The title of the song asked for (the song query is built from it): used when the album's track list does not carry the track's id. */
+    wantedTitle?: string
   ): {
     ordered: Array<{ cand: SourceCandidate; score: number; volume?: boolean }>;
     rawCount: number;
@@ -4712,14 +4714,17 @@ export class AlbumResolver {
     // A single, a short release or a song query: a name that carries the artist, or is a
     // compilation, but not this title is looked into, not dropped (a few of them: MAX_MAYBE_PROBES).
     const lenient = Boolean(trackQuery) || album.tracks.length <= 3;
-    const otherArtists = wantedTrack
-      ? Array.from(new Set([...(wantedTrack.featuredArtists || []), ...extractFeaturedFromTitle(wantedTrack.title), wantedTrack.artistName || ""].map((a) => a.trim()).filter((a) => a && normalizeText(a) !== normalizeText(album.artistName))))
+    // A song query is named after the song asked for: when the album's list does not carry the track's id,
+    // the first track's title must not stand in for it (no release would be tied to the song by name).
+    const songTitle = wantedTrack?.title || (trackQuery ? wantedTitle : undefined);
+    const otherArtists = wantedTrack || songTitle
+      ? Array.from(new Set([...(wantedTrack?.featuredArtists || []), ...extractFeaturedFromTitle(songTitle || ""), wantedTrack?.artistName || ""].map((a) => a.trim()).filter((a) => a && normalizeText(a) !== normalizeText(album.artistName))))
       : [];
     const scoredAlbum = {
       ...album,
       ...(altArtistName ? { altArtistName } : {}),
       trackCount: album.tracks.length,
-      ...(recording || trackQuery ? { recording: true, altTitle: wantedTrack?.title || album.tracks[0]?.title } : {}),
+      ...(recording || trackQuery ? { recording: true, altTitle: songTitle || album.tracks[0]?.title } : {}),
       ...(lenient ? { lenient: true, otherArtists } : {}),
     };
 
