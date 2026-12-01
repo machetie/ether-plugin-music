@@ -289,6 +289,8 @@ export interface HeldAlbum {
 
 /** A pick refused with rate-limit semantics (403, 429, quota) on this many calls in a row is
  * skipped for the pass instead of holding it up. */
+/** A chart pass that skipped unreadable picks (a Deezer timeout now reads as one) is marked done for 3 h, not 12 h. */
+const CHART_PARTIAL_RETRY_MS = 3 * HOUR_MS;
 const CHART_PICK_MAX_FAILS = 2;
 
 /** `v6-123.45` is bucket `v6-123`, response number 45; a plain `v6-123` (the browse probe, older
@@ -3615,7 +3617,8 @@ export class MusicCatalog {
       }
       if (notes.length > 0) this.env.log("warn", `music: charts: ${notes.join("; ")}`);
     }
-    if (complete) this.cache.set(PLAYLISTS_BUCKET_KEY, { bucket, seq: this.callSeq }, 12 * HOUR_MS);
+    // A pass with unreadable picks is retried after 3 h instead of 12 h (a Deezer timeout now reads as an unreadable pick).
+    if (complete) this.cache.set(PLAYLISTS_BUCKET_KEY, { bucket, seq: this.callSeq }, skipped.length > 0 ? CHART_PARTIAL_RETRY_MS : 12 * HOUR_MS);
   }
 
   /**
