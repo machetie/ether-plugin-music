@@ -248,10 +248,10 @@ const ALBUM_REFRESH_MS = 1000;
 /** The host allows 24 distinct indexer searches per play (kindresolver_indexer_lookup.go). */
 const MAX_SEARCHES_PER_PLAY = 24;
 /** Calls for one track this far apart are one play; a play older than the max is a new one. */
-/** A wait of the accepted copy shorter than this is not named in the summary line (wait=none). */
-const WAIT_NOTE_MS = 2000;
 const PLAY_GAP_MS = 30_000;
 const PLAY_MAX_MS = 60_000;
+/** A wait of the accepted copy shorter than this is not named in the summary line (wait=none). */
+const WAIT_NOTE_MS = 2000;
 /** Answer "pending" with this retry while a search runs (the host clamps to at least 250 ms). */
 const PENDING_RETRY_MS = 400;
 /** No further search step starts in a call that has used this long (the host kills a call at 5 s). */
@@ -2781,12 +2781,6 @@ export class AlbumResolver {
       rec && !rec.served && now - rec.last <= PLAY_GAP_MS && now - rec.first <= PLAY_MAX_MS
         ? { ...rec, last: now, wMs: (rec.wMs || 0) + (rec.end ? Math.max(0, now - rec.end) : 0) }
         : { first: now, last: now, queries: {} };
-    // A fast-hold play: a call the host killed (the 12 s deadline) never writes its record, so two of them in a row leave
-    // `last` older than PLAY_GAP_MS and the next call would start the play afresh (its clock, its summary). A call that
-    // continues a record gone quiet for a third of the gap writes its time at once.
-    if (this.play.first < now && this.holdLetters() !== "sss" && rec && now - rec.last > PLAY_GAP_MS / 3) {
-      this.cache.set(playKey(itemId), this.play, PLAY_MAX_MS - (now - this.play.first));
-    }
   }
 
   /**

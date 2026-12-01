@@ -6945,7 +6945,7 @@ coldTest("PL3a: a checked weak partial copy is served by the press after the sta
  * ".../albN" listed in albMs each (junk: no audio), a usenet_check of checkMs. The album's own query is
  * unfinished until `albumAfterMs`, so its candidates arrive in a later call, as in the logs.
  */
-function realOrderHost(settings: Record<string, unknown>, opts: { songMs?: number; albMs?: number; checkMs?: number; albumAfterMs?: number; weakTracks?: number; albums?: number; firstWeak?: boolean } = {}) {
+function realOrderHost(settings: Record<string, unknown>, opts: { songMs?: number; albMs?: number; checkMs?: number; albumAfterMs?: number; weakTracks?: number; albums?: number; firstWeak?: boolean; searchMs?: number; songAfterMs?: number } = {}) {
   const song: SourceCandidate = { title: "ADELA - PRIMA (2024) [FLAC] song", indexer: "NZBgeek", nzbUrl: "https://nzb.test/song", size: 100_000_000 };
   const albs: SourceCandidate[] = Array.from({ length: opts.albums ?? 3 }, (_, i) => ({ title: `ADELA - PRIMA (2024) [FLAC] alb${i + 1}`, indexer: "NZBgeek", nzbUrl: `https://nzb.test/alb${i + 1}`, size: 200_000_000 - i }));
   const h = coldStartHost({
@@ -6953,9 +6953,10 @@ function realOrderHost(settings: Record<string, unknown>, opts: { songMs?: numbe
     deadline: "12s",
     usenetServes: true,
     checkMs: opts.checkMs ?? 300,
+    searchMs: (q) => (q === albumQueryOf ? opts.searchMs ?? 0 : 0),
     answer: (query, age) => {
       if (query === albumQueryOf) return age < (opts.albumAfterMs ?? 2500) ? { candidates: [], incomplete: true } : { candidates: albs };
-      if (query === songQueryOf) return opts.firstWeak ? { candidates: [] } : { candidates: [song] };
+      if (query === songQueryOf) return opts.firstWeak ? { candidates: [] } : age < (opts.songAfterMs ?? 0) ? { candidates: [], incomplete: true } : { candidates: [song] };
       return { candidates: [] };
     },
   });
@@ -6985,9 +6986,9 @@ function realOrderTimes(h: ReturnType<typeof realOrderHost>["h"], r: ReturnType<
   return { checkCall, albCall, served: r.servedAtMs };
 }
 
-for (const songMs of [4800, 6500]) coldTest(`holds PL2b plays 2/4/8/10 (song listing ${songMs} ms): a song copy accepted late in a call is checked first, before the album's listings`, () => {
+for (const [songMs, searchMs] of [[4838, 700], [6500, 0]]) coldTest(`holds PL2b plays 2/4/8/10 (song listing ${songMs} ms, album search +${searchMs} ms): a song copy accepted late in a call is checked first, before the album's listings`, () => {
   const run = (settings: Record<string, unknown>) => {
-    const x = realOrderHost(settings, { albumAfterMs: 5000, songMs });
+    const x = realOrderHost(settings, { albumAfterMs: 5000, songMs, searchMs });
     const r = x.h.play();
     const checkAt = x.h.logs.findIndex((l) => /usenet_check ok/.test(l));
     const albListedBeforeCheck = x.listed.slice(0, x.listed.indexOf("https://nzb.test/song") + 1).length;
@@ -7027,35 +7028,18 @@ coldTest("holds PL2b play 36: a verified weak copy is served before the next lis
   assert.ok(fast.r.servedAtMs < strict.r.servedAtMs, `fast ${fast.r.servedAtMs} strict ${strict.r.servedAtMs}`);
 });
 
-coldTest("holds PL2b play 2: calls the host killed leave the play record alone when a hold setting is fast; strict restarts the clock as before", () => {
+
+coldTest("holds PL2b plays 2/4/8/10: the accepting call is stopped by the operation count, not the clock; fast checks in that call", () => {
+  // Album search (blocking), the song query's read (blocking) and the song copy's listing are the call's three operations
+  // (budget 9000/2: 3 in all). The listing is short, so the time test would allow the check; only the count stops it.
   const run = (settings: Record<string, unknown>) => {
-    const h = coldStartHost({
-      settings,
-      deadline: "12s",
-      usenetServes: true,
-      answer: (query, age) => (query === albumQueryOf ? (age < 40_000 ? { candidates: [], incomplete: true } : { candidates: [h.usenet] }) : { candidates: [] }),
-    });
-    h.resolver.resolve({ item: h.item });
-    // Two calls the host killed before they could write anything (the store is put back as it was), 14 s apart.
-    for (let i = 0; i < 2; i++) {
-      h.advance(14_000);
-      // What the call stored before its first host search stays; what it would have stored at its end is lost.
-      let before: Map<string, string> | null = null;
-      h.hooks.onSearch = () => { before = before ?? new Map(h.kvMap); };
-      h.make().resolve({ item: h.item });
-      h.hooks.onSearch = undefined;
-      h.kvMap.clear();
-      for (const [k, v] of before ?? []) h.kvMap.set(k, v);
-    }
-    h.advance(14_000);
-    const r = h.make();
-    let res = r.resolve({ item: h.item });
-    for (let i = 0; i < 6 && res.pending; i++) { h.advance(500); res = r.resolve({ item: h.item }); }
-    const line = h.logs.find((l) => /resolve: \S+ (served|still pending) after (\d+)ms/.test(l)) || "";
-    return { res, age: Number(/after (\d+)ms/.exec(line)?.[1] ?? -1), logs: h.logs };
+    const x = realOrderHost(settings, { songMs: 500, albumAfterMs: 60_000, songAfterMs: 100 });
+    return { x, r: x.h.play() };
   };
   const strict = run({});
   const fast = run({ checkInSameCall: "fast" });
-  assert.ok(strict.age >= 0 && strict.age < 42_000, `strict restarts the clock: ${strict.age}\n${strict.logs.join("\n")}`);
-  assert.ok(fast.age >= 42_000, `fast keeps the clock: ${fast.age}\n${fast.logs.join("\n")}`);
+  const first = (a: typeof strict) => a.r.calls[0].seq;
+  assert.ok(!first(strict).includes("usenet_check") && strict.x.h.logs.some((l) => /partial al-7001 .*song/.test(l)), JSON.stringify(strict.r.calls.map((c) => c.seq)));
+  assert.ok(first(fast).includes("usenet_check"), `${JSON.stringify(fast.r.calls.map((c) => [c.at, c.tookMs, c.seq]))}\n${fast.x.h.logs.join("\n")}`);
+  assert.ok(fast.r.calls[0].tookMs <= 6000, `the call took ${fast.r.calls[0].tookMs} ms`);
 });
