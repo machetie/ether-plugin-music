@@ -2596,6 +2596,8 @@ export class AlbumResolver {
   private backgroundJob = false;
   /** Indexer ids a search leaves out, per category string, worked out once per call. */
   private skipByCategory: Record<string, string[]> = {};
+  /** Set by resolve(): the last call ended in the refused branch (read by resolveHttp). */
+  private lastCallRefused = false;
   /** The host refused a search of this call (an unattended search): no answer of it is "nothing exists". */
   private searchRefused = false;
   /** What this call's kick-off song query wrote, put back when the call ends refused. */
@@ -2826,8 +2828,10 @@ export class AlbumResolver {
    * Each later call only reads them (the host answers from what it holds); see missOnAlbum.
    */
   resolve(req: KindResolveRequest): KindResolveResponse {
+    this.lastCallRefused = false;
     const res = this.resolveCall(req);
     if (!this.searchRefused || res.sources.length > 0) return res;
+    this.lastCallRefused = true;
     // The host refused a search of this call (Ether 0.3.25 refuses most sources of an unattended,
     // queue-time search): whatever this call concluded is no verdict. "Preparing" keeps the host from
     // remembering "not available"; the listener's own play searches every source. A play record this
@@ -2844,6 +2848,18 @@ export class AlbumResolver {
     }
     this.env.log("debug", `resolve: ${itemId} a search was refused by the host (unattended); answering preparing, nothing remembered`);
     return { pending: true, retryInMs: Math.max(res.pending ? res.retryInMs ?? 0 : 0, REFUSED_RETRY_MS), sources: [] };
+  }
+
+  /**
+   * The HTTP answer of /resolve. A call whose search the host refused answers 404 with the pending
+   * body: Ether's Manager.Call returns a status >= 400 at once (a 200 "pending" is polled for its whole
+   * 25 s budget, which a playlist's queue render waits on), callPluginResolve turns a 404 with
+   * pending:true into a "preparing" error, and the host stores nothing for it. Everything else is 200.
+   */
+  resolveHttp(req: KindResolveRequest): { status: number; body: KindResolveResponse } {
+    const body = this.resolve(req);
+    if (this.lastCallRefused && body.pending) return { status: 404, body };
+    return { status: 200, body };
   }
 
   private resolveCall(req: KindResolveRequest): KindResolveResponse {

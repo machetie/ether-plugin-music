@@ -218,7 +218,7 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
       // 6. Track playback resolution (album-unit cached)
       if (path === "/ether/v1/kinds/music/resolve") {
         const resolveReq = body as KindResolveRequest;
-        return { status: 200, body: resolver.resolve(resolveReq) };
+        return resolver.resolveHttp(resolveReq);
       }
 
       // 7. Async album resolution job (deduplicated by Ether resolver pool)
