@@ -5587,6 +5587,8 @@ export class AlbumResolver {
     // checkInSameCall=fast: a play call's check ignores the slice cutoff and the long-operation quota (the hard budget still applies).
     const sameCall = this.fast && this.settings.checkInSameCall === "fast";
     if (sameCall ? !this.canStart("long", USENET_CHECK_WORST_MS, true) : this.env.now() - startMs >= USENET_CHECK_START_CUTOFF_MS || !this.canStart("long", USENET_CHECK_WORST_MS)) {
+      // A real deadline too short for a check: put off without counting, so short late-chain slices never turn into "verified unchecked".
+      if (this.shortDeadline) return "defer";
       // A candidate is put off at most MAX_CHECK_DEFERRALS times: then it is verified unchecked (no health bonus).
       const ref = candidateRefOf(cand);
       const deferrals = stage.deferrals || (stage.deferrals = {});

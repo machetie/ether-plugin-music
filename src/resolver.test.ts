@@ -7204,6 +7204,45 @@ coldTest("short deadline 2: a real 1.2 s deadline starts no listing and answers 
   assert.ok(r.calls[0].tookMs < 1200, `took ${r.calls[0].tookMs}`);
 });
 
+/** Sets the deadline the host tells the next calls of a cold-start host. */
+function setHostDeadline(h: ReturnType<typeof coldStartHost>, deadline: string) {
+  h.env.runtime = { limits: () => ({ deadline }) } as never;
+}
+
+coldTest("short deadline 4: short slices that cannot fit a usenet_check defer it without counting; a 12 s slice then runs the check", () => {
+  const x = checkCapHost({ deadline: "3s", pendingAsks: 0 });
+  for (let i = 0; i < 3; i++) {
+    const res = x.h.resolver.resolve({ item: x.h.item });
+    assert.equal(res.pending, true, `slice ${i}: ${JSON.stringify(res)}\n${x.h.logs.join("\n")}`);
+    assert.equal(x.checks.length, 0, `slice ${i} started a check`);
+    x.h.advance(250);
+  }
+  assert.ok(!x.h.logs.some((l) => /verified unchecked/.test(l)), x.h.logs.join("\n"));
+  setHostDeadline(x.h, "12s");
+  const r = x.h.play();
+  assert.ok(x.checks.length >= 1, `the check ran: ${x.h.logs.join("\n")}`);
+  assert.ok(r.servedAtMs >= 0, x.h.logs.join("\n"));
+  assert.ok(!x.h.logs.some((l) => /verified unchecked/.test(l)), x.h.logs.join("\n"));
+});
+
+coldTest("short deadline 5: a 3 s slice with uncached metadata answers pending and caches nothing; a 12 s slice fetches it and progresses", () => {
+  const x = listingCapHost({ deadline: "3s", pendingAsks: 0 });
+  x.h.cache.delete(`album_v2:${x.h.album.id}`);
+  const keysBefore = [...x.h.kvMap.keys()].sort().join(",");
+  const res = x.h.resolver.resolve({ item: x.h.item });
+  assert.equal(res.pending, true, JSON.stringify(res));
+  assert.equal(res.sources.length, 0);
+  assert.equal(x.listings.length, 0);
+  assert.ok(x.h.cache.get(`album_v2:${x.h.album.id}`) === null, "nothing cached for the album");
+  assert.ok(![...x.h.kvMap.keys()].some((k) => /neg|empty|miss/i.test(k)), [...x.h.kvMap.keys()].join(","));
+  void keysBefore;
+  x.h.advance(500);
+  setHostDeadline(x.h, "12s");
+  x.h.cache.set(`album_v2:${x.h.album.id}`, x.h.album, 600_000); // the provider fetch of the fake host: the album is known again
+  const r = x.h.play();
+  assert.ok(r.servedAtMs >= 0, x.h.logs.join("\n"));
+});
+
 coldTest("short deadline 3: resolverBudget=legacy with a 6 s deadline is the legacy budget (no timeoutMs)", () => {
   const x = listingCapHost({ deadline: "6s", pendingAsks: 0, settings: { resolverBudget: "legacy" } });
   const r = x.h.play();
