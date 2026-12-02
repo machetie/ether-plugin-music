@@ -824,7 +824,22 @@ export function trackQueryVariants(artist: string, title: string): string[] {
  * so such titles still compare. normalizeText turns them into nothing.
  */
 export function normalizeTitleKey(input: string): string {
-  return String(input || "")
+  const raw = String(input || "");
+  const hit = TITLE_KEY_MEMO.get(raw);
+  if (hit !== undefined) return hit;
+  // Pure in its input, so a repeat is a lookup; the matchers normalise the same few hundred strings thousands
+  // of times per release. Bounded: the plugin is long-lived, so the memo restarts empty when it fills.
+  if (TITLE_KEY_MEMO.size >= TITLE_KEY_MEMO_MAX) TITLE_KEY_MEMO.clear();
+  const key = computeTitleKey(raw);
+  TITLE_KEY_MEMO.set(raw, key);
+  return key;
+}
+
+const TITLE_KEY_MEMO = new Map<string, string>();
+const TITLE_KEY_MEMO_MAX = 4096;
+
+function computeTitleKey(raw: string): string {
+  return raw
     .replace(/[Ææ]/g, "ae")
     .replace(/[Œœ]/g, "oe")
     .replace(/[Øø]/g, "o")
@@ -853,6 +868,8 @@ export function isVariousArtistsName(name: string): boolean {
 const VERSION_WORD_RE =
   /\b(?:live|remix(?:es|ed)?|rmx|mix(?:es|ed)?|edits?|demos?|acoustic|instrumental|karaoke|version|versions|ver|sessions?|orchestra|orchestral|mono|stereo|unplugged|cover|rework(?:ed)?|bootleg|extended|radio|club|dub|cappella|acapella|piano|strings|stripped|alternate|alternative|alt|take|rehearsal|concert|tour|mashup|flip|sped|slowed|nightcore|tribute|originally performed by|performed by|in the style of|8d|reverb)\b/;
 
+const VERSION_WORD_RE_G = new RegExp(VERSION_WORD_RE.source, "g");
+
 const VERSION_WORD_FAMILIES: Record<string, string> = {
   remixes: "remix",
   remixed: "remix",
@@ -875,8 +892,8 @@ export function versionWordFamily(word: string): string {
 
 /** The words of a text that name another version of a song ("live", "remix", "demo"...), normalized. */
 export function versionWordsOf(text: string): string[] {
-  const re = new RegExp(VERSION_WORD_RE.source, "g");
-  return Array.from(normalizeTitleKey(text).matchAll(re), (m) => m[0]);
+  // matchAll works on a clone of the regex, so the shared one keeps lastIndex 0.
+  return Array.from(normalizeTitleKey(text).matchAll(VERSION_WORD_RE_G), (m) => m[0]);
 }
 
 /** Whether a text carries a word that names another version of a song. */
@@ -1102,12 +1119,33 @@ function isLatinText(s: string): boolean {
   return !/[^\p{Script=Latin}\P{L}]/u.test(String(s || ""));
 }
 
+// The tokens of an ExpectedLead's artists, albums and release segments, once per ExpectedLead object (the
+// matchers build one per track and ask about every file). Callers build an ExpectedLead and leave it be; a
+// changed copy is a new object and is prepared afresh.
+interface PreparedLead {
+  artists: Array<{ tokens: string[]; joined: string }>;
+  albums: Array<{ tokens: string[]; joined: string }>;
+  relSegs: Set<string>;
+}
+const PREPARED_LEADS = new WeakMap<ExpectedLead, PreparedLead>();
+
+function preparedLeadOf(exp: ExpectedLead): PreparedLead {
+  let prep = PREPARED_LEADS.get(exp);
+  if (!prep) {
+    prep = {
+      artists: exp.artists.map((a) => ({ tokens: leadTokens(a), joined: leadTokens(a).join("") })),
+      albums: exp.albums.map((a) => ({ tokens: leadTokens(a), joined: leadTokens(a).join("") })).filter((a) => a.tokens.length > 0),
+      relSegs: new Set(exp.releaseSegments.map((r) => leadTokens(r).join(" ")).filter(Boolean)),
+    };
+    PREPARED_LEADS.set(exp, prep);
+  }
+  return prep;
+}
+
 export function classifyLead(lead: string[], exp: ExpectedLead): LeadVerdict {
   if (lead.length === 0) return "none";
   let named = false;
-  const artists = exp.artists.map((a) => ({ tokens: leadTokens(a), joined: leadTokens(a).join("") }));
-  const albums = exp.albums.map((a) => ({ tokens: leadTokens(a), joined: leadTokens(a).join("") })).filter((a) => a.tokens.length > 0);
-  const relSegs = new Set(exp.releaseSegments.map((r) => leadTokens(r).join(" ")).filter(Boolean));
+  const { artists, albums, relSegs } = preparedLeadOf(exp);
   for (const seg of lead) {
     const toks = leadTokens(seg);
     const key = normalizeTitleKey(seg);
