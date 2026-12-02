@@ -1552,6 +1552,8 @@ export function matchAlbumReleaseFiles(
       // The same name without its dashed standard label, and the title that is left: it serves a track of that title only.
       labelRead: labelParsed ? { ...readingOf(labelParsed), titleKey: normalizeTitleKey(labelParsed.titleGuess) } : null,
       guessKey: normalizeTitleKey(parsed.titleGuess),
+      // The guess key as liveNoteAfterTitle reads it (normalised again, then split), once per file.
+      guessKeyWords: keyWordsOf(normalizeTitleKey(normalizeTitleKey(parsed.titleGuess))),
       guessNorm,
       guessWords: tokenSetOfNormalized(guessNorm),
       cleanGuess,
@@ -1578,6 +1580,8 @@ export function matchAlbumReleaseFiles(
       expected: expectedLeadOf(album, tr, albumTitles, releaseSegments),
       titleKey: normalizeTitleKey(tr.title),
       cleanTitleKey: normalizeTitleKey(cleanTitle),
+      titleKeyWords: keyWordsOf(normalizeTitleKey(tr.title)),
+      cleanTitleKeyWords: keyWordsOf(normalizeTitleKey(cleanTitle)),
       fullKey: normalizeTitleKey(tr.title),
       titleNorm,
       titleWords: tokenSetOfNormalized(titleNorm),
@@ -1592,7 +1596,7 @@ export function matchAlbumReleaseFiles(
   const pairs: Pair[] = [];
 
   for (let ti = 0; ti < preparedTracks.length; ti++) {
-    const { tr, titleNorm, titleWords, cleanTitleNorm, cleanTitleWords, haveVersionWords, leadArtists, expected, fullKey, titleKey, cleanTitleKey } = preparedTracks[ti];
+    const { tr, titleNorm, titleWords, cleanTitleNorm, cleanTitleWords, haveVersionWords, leadArtists, expected, fullKey, titleKey, cleanTitleKey, titleKeyWords, cleanTitleKeyWords } = preparedTracks[ti];
 
     for (let fi = 0; fi < parsedFiles.length; fi++) {
       const pf = parsedFiles[fi];
@@ -1606,7 +1610,7 @@ export function matchAlbumReleaseFiles(
       if (rd.noteWords.length > 0 && rd.noteWords.some((w) => !haveVersionWords.has(versionWordFamily(w)))) continue;
       if (rd.leadCollab && collaborationNamesOthers(rd.leadCollab, leadArtists)) continue;
       // "Song Live at Wembley 1986" for "Song": a live note with no brackets after the whole title.
-      if (!haveVersionWords.has("live") && (liveNoteAfterTitle(pf.guessKey, titleKey) || liveNoteAfterTitle(pf.guessKey, cleanTitleKey))) continue;
+      if (!haveVersionWords.has("live") && (liveNoteAfterTitle(pf.guessKeyWords, titleKeyWords) || liveNoteAfterTitle(pf.guessKeyWords, cleanTitleKeyWords))) continue;
       // Another artist's recording: the title matcher's own lead rule (classifyLead, same expected
       // lead), on the reading of the name whose title is the one nearest this track's.
       if (rd.leadRuns.length > 0 && readingIsAnother(rd.leadRuns, titleNorm, titleWords, cleanTitleNorm, cleanTitleWords, fullKey, expected, haveVersionWords)) continue;
@@ -1906,10 +1910,13 @@ function leadIsForeign(lead: string[], expected: ExpectedLead): boolean {
   return lead.some((seg) => classifyLead([seg], expected) === "foreign" && !foldedNamesExpected(seg, expected));
 }
 
+/** The words of a title key (what liveNoteAfterTitle compares); a file's title is normalised again first. */
+function keyWordsOf(key: string): string[] {
+  return key.split(" ").filter(Boolean);
+}
+
 /** Whether a file's title is the wanted title followed by a live note: "Song Live at Wembley 1986". */
-function liveNoteAfterTitle(fileTitle: string, trackTitleKey: string): boolean {
-  const f = normalizeTitleKey(fileTitle).split(" ").filter(Boolean);
-  const t = trackTitleKey.split(" ").filter(Boolean);
+function liveNoteAfterTitle(f: string[], t: string[]): boolean {
   if (t.length === 0 || f.length < t.length + 2) return false;
   // "Song Concert Version" is a catalogue label, not a live note.
   if (f.length === t.length + 2 && f[t.length + 1] === "version") return false;

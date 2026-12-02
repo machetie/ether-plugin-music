@@ -1,0 +1,3530 @@
+{
+ "scene-flac46 32": {
+  "byTitle": {
+   "matched": true,
+   "partial": false,
+   "isArchive": false,
+   "averageConfidence": 1,
+   "audioFileCount": 32,
+   "tracks": {
+    "tr-1": {
+     "fileIndex": 0,
+     "file": "101-the_clash-london's_burning.flac",
+     "fileHint": "101-the_clash-london's_burning.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-2": {
+     "fileIndex": 1,
+     "file": "102-the_clash-safe_european_home.flac",
+     "fileHint": "102-the_clash-safe_european_home.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-3": {
+     "fileIndex": 2,
+     "file": "103-the_clash-know_your_rights.flac",
+     "fileHint": "103-the_clash-know_your_rights.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-4": {
+     "fileIndex": 3,
+     "file": "104-the_clash-(white_man)_in_hammersmith_palais.flac",
+     "fileHint": "104-the_clash-(white_man)_in_hammersmith_palais.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-5": {
+     "fileIndex": 4,
+     "file": "105-the_clash-janie_jones.flac",
+     "fileHint": "105-the_clash-janie_jones.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-6": {
+     "fileIndex": 5,
+     "file": "106-the_clash-the_guns_of_brixton.flac",
+     "fileHint": "106-the_clash-the_guns_of_brixton.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-7": {
+     "fileIndex": 6,
+     "file": "107-the_clash-complete_control.flac",
+     "fileHint": "107-the_clash-complete_control.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-8": {
+     "fileIndex": 7,
+     "file": "108-the_clash-tommy_gun.flac",
+     "fileHint": "108-the_clash-tommy_gun.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-9": {
+     "fileIndex": 8,
+     "file": "109-the_clash-clash_city_rockers.flac",
+     "fileHint": "109-the_clash-clash_city_rockers.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-10": {
+     "fileIndex": 9,
+     "file": "110-the_clash-i_fought_the_law.flac",
+     "fileHint": "110-the_clash-i_fought_the_law.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-11": {
+     "fileIndex": 10,
+     "file": "111-the_clash-white_riot.flac",
+     "fileHint": "111-the_clash-white_riot.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-12": {
+     "fileIndex": 11,
+     "file": "112-the_clash-should_i_stay_or_should_i_go.flac",
+     "fileHint": "112-the_clash-should_i_stay_or_should_i_go.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-13": {
+     "fileIndex": 12,
+     "file": "113-the_clash-rock_the_casbah.flac",
+     "fileHint": "113-the_clash-rock_the_casbah.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-14": {
+     "fileIndex": 13,
+     "file": "114-the_clash-train_in_vain.flac",
+     "fileHint": "114-the_clash-train_in_vain.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-15": {
+     "fileIndex": 14,
+     "file": "115-the_clash-bankrobber.flac",
+     "fileHint": "115-the_clash-bankrobber.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-16": {
+     "fileIndex": 15,
+     "file": "116-the_clash-career_opportunities.flac",
+     "fileHint": "116-the_clash-career_opportunities.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-17": {
+     "fileIndex": 16,
+     "file": "201-the_clash-london_calling.flac",
+     "fileHint": "201-the_clash-london_calling.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-18": {
+     "fileIndex": 17,
+     "file": "202-the_clash-straight_to_hell.flac",
+     "fileHint": "202-the_clash-straight_to_hell.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-19": {
+     "fileIndex": 18,
+     "file": "203-the_clash-hitsville_u.k..flac",
+     "fileHint": "203-the_clash-hitsville_u.k..flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-20": {
+     "fileIndex": 19,
+     "file": "204-the_clash-the_magnificent_seven.flac",
+     "fileHint": "204-the_clash-the_magnificent_seven.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-21": {
+     "fileIndex": 20,
+     "file": "205-the_clash-this_is_radio_clash.flac",
+     "fileHint": "205-the_clash-this_is_radio_clash.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-22": {
+     "fileIndex": 21,
+     "file": "206-the_clash-lost_in_the_supermarket.flac",
+     "fileHint": "206-the_clash-lost_in_the_supermarket.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-23": {
+     "fileIndex": 22,
+     "file": "207-the_clash-police_on_my_back.flac",
+     "fileHint": "207-the_clash-police_on_my_back.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-24": {
+     "fileIndex": 23,
+     "file": "208-the_clash-armagideon_time.flac",
+     "fileHint": "208-the_clash-armagideon_time.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-25": {
+     "fileIndex": 24,
+     "file": "209-the_clash-spanish_bombs.flac",
+     "fileHint": "209-the_clash-spanish_bombs.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-26": {
+     "fileIndex": 25,
+     "file": "210-the_clash-charlie_don't_surf.flac",
+     "fileHint": "210-the_clash-charlie_don't_surf.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-27": {
+     "fileIndex": 26,
+     "file": "211-the_clash-rudie_can't_fail.flac",
+     "fileHint": "211-the_clash-rudie_can't_fail.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-28": {
+     "fileIndex": 27,
+     "file": "212-the_clash-stand_by_me.flac",
+     "fileHint": "212-the_clash-stand_by_me.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-29": {
+     "fileIndex": 28,
+     "file": "213-the_clash-brand_new_cadillac.flac",
+     "fileHint": "213-the_clash-brand_new_cadillac.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-30": {
+     "fileIndex": 29,
+     "file": "214-the_clash-julie's_been_working_for_the_drug_squad.flac",
+     "fileHint": "214-the_clash-julie's_been_working_for_the_drug_squad.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-31": {
+     "fileIndex": 30,
+     "file": "215-the_clash-groovy_times.flac",
+     "fileHint": "215-the_clash-groovy_times.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-32": {
+     "fileIndex": 31,
+     "file": "216-the_clash-gates_of_the_west.flac",
+     "fileHint": "216-the_clash-gates_of_the_west.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    }
+   },
+   "quality": {
+    "tier": "flac",
+    "codec": "FLAC",
+    "mime": "audio/flac",
+    "label": "FLAC · Lossless",
+    "points": 100,
+    "lossless": true
+   }
+  },
+  "whole": {
+   "matched": true,
+   "partial": false,
+   "isArchive": false,
+   "averageConfidence": 0.87,
+   "audioFileCount": 32,
+   "tracks": {
+    "tr-30": {
+     "fileIndex": 29,
+     "file": "214-the_clash-julie's_been_working_for_the_drug_squad.flac",
+     "fileHint": "214-the_clash-julie's_been_working_for_the_drug_squad.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.96
+    },
+    "tr-6": {
+     "fileIndex": 5,
+     "file": "106-the_clash-the_guns_of_brixton.flac",
+     "fileHint": "106-the_clash-the_guns_of_brixton.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.94
+    },
+    "tr-10": {
+     "fileIndex": 9,
+     "file": "110-the_clash-i_fought_the_law.flac",
+     "fileHint": "110-the_clash-i_fought_the_law.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.94
+    },
+    "tr-21": {
+     "fileIndex": 20,
+     "file": "205-the_clash-this_is_radio_clash.flac",
+     "fileHint": "205-the_clash-this_is_radio_clash.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.94
+    },
+    "tr-22": {
+     "fileIndex": 21,
+     "file": "206-the_clash-lost_in_the_supermarket.flac",
+     "fileHint": "206-the_clash-lost_in_the_supermarket.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.94
+    },
+    "tr-32": {
+     "fileIndex": 31,
+     "file": "216-the_clash-gates_of_the_west.flac",
+     "fileHint": "216-the_clash-gates_of_the_west.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.94
+    },
+    "tr-9": {
+     "fileIndex": 8,
+     "file": "109-the_clash-clash_city_rockers.flac",
+     "fileHint": "109-the_clash-clash_city_rockers.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.92
+    },
+    "tr-13": {
+     "fileIndex": 12,
+     "file": "113-the_clash-rock_the_casbah.flac",
+     "fileHint": "113-the_clash-rock_the_casbah.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.92
+    },
+    "tr-20": {
+     "fileIndex": 19,
+     "file": "204-the_clash-the_magnificent_seven.flac",
+     "fileHint": "204-the_clash-the_magnificent_seven.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.92
+    },
+    "tr-4": {
+     "fileIndex": 3,
+     "file": "104-the_clash-(white_man)_in_hammersmith_palais.flac",
+     "fileHint": "104-the_clash-(white_man)_in_hammersmith_palais.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.91
+    },
+    "tr-12": {
+     "fileIndex": 11,
+     "file": "112-the_clash-should_i_stay_or_should_i_go.flac",
+     "fileHint": "112-the_clash-should_i_stay_or_should_i_go.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.91
+    },
+    "tr-23": {
+     "fileIndex": 22,
+     "file": "207-the_clash-police_on_my_back.flac",
+     "fileHint": "207-the_clash-police_on_my_back.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.89
+    },
+    "tr-2": {
+     "fileIndex": 1,
+     "file": "102-the_clash-safe_european_home.flac",
+     "fileHint": "102-the_clash-safe_european_home.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.86
+    },
+    "tr-3": {
+     "fileIndex": 2,
+     "file": "103-the_clash-know_your_rights.flac",
+     "fileHint": "103-the_clash-know_your_rights.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.86
+    },
+    "tr-14": {
+     "fileIndex": 13,
+     "file": "114-the_clash-train_in_vain.flac",
+     "fileHint": "114-the_clash-train_in_vain.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.86
+    },
+    "tr-18": {
+     "fileIndex": 17,
+     "file": "202-the_clash-straight_to_hell.flac",
+     "fileHint": "202-the_clash-straight_to_hell.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.86
+    },
+    "tr-19": {
+     "fileIndex": 18,
+     "file": "203-the_clash-hitsville_u.k..flac",
+     "fileHint": "203-the_clash-hitsville_u.k..flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.86
+    },
+    "tr-26": {
+     "fileIndex": 25,
+     "file": "210-the_clash-charlie_don't_surf.flac",
+     "fileHint": "210-the_clash-charlie_don't_surf.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.86
+    },
+    "tr-27": {
+     "fileIndex": 26,
+     "file": "211-the_clash-rudie_can't_fail.flac",
+     "fileHint": "211-the_clash-rudie_can't_fail.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.86
+    },
+    "tr-28": {
+     "fileIndex": 27,
+     "file": "212-the_clash-stand_by_me.flac",
+     "fileHint": "212-the_clash-stand_by_me.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.86
+    },
+    "tr-29": {
+     "fileIndex": 28,
+     "file": "213-the_clash-brand_new_cadillac.flac",
+     "fileHint": "213-the_clash-brand_new_cadillac.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.86
+    },
+    "tr-1": {
+     "fileIndex": 0,
+     "file": "101-the_clash-london's_burning.flac",
+     "fileHint": "101-the_clash-london's_burning.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.82
+    },
+    "tr-5": {
+     "fileIndex": 4,
+     "file": "105-the_clash-janie_jones.flac",
+     "fileHint": "105-the_clash-janie_jones.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.82
+    },
+    "tr-7": {
+     "fileIndex": 6,
+     "file": "107-the_clash-complete_control.flac",
+     "fileHint": "107-the_clash-complete_control.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.82
+    },
+    "tr-8": {
+     "fileIndex": 7,
+     "file": "108-the_clash-tommy_gun.flac",
+     "fileHint": "108-the_clash-tommy_gun.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.82
+    },
+    "tr-11": {
+     "fileIndex": 10,
+     "file": "111-the_clash-white_riot.flac",
+     "fileHint": "111-the_clash-white_riot.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.82
+    },
+    "tr-16": {
+     "fileIndex": 15,
+     "file": "116-the_clash-career_opportunities.flac",
+     "fileHint": "116-the_clash-career_opportunities.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.82
+    },
+    "tr-17": {
+     "fileIndex": 16,
+     "file": "201-the_clash-london_calling.flac",
+     "fileHint": "201-the_clash-london_calling.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.82
+    },
+    "tr-24": {
+     "fileIndex": 23,
+     "file": "208-the_clash-armagideon_time.flac",
+     "fileHint": "208-the_clash-armagideon_time.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.82
+    },
+    "tr-25": {
+     "fileIndex": 24,
+     "file": "209-the_clash-spanish_bombs.flac",
+     "fileHint": "209-the_clash-spanish_bombs.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.82
+    },
+    "tr-31": {
+     "fileIndex": 30,
+     "file": "215-the_clash-groovy_times.flac",
+     "fileHint": "215-the_clash-groovy_times.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.82
+    },
+    "tr-15": {
+     "fileIndex": 14,
+     "file": "115-the_clash-bankrobber.flac",
+     "fileHint": "115-the_clash-bankrobber.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.73
+    }
+   },
+   "quality": {
+    "tier": "flac",
+    "codec": "FLAC",
+    "mime": "audio/flac",
+    "label": "FLAC · Lossless",
+    "points": 100,
+    "lossless": true
+   }
+  },
+  "wholeAgain": {
+   "matched": true,
+   "partial": false,
+   "isArchive": false,
+   "averageConfidence": 0.87,
+   "audioFileCount": 32,
+   "tracks": {
+    "tr-30": {
+     "fileIndex": 29,
+     "file": "214-the_clash-julie's_been_working_for_the_drug_squad.flac",
+     "fileHint": "214-the_clash-julie's_been_working_for_the_drug_squad.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.96
+    },
+    "tr-6": {
+     "fileIndex": 5,
+     "file": "106-the_clash-the_guns_of_brixton.flac",
+     "fileHint": "106-the_clash-the_guns_of_brixton.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.94
+    },
+    "tr-10": {
+     "fileIndex": 9,
+     "file": "110-the_clash-i_fought_the_law.flac",
+     "fileHint": "110-the_clash-i_fought_the_law.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.94
+    },
+    "tr-21": {
+     "fileIndex": 20,
+     "file": "205-the_clash-this_is_radio_clash.flac",
+     "fileHint": "205-the_clash-this_is_radio_clash.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.94
+    },
+    "tr-22": {
+     "fileIndex": 21,
+     "file": "206-the_clash-lost_in_the_supermarket.flac",
+     "fileHint": "206-the_clash-lost_in_the_supermarket.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.94
+    },
+    "tr-32": {
+     "fileIndex": 31,
+     "file": "216-the_clash-gates_of_the_west.flac",
+     "fileHint": "216-the_clash-gates_of_the_west.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.94
+    },
+    "tr-9": {
+     "fileIndex": 8,
+     "file": "109-the_clash-clash_city_rockers.flac",
+     "fileHint": "109-the_clash-clash_city_rockers.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.92
+    },
+    "tr-13": {
+     "fileIndex": 12,
+     "file": "113-the_clash-rock_the_casbah.flac",
+     "fileHint": "113-the_clash-rock_the_casbah.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.92
+    },
+    "tr-20": {
+     "fileIndex": 19,
+     "file": "204-the_clash-the_magnificent_seven.flac",
+     "fileHint": "204-the_clash-the_magnificent_seven.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.92
+    },
+    "tr-4": {
+     "fileIndex": 3,
+     "file": "104-the_clash-(white_man)_in_hammersmith_palais.flac",
+     "fileHint": "104-the_clash-(white_man)_in_hammersmith_palais.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.91
+    },
+    "tr-12": {
+     "fileIndex": 11,
+     "file": "112-the_clash-should_i_stay_or_should_i_go.flac",
+     "fileHint": "112-the_clash-should_i_stay_or_should_i_go.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.91
+    },
+    "tr-23": {
+     "fileIndex": 22,
+     "file": "207-the_clash-police_on_my_back.flac",
+     "fileHint": "207-the_clash-police_on_my_back.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.89
+    },
+    "tr-2": {
+     "fileIndex": 1,
+     "file": "102-the_clash-safe_european_home.flac",
+     "fileHint": "102-the_clash-safe_european_home.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.86
+    },
+    "tr-3": {
+     "fileIndex": 2,
+     "file": "103-the_clash-know_your_rights.flac",
+     "fileHint": "103-the_clash-know_your_rights.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.86
+    },
+    "tr-14": {
+     "fileIndex": 13,
+     "file": "114-the_clash-train_in_vain.flac",
+     "fileHint": "114-the_clash-train_in_vain.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.86
+    },
+    "tr-18": {
+     "fileIndex": 17,
+     "file": "202-the_clash-straight_to_hell.flac",
+     "fileHint": "202-the_clash-straight_to_hell.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.86
+    },
+    "tr-19": {
+     "fileIndex": 18,
+     "file": "203-the_clash-hitsville_u.k..flac",
+     "fileHint": "203-the_clash-hitsville_u.k..flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.86
+    },
+    "tr-26": {
+     "fileIndex": 25,
+     "file": "210-the_clash-charlie_don't_surf.flac",
+     "fileHint": "210-the_clash-charlie_don't_surf.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.86
+    },
+    "tr-27": {
+     "fileIndex": 26,
+     "file": "211-the_clash-rudie_can't_fail.flac",
+     "fileHint": "211-the_clash-rudie_can't_fail.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.86
+    },
+    "tr-28": {
+     "fileIndex": 27,
+     "file": "212-the_clash-stand_by_me.flac",
+     "fileHint": "212-the_clash-stand_by_me.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.86
+    },
+    "tr-29": {
+     "fileIndex": 28,
+     "file": "213-the_clash-brand_new_cadillac.flac",
+     "fileHint": "213-the_clash-brand_new_cadillac.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.86
+    },
+    "tr-1": {
+     "fileIndex": 0,
+     "file": "101-the_clash-london's_burning.flac",
+     "fileHint": "101-the_clash-london's_burning.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.82
+    },
+    "tr-5": {
+     "fileIndex": 4,
+     "file": "105-the_clash-janie_jones.flac",
+     "fileHint": "105-the_clash-janie_jones.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.82
+    },
+    "tr-7": {
+     "fileIndex": 6,
+     "file": "107-the_clash-complete_control.flac",
+     "fileHint": "107-the_clash-complete_control.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.82
+    },
+    "tr-8": {
+     "fileIndex": 7,
+     "file": "108-the_clash-tommy_gun.flac",
+     "fileHint": "108-the_clash-tommy_gun.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.82
+    },
+    "tr-11": {
+     "fileIndex": 10,
+     "file": "111-the_clash-white_riot.flac",
+     "fileHint": "111-the_clash-white_riot.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.82
+    },
+    "tr-16": {
+     "fileIndex": 15,
+     "file": "116-the_clash-career_opportunities.flac",
+     "fileHint": "116-the_clash-career_opportunities.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.82
+    },
+    "tr-17": {
+     "fileIndex": 16,
+     "file": "201-the_clash-london_calling.flac",
+     "fileHint": "201-the_clash-london_calling.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.82
+    },
+    "tr-24": {
+     "fileIndex": 23,
+     "file": "208-the_clash-armagideon_time.flac",
+     "fileHint": "208-the_clash-armagideon_time.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.82
+    },
+    "tr-25": {
+     "fileIndex": 24,
+     "file": "209-the_clash-spanish_bombs.flac",
+     "fileHint": "209-the_clash-spanish_bombs.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.82
+    },
+    "tr-31": {
+     "fileIndex": 30,
+     "file": "215-the_clash-groovy_times.flac",
+     "fileHint": "215-the_clash-groovy_times.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.82
+    },
+    "tr-15": {
+     "fileIndex": 14,
+     "file": "115-the_clash-bankrobber.flac",
+     "fileHint": "115-the_clash-bankrobber.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.73
+    }
+   },
+   "quality": {
+    "tier": "flac",
+    "codec": "FLAC",
+    "mime": "audio/flac",
+    "label": "FLAC · Lossless",
+    "points": 100,
+    "lossless": true
+   }
+  }
+ },
+ "folder-mp3 32": {
+  "byTitle": {
+   "matched": true,
+   "partial": false,
+   "isArchive": false,
+   "averageConfidence": 1,
+   "audioFileCount": 32,
+   "tracks": {
+    "tr-1": {
+     "fileIndex": 0,
+     "file": "The Clash - Hits Back/CD1/01 London's Burning.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/01 London's Burning.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-2": {
+     "fileIndex": 1,
+     "file": "The Clash - Hits Back/CD1/02 Safe European Home.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/02 Safe European Home.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-3": {
+     "fileIndex": 2,
+     "file": "The Clash - Hits Back/CD1/03 Know Your Rights.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/03 Know Your Rights.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-4": {
+     "fileIndex": 3,
+     "file": "The Clash - Hits Back/CD1/04 (White Man) In Hammersmith Palais.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/04 (White Man) In Hammersmith Palais.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-5": {
+     "fileIndex": 4,
+     "file": "The Clash - Hits Back/CD1/05 Janie Jones.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/05 Janie Jones.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-6": {
+     "fileIndex": 5,
+     "file": "The Clash - Hits Back/CD1/06 The Guns Of Brixton.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/06 The Guns Of Brixton.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-7": {
+     "fileIndex": 6,
+     "file": "The Clash - Hits Back/CD1/07 Complete Control.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/07 Complete Control.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-8": {
+     "fileIndex": 7,
+     "file": "The Clash - Hits Back/CD1/08 Tommy Gun.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/08 Tommy Gun.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-9": {
+     "fileIndex": 8,
+     "file": "The Clash - Hits Back/CD1/09 Clash City Rockers.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/09 Clash City Rockers.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-10": {
+     "fileIndex": 9,
+     "file": "The Clash - Hits Back/CD1/10 I Fought The Law.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/10 I Fought The Law.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-11": {
+     "fileIndex": 10,
+     "file": "The Clash - Hits Back/CD1/11 White Riot.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/11 White Riot.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-12": {
+     "fileIndex": 11,
+     "file": "The Clash - Hits Back/CD1/12 Should I Stay Or Should I Go.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/12 Should I Stay Or Should I Go.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-13": {
+     "fileIndex": 12,
+     "file": "The Clash - Hits Back/CD1/13 Rock The Casbah.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/13 Rock The Casbah.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-14": {
+     "fileIndex": 13,
+     "file": "The Clash - Hits Back/CD1/14 Train In Vain.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/14 Train In Vain.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-15": {
+     "fileIndex": 14,
+     "file": "The Clash - Hits Back/CD1/15 Bankrobber.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/15 Bankrobber.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-16": {
+     "fileIndex": 15,
+     "file": "The Clash - Hits Back/CD1/16 Career Opportunities.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/16 Career Opportunities.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-17": {
+     "fileIndex": 16,
+     "file": "The Clash - Hits Back/CD2/01 London Calling.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/01 London Calling.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-18": {
+     "fileIndex": 17,
+     "file": "The Clash - Hits Back/CD2/02 Straight To Hell.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/02 Straight To Hell.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-19": {
+     "fileIndex": 18,
+     "file": "The Clash - Hits Back/CD2/03 Hitsville U.K..mp3",
+     "fileHint": "The Clash - Hits Back/CD2/03 Hitsville U.K..mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-20": {
+     "fileIndex": 19,
+     "file": "The Clash - Hits Back/CD2/04 The Magnificent Seven.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/04 The Magnificent Seven.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-21": {
+     "fileIndex": 20,
+     "file": "The Clash - Hits Back/CD2/05 This Is Radio Clash.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/05 This Is Radio Clash.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-22": {
+     "fileIndex": 21,
+     "file": "The Clash - Hits Back/CD2/06 Lost In The Supermarket.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/06 Lost In The Supermarket.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-23": {
+     "fileIndex": 22,
+     "file": "The Clash - Hits Back/CD2/07 Police On My Back.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/07 Police On My Back.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-24": {
+     "fileIndex": 23,
+     "file": "The Clash - Hits Back/CD2/08 Armagideon Time.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/08 Armagideon Time.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-25": {
+     "fileIndex": 24,
+     "file": "The Clash - Hits Back/CD2/09 Spanish Bombs.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/09 Spanish Bombs.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-26": {
+     "fileIndex": 25,
+     "file": "The Clash - Hits Back/CD2/10 Charlie Don't Surf.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/10 Charlie Don't Surf.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-27": {
+     "fileIndex": 26,
+     "file": "The Clash - Hits Back/CD2/11 Rudie Can't Fail.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/11 Rudie Can't Fail.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-28": {
+     "fileIndex": 27,
+     "file": "The Clash - Hits Back/CD2/12 Stand By Me.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/12 Stand By Me.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-29": {
+     "fileIndex": 28,
+     "file": "The Clash - Hits Back/CD2/13 Brand New Cadillac.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/13 Brand New Cadillac.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-30": {
+     "fileIndex": 29,
+     "file": "The Clash - Hits Back/CD2/14 Julie's Been Working For The Drug Squad.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/14 Julie's Been Working For The Drug Squad.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-31": {
+     "fileIndex": 30,
+     "file": "The Clash - Hits Back/CD2/15 Groovy Times.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/15 Groovy Times.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-32": {
+     "fileIndex": 31,
+     "file": "The Clash - Hits Back/CD2/16 Gates Of The West.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/16 Gates Of The West.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    }
+   },
+   "quality": {
+    "tier": "lossy",
+    "codec": "MP3",
+    "mime": "audio/mpeg",
+    "label": "MP3",
+    "points": 45,
+    "lossless": false
+   }
+  },
+  "whole": {
+   "matched": true,
+   "partial": false,
+   "isArchive": false,
+   "averageConfidence": 1,
+   "audioFileCount": 32,
+   "tracks": {
+    "tr-1": {
+     "fileIndex": 0,
+     "file": "The Clash - Hits Back/CD1/01 London's Burning.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/01 London's Burning.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-2": {
+     "fileIndex": 1,
+     "file": "The Clash - Hits Back/CD1/02 Safe European Home.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/02 Safe European Home.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-3": {
+     "fileIndex": 2,
+     "file": "The Clash - Hits Back/CD1/03 Know Your Rights.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/03 Know Your Rights.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-4": {
+     "fileIndex": 3,
+     "file": "The Clash - Hits Back/CD1/04 (White Man) In Hammersmith Palais.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/04 (White Man) In Hammersmith Palais.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-5": {
+     "fileIndex": 4,
+     "file": "The Clash - Hits Back/CD1/05 Janie Jones.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/05 Janie Jones.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-6": {
+     "fileIndex": 5,
+     "file": "The Clash - Hits Back/CD1/06 The Guns Of Brixton.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/06 The Guns Of Brixton.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-7": {
+     "fileIndex": 6,
+     "file": "The Clash - Hits Back/CD1/07 Complete Control.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/07 Complete Control.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-8": {
+     "fileIndex": 7,
+     "file": "The Clash - Hits Back/CD1/08 Tommy Gun.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/08 Tommy Gun.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-9": {
+     "fileIndex": 8,
+     "file": "The Clash - Hits Back/CD1/09 Clash City Rockers.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/09 Clash City Rockers.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-10": {
+     "fileIndex": 9,
+     "file": "The Clash - Hits Back/CD1/10 I Fought The Law.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/10 I Fought The Law.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-11": {
+     "fileIndex": 10,
+     "file": "The Clash - Hits Back/CD1/11 White Riot.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/11 White Riot.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-12": {
+     "fileIndex": 11,
+     "file": "The Clash - Hits Back/CD1/12 Should I Stay Or Should I Go.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/12 Should I Stay Or Should I Go.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-13": {
+     "fileIndex": 12,
+     "file": "The Clash - Hits Back/CD1/13 Rock The Casbah.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/13 Rock The Casbah.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-14": {
+     "fileIndex": 13,
+     "file": "The Clash - Hits Back/CD1/14 Train In Vain.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/14 Train In Vain.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-15": {
+     "fileIndex": 14,
+     "file": "The Clash - Hits Back/CD1/15 Bankrobber.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/15 Bankrobber.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-16": {
+     "fileIndex": 15,
+     "file": "The Clash - Hits Back/CD1/16 Career Opportunities.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/16 Career Opportunities.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-17": {
+     "fileIndex": 16,
+     "file": "The Clash - Hits Back/CD2/01 London Calling.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/01 London Calling.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-18": {
+     "fileIndex": 17,
+     "file": "The Clash - Hits Back/CD2/02 Straight To Hell.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/02 Straight To Hell.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-19": {
+     "fileIndex": 18,
+     "file": "The Clash - Hits Back/CD2/03 Hitsville U.K..mp3",
+     "fileHint": "The Clash - Hits Back/CD2/03 Hitsville U.K..mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-20": {
+     "fileIndex": 19,
+     "file": "The Clash - Hits Back/CD2/04 The Magnificent Seven.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/04 The Magnificent Seven.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-21": {
+     "fileIndex": 20,
+     "file": "The Clash - Hits Back/CD2/05 This Is Radio Clash.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/05 This Is Radio Clash.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-22": {
+     "fileIndex": 21,
+     "file": "The Clash - Hits Back/CD2/06 Lost In The Supermarket.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/06 Lost In The Supermarket.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-23": {
+     "fileIndex": 22,
+     "file": "The Clash - Hits Back/CD2/07 Police On My Back.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/07 Police On My Back.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-24": {
+     "fileIndex": 23,
+     "file": "The Clash - Hits Back/CD2/08 Armagideon Time.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/08 Armagideon Time.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-25": {
+     "fileIndex": 24,
+     "file": "The Clash - Hits Back/CD2/09 Spanish Bombs.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/09 Spanish Bombs.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-26": {
+     "fileIndex": 25,
+     "file": "The Clash - Hits Back/CD2/10 Charlie Don't Surf.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/10 Charlie Don't Surf.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-27": {
+     "fileIndex": 26,
+     "file": "The Clash - Hits Back/CD2/11 Rudie Can't Fail.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/11 Rudie Can't Fail.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-28": {
+     "fileIndex": 27,
+     "file": "The Clash - Hits Back/CD2/12 Stand By Me.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/12 Stand By Me.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-29": {
+     "fileIndex": 28,
+     "file": "The Clash - Hits Back/CD2/13 Brand New Cadillac.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/13 Brand New Cadillac.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-30": {
+     "fileIndex": 29,
+     "file": "The Clash - Hits Back/CD2/14 Julie's Been Working For The Drug Squad.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/14 Julie's Been Working For The Drug Squad.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-31": {
+     "fileIndex": 30,
+     "file": "The Clash - Hits Back/CD2/15 Groovy Times.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/15 Groovy Times.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-32": {
+     "fileIndex": 31,
+     "file": "The Clash - Hits Back/CD2/16 Gates Of The West.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/16 Gates Of The West.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    }
+   },
+   "quality": {
+    "tier": "lossy",
+    "codec": "MP3",
+    "mime": "audio/mpeg",
+    "label": "MP3",
+    "points": 45,
+    "lossless": false
+   }
+  },
+  "wholeAgain": {
+   "matched": true,
+   "partial": false,
+   "isArchive": false,
+   "averageConfidence": 1,
+   "audioFileCount": 32,
+   "tracks": {
+    "tr-1": {
+     "fileIndex": 0,
+     "file": "The Clash - Hits Back/CD1/01 London's Burning.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/01 London's Burning.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-2": {
+     "fileIndex": 1,
+     "file": "The Clash - Hits Back/CD1/02 Safe European Home.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/02 Safe European Home.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-3": {
+     "fileIndex": 2,
+     "file": "The Clash - Hits Back/CD1/03 Know Your Rights.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/03 Know Your Rights.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-4": {
+     "fileIndex": 3,
+     "file": "The Clash - Hits Back/CD1/04 (White Man) In Hammersmith Palais.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/04 (White Man) In Hammersmith Palais.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-5": {
+     "fileIndex": 4,
+     "file": "The Clash - Hits Back/CD1/05 Janie Jones.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/05 Janie Jones.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-6": {
+     "fileIndex": 5,
+     "file": "The Clash - Hits Back/CD1/06 The Guns Of Brixton.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/06 The Guns Of Brixton.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-7": {
+     "fileIndex": 6,
+     "file": "The Clash - Hits Back/CD1/07 Complete Control.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/07 Complete Control.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-8": {
+     "fileIndex": 7,
+     "file": "The Clash - Hits Back/CD1/08 Tommy Gun.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/08 Tommy Gun.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-9": {
+     "fileIndex": 8,
+     "file": "The Clash - Hits Back/CD1/09 Clash City Rockers.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/09 Clash City Rockers.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-10": {
+     "fileIndex": 9,
+     "file": "The Clash - Hits Back/CD1/10 I Fought The Law.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/10 I Fought The Law.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-11": {
+     "fileIndex": 10,
+     "file": "The Clash - Hits Back/CD1/11 White Riot.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/11 White Riot.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-12": {
+     "fileIndex": 11,
+     "file": "The Clash - Hits Back/CD1/12 Should I Stay Or Should I Go.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/12 Should I Stay Or Should I Go.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-13": {
+     "fileIndex": 12,
+     "file": "The Clash - Hits Back/CD1/13 Rock The Casbah.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/13 Rock The Casbah.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-14": {
+     "fileIndex": 13,
+     "file": "The Clash - Hits Back/CD1/14 Train In Vain.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/14 Train In Vain.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-15": {
+     "fileIndex": 14,
+     "file": "The Clash - Hits Back/CD1/15 Bankrobber.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/15 Bankrobber.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-16": {
+     "fileIndex": 15,
+     "file": "The Clash - Hits Back/CD1/16 Career Opportunities.mp3",
+     "fileHint": "The Clash - Hits Back/CD1/16 Career Opportunities.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-17": {
+     "fileIndex": 16,
+     "file": "The Clash - Hits Back/CD2/01 London Calling.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/01 London Calling.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-18": {
+     "fileIndex": 17,
+     "file": "The Clash - Hits Back/CD2/02 Straight To Hell.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/02 Straight To Hell.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-19": {
+     "fileIndex": 18,
+     "file": "The Clash - Hits Back/CD2/03 Hitsville U.K..mp3",
+     "fileHint": "The Clash - Hits Back/CD2/03 Hitsville U.K..mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-20": {
+     "fileIndex": 19,
+     "file": "The Clash - Hits Back/CD2/04 The Magnificent Seven.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/04 The Magnificent Seven.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-21": {
+     "fileIndex": 20,
+     "file": "The Clash - Hits Back/CD2/05 This Is Radio Clash.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/05 This Is Radio Clash.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-22": {
+     "fileIndex": 21,
+     "file": "The Clash - Hits Back/CD2/06 Lost In The Supermarket.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/06 Lost In The Supermarket.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-23": {
+     "fileIndex": 22,
+     "file": "The Clash - Hits Back/CD2/07 Police On My Back.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/07 Police On My Back.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-24": {
+     "fileIndex": 23,
+     "file": "The Clash - Hits Back/CD2/08 Armagideon Time.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/08 Armagideon Time.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-25": {
+     "fileIndex": 24,
+     "file": "The Clash - Hits Back/CD2/09 Spanish Bombs.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/09 Spanish Bombs.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-26": {
+     "fileIndex": 25,
+     "file": "The Clash - Hits Back/CD2/10 Charlie Don't Surf.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/10 Charlie Don't Surf.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-27": {
+     "fileIndex": 26,
+     "file": "The Clash - Hits Back/CD2/11 Rudie Can't Fail.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/11 Rudie Can't Fail.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-28": {
+     "fileIndex": 27,
+     "file": "The Clash - Hits Back/CD2/12 Stand By Me.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/12 Stand By Me.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-29": {
+     "fileIndex": 28,
+     "file": "The Clash - Hits Back/CD2/13 Brand New Cadillac.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/13 Brand New Cadillac.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-30": {
+     "fileIndex": 29,
+     "file": "The Clash - Hits Back/CD2/14 Julie's Been Working For The Drug Squad.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/14 Julie's Been Working For The Drug Squad.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-31": {
+     "fileIndex": 30,
+     "file": "The Clash - Hits Back/CD2/15 Groovy Times.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/15 Groovy Times.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    },
+    "tr-32": {
+     "fileIndex": 31,
+     "file": "The Clash - Hits Back/CD2/16 Gates Of The West.mp3",
+     "fileHint": "The Clash - Hits Back/CD2/16 Gates Of The West.mp3",
+     "isArchiveMember": false,
+     "size": 8000000,
+     "mime": "audio/mpeg",
+     "confidence": 1
+    }
+   },
+   "quality": {
+    "tier": "lossy",
+    "codec": "MP3",
+    "mime": "audio/mpeg",
+    "label": "MP3",
+    "points": 45,
+    "lossless": false
+   }
+  }
+ },
+ "folder-flac 32": {
+  "byTitle": {
+   "matched": true,
+   "partial": false,
+   "isArchive": false,
+   "averageConfidence": 1,
+   "audioFileCount": 32,
+   "tracks": {
+    "tr-1": {
+     "fileIndex": 0,
+     "file": "01 - The Clash - London's Burning.flac",
+     "fileHint": "01 - The Clash - London's Burning.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-2": {
+     "fileIndex": 1,
+     "file": "02 - The Clash - Safe European Home.flac",
+     "fileHint": "02 - The Clash - Safe European Home.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-3": {
+     "fileIndex": 2,
+     "file": "03 - The Clash - Know Your Rights.flac",
+     "fileHint": "03 - The Clash - Know Your Rights.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-4": {
+     "fileIndex": 3,
+     "file": "04 - The Clash - (White Man) In Hammersmith Palais.flac",
+     "fileHint": "04 - The Clash - (White Man) In Hammersmith Palais.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-5": {
+     "fileIndex": 4,
+     "file": "05 - The Clash - Janie Jones.flac",
+     "fileHint": "05 - The Clash - Janie Jones.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-6": {
+     "fileIndex": 5,
+     "file": "06 - The Clash - The Guns Of Brixton.flac",
+     "fileHint": "06 - The Clash - The Guns Of Brixton.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-7": {
+     "fileIndex": 6,
+     "file": "07 - The Clash - Complete Control.flac",
+     "fileHint": "07 - The Clash - Complete Control.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-8": {
+     "fileIndex": 7,
+     "file": "08 - The Clash - Tommy Gun.flac",
+     "fileHint": "08 - The Clash - Tommy Gun.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-9": {
+     "fileIndex": 8,
+     "file": "09 - The Clash - Clash City Rockers.flac",
+     "fileHint": "09 - The Clash - Clash City Rockers.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-10": {
+     "fileIndex": 9,
+     "file": "10 - The Clash - I Fought The Law.flac",
+     "fileHint": "10 - The Clash - I Fought The Law.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-11": {
+     "fileIndex": 10,
+     "file": "11 - The Clash - White Riot.flac",
+     "fileHint": "11 - The Clash - White Riot.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-12": {
+     "fileIndex": 11,
+     "file": "12 - The Clash - Should I Stay Or Should I Go.flac",
+     "fileHint": "12 - The Clash - Should I Stay Or Should I Go.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-13": {
+     "fileIndex": 12,
+     "file": "13 - The Clash - Rock The Casbah.flac",
+     "fileHint": "13 - The Clash - Rock The Casbah.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-14": {
+     "fileIndex": 13,
+     "file": "14 - The Clash - Train In Vain.flac",
+     "fileHint": "14 - The Clash - Train In Vain.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-15": {
+     "fileIndex": 14,
+     "file": "15 - The Clash - Bankrobber.flac",
+     "fileHint": "15 - The Clash - Bankrobber.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-16": {
+     "fileIndex": 15,
+     "file": "16 - The Clash - Career Opportunities.flac",
+     "fileHint": "16 - The Clash - Career Opportunities.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-17": {
+     "fileIndex": 16,
+     "file": "17 - The Clash - London Calling.flac",
+     "fileHint": "17 - The Clash - London Calling.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-18": {
+     "fileIndex": 17,
+     "file": "18 - The Clash - Straight To Hell.flac",
+     "fileHint": "18 - The Clash - Straight To Hell.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-19": {
+     "fileIndex": 18,
+     "file": "19 - The Clash - Hitsville U.K..flac",
+     "fileHint": "19 - The Clash - Hitsville U.K..flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-20": {
+     "fileIndex": 19,
+     "file": "20 - The Clash - The Magnificent Seven.flac",
+     "fileHint": "20 - The Clash - The Magnificent Seven.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-21": {
+     "fileIndex": 20,
+     "file": "21 - The Clash - This Is Radio Clash.flac",
+     "fileHint": "21 - The Clash - This Is Radio Clash.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-22": {
+     "fileIndex": 21,
+     "file": "22 - The Clash - Lost In The Supermarket.flac",
+     "fileHint": "22 - The Clash - Lost In The Supermarket.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-23": {
+     "fileIndex": 22,
+     "file": "23 - The Clash - Police On My Back.flac",
+     "fileHint": "23 - The Clash - Police On My Back.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-24": {
+     "fileIndex": 23,
+     "file": "24 - The Clash - Armagideon Time.flac",
+     "fileHint": "24 - The Clash - Armagideon Time.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-25": {
+     "fileIndex": 24,
+     "file": "25 - The Clash - Spanish Bombs.flac",
+     "fileHint": "25 - The Clash - Spanish Bombs.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-26": {
+     "fileIndex": 25,
+     "file": "26 - The Clash - Charlie Don't Surf.flac",
+     "fileHint": "26 - The Clash - Charlie Don't Surf.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-27": {
+     "fileIndex": 26,
+     "file": "27 - The Clash - Rudie Can't Fail.flac",
+     "fileHint": "27 - The Clash - Rudie Can't Fail.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-28": {
+     "fileIndex": 27,
+     "file": "28 - The Clash - Stand By Me.flac",
+     "fileHint": "28 - The Clash - Stand By Me.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-29": {
+     "fileIndex": 28,
+     "file": "29 - The Clash - Brand New Cadillac.flac",
+     "fileHint": "29 - The Clash - Brand New Cadillac.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-30": {
+     "fileIndex": 29,
+     "file": "30 - The Clash - Julie's Been Working For The Drug Squad.flac",
+     "fileHint": "30 - The Clash - Julie's Been Working For The Drug Squad.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-31": {
+     "fileIndex": 30,
+     "file": "31 - The Clash - Groovy Times.flac",
+     "fileHint": "31 - The Clash - Groovy Times.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-32": {
+     "fileIndex": 31,
+     "file": "32 - The Clash - Gates Of The West.flac",
+     "fileHint": "32 - The Clash - Gates Of The West.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    }
+   },
+   "quality": {
+    "tier": "flac",
+    "codec": "FLAC",
+    "mime": "audio/flac",
+    "label": "FLAC · Lossless",
+    "points": 100,
+    "lossless": true
+   }
+  },
+  "whole": {
+   "matched": true,
+   "partial": false,
+   "isArchive": false,
+   "averageConfidence": 0.97,
+   "audioFileCount": 32,
+   "tracks": {
+    "tr-1": {
+     "fileIndex": 0,
+     "file": "01 - The Clash - London's Burning.flac",
+     "fileHint": "01 - The Clash - London's Burning.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-2": {
+     "fileIndex": 1,
+     "file": "02 - The Clash - Safe European Home.flac",
+     "fileHint": "02 - The Clash - Safe European Home.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-3": {
+     "fileIndex": 2,
+     "file": "03 - The Clash - Know Your Rights.flac",
+     "fileHint": "03 - The Clash - Know Your Rights.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-4": {
+     "fileIndex": 3,
+     "file": "04 - The Clash - (White Man) In Hammersmith Palais.flac",
+     "fileHint": "04 - The Clash - (White Man) In Hammersmith Palais.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-5": {
+     "fileIndex": 4,
+     "file": "05 - The Clash - Janie Jones.flac",
+     "fileHint": "05 - The Clash - Janie Jones.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-6": {
+     "fileIndex": 5,
+     "file": "06 - The Clash - The Guns Of Brixton.flac",
+     "fileHint": "06 - The Clash - The Guns Of Brixton.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-7": {
+     "fileIndex": 6,
+     "file": "07 - The Clash - Complete Control.flac",
+     "fileHint": "07 - The Clash - Complete Control.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-8": {
+     "fileIndex": 7,
+     "file": "08 - The Clash - Tommy Gun.flac",
+     "fileHint": "08 - The Clash - Tommy Gun.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-9": {
+     "fileIndex": 8,
+     "file": "09 - The Clash - Clash City Rockers.flac",
+     "fileHint": "09 - The Clash - Clash City Rockers.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-10": {
+     "fileIndex": 9,
+     "file": "10 - The Clash - I Fought The Law.flac",
+     "fileHint": "10 - The Clash - I Fought The Law.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-11": {
+     "fileIndex": 10,
+     "file": "11 - The Clash - White Riot.flac",
+     "fileHint": "11 - The Clash - White Riot.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-12": {
+     "fileIndex": 11,
+     "file": "12 - The Clash - Should I Stay Or Should I Go.flac",
+     "fileHint": "12 - The Clash - Should I Stay Or Should I Go.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-13": {
+     "fileIndex": 12,
+     "file": "13 - The Clash - Rock The Casbah.flac",
+     "fileHint": "13 - The Clash - Rock The Casbah.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-14": {
+     "fileIndex": 13,
+     "file": "14 - The Clash - Train In Vain.flac",
+     "fileHint": "14 - The Clash - Train In Vain.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-15": {
+     "fileIndex": 14,
+     "file": "15 - The Clash - Bankrobber.flac",
+     "fileHint": "15 - The Clash - Bankrobber.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-16": {
+     "fileIndex": 15,
+     "file": "16 - The Clash - Career Opportunities.flac",
+     "fileHint": "16 - The Clash - Career Opportunities.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-17": {
+     "fileIndex": 16,
+     "file": "17 - The Clash - London Calling.flac",
+     "fileHint": "17 - The Clash - London Calling.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-18": {
+     "fileIndex": 17,
+     "file": "18 - The Clash - Straight To Hell.flac",
+     "fileHint": "18 - The Clash - Straight To Hell.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-19": {
+     "fileIndex": 18,
+     "file": "19 - The Clash - Hitsville U.K..flac",
+     "fileHint": "19 - The Clash - Hitsville U.K..flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-20": {
+     "fileIndex": 19,
+     "file": "20 - The Clash - The Magnificent Seven.flac",
+     "fileHint": "20 - The Clash - The Magnificent Seven.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-21": {
+     "fileIndex": 20,
+     "file": "21 - The Clash - This Is Radio Clash.flac",
+     "fileHint": "21 - The Clash - This Is Radio Clash.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-22": {
+     "fileIndex": 21,
+     "file": "22 - The Clash - Lost In The Supermarket.flac",
+     "fileHint": "22 - The Clash - Lost In The Supermarket.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-23": {
+     "fileIndex": 22,
+     "file": "23 - The Clash - Police On My Back.flac",
+     "fileHint": "23 - The Clash - Police On My Back.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-24": {
+     "fileIndex": 23,
+     "file": "24 - The Clash - Armagideon Time.flac",
+     "fileHint": "24 - The Clash - Armagideon Time.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-25": {
+     "fileIndex": 24,
+     "file": "25 - The Clash - Spanish Bombs.flac",
+     "fileHint": "25 - The Clash - Spanish Bombs.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-26": {
+     "fileIndex": 25,
+     "file": "26 - The Clash - Charlie Don't Surf.flac",
+     "fileHint": "26 - The Clash - Charlie Don't Surf.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-27": {
+     "fileIndex": 26,
+     "file": "27 - The Clash - Rudie Can't Fail.flac",
+     "fileHint": "27 - The Clash - Rudie Can't Fail.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-28": {
+     "fileIndex": 27,
+     "file": "28 - The Clash - Stand By Me.flac",
+     "fileHint": "28 - The Clash - Stand By Me.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-29": {
+     "fileIndex": 28,
+     "file": "29 - The Clash - Brand New Cadillac.flac",
+     "fileHint": "29 - The Clash - Brand New Cadillac.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-30": {
+     "fileIndex": 29,
+     "file": "30 - The Clash - Julie's Been Working For The Drug Squad.flac",
+     "fileHint": "30 - The Clash - Julie's Been Working For The Drug Squad.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-31": {
+     "fileIndex": 30,
+     "file": "31 - The Clash - Groovy Times.flac",
+     "fileHint": "31 - The Clash - Groovy Times.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-32": {
+     "fileIndex": 31,
+     "file": "32 - The Clash - Gates Of The West.flac",
+     "fileHint": "32 - The Clash - Gates Of The West.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    }
+   },
+   "quality": {
+    "tier": "flac",
+    "codec": "FLAC",
+    "mime": "audio/flac",
+    "label": "FLAC · Lossless",
+    "points": 100,
+    "lossless": true
+   }
+  },
+  "wholeAgain": {
+   "matched": true,
+   "partial": false,
+   "isArchive": false,
+   "averageConfidence": 0.97,
+   "audioFileCount": 32,
+   "tracks": {
+    "tr-1": {
+     "fileIndex": 0,
+     "file": "01 - The Clash - London's Burning.flac",
+     "fileHint": "01 - The Clash - London's Burning.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-2": {
+     "fileIndex": 1,
+     "file": "02 - The Clash - Safe European Home.flac",
+     "fileHint": "02 - The Clash - Safe European Home.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-3": {
+     "fileIndex": 2,
+     "file": "03 - The Clash - Know Your Rights.flac",
+     "fileHint": "03 - The Clash - Know Your Rights.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-4": {
+     "fileIndex": 3,
+     "file": "04 - The Clash - (White Man) In Hammersmith Palais.flac",
+     "fileHint": "04 - The Clash - (White Man) In Hammersmith Palais.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-5": {
+     "fileIndex": 4,
+     "file": "05 - The Clash - Janie Jones.flac",
+     "fileHint": "05 - The Clash - Janie Jones.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-6": {
+     "fileIndex": 5,
+     "file": "06 - The Clash - The Guns Of Brixton.flac",
+     "fileHint": "06 - The Clash - The Guns Of Brixton.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-7": {
+     "fileIndex": 6,
+     "file": "07 - The Clash - Complete Control.flac",
+     "fileHint": "07 - The Clash - Complete Control.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-8": {
+     "fileIndex": 7,
+     "file": "08 - The Clash - Tommy Gun.flac",
+     "fileHint": "08 - The Clash - Tommy Gun.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-9": {
+     "fileIndex": 8,
+     "file": "09 - The Clash - Clash City Rockers.flac",
+     "fileHint": "09 - The Clash - Clash City Rockers.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-10": {
+     "fileIndex": 9,
+     "file": "10 - The Clash - I Fought The Law.flac",
+     "fileHint": "10 - The Clash - I Fought The Law.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-11": {
+     "fileIndex": 10,
+     "file": "11 - The Clash - White Riot.flac",
+     "fileHint": "11 - The Clash - White Riot.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-12": {
+     "fileIndex": 11,
+     "file": "12 - The Clash - Should I Stay Or Should I Go.flac",
+     "fileHint": "12 - The Clash - Should I Stay Or Should I Go.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-13": {
+     "fileIndex": 12,
+     "file": "13 - The Clash - Rock The Casbah.flac",
+     "fileHint": "13 - The Clash - Rock The Casbah.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-14": {
+     "fileIndex": 13,
+     "file": "14 - The Clash - Train In Vain.flac",
+     "fileHint": "14 - The Clash - Train In Vain.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-15": {
+     "fileIndex": 14,
+     "file": "15 - The Clash - Bankrobber.flac",
+     "fileHint": "15 - The Clash - Bankrobber.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-16": {
+     "fileIndex": 15,
+     "file": "16 - The Clash - Career Opportunities.flac",
+     "fileHint": "16 - The Clash - Career Opportunities.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-17": {
+     "fileIndex": 16,
+     "file": "17 - The Clash - London Calling.flac",
+     "fileHint": "17 - The Clash - London Calling.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-18": {
+     "fileIndex": 17,
+     "file": "18 - The Clash - Straight To Hell.flac",
+     "fileHint": "18 - The Clash - Straight To Hell.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-19": {
+     "fileIndex": 18,
+     "file": "19 - The Clash - Hitsville U.K..flac",
+     "fileHint": "19 - The Clash - Hitsville U.K..flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-20": {
+     "fileIndex": 19,
+     "file": "20 - The Clash - The Magnificent Seven.flac",
+     "fileHint": "20 - The Clash - The Magnificent Seven.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-21": {
+     "fileIndex": 20,
+     "file": "21 - The Clash - This Is Radio Clash.flac",
+     "fileHint": "21 - The Clash - This Is Radio Clash.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-22": {
+     "fileIndex": 21,
+     "file": "22 - The Clash - Lost In The Supermarket.flac",
+     "fileHint": "22 - The Clash - Lost In The Supermarket.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-23": {
+     "fileIndex": 22,
+     "file": "23 - The Clash - Police On My Back.flac",
+     "fileHint": "23 - The Clash - Police On My Back.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-24": {
+     "fileIndex": 23,
+     "file": "24 - The Clash - Armagideon Time.flac",
+     "fileHint": "24 - The Clash - Armagideon Time.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-25": {
+     "fileIndex": 24,
+     "file": "25 - The Clash - Spanish Bombs.flac",
+     "fileHint": "25 - The Clash - Spanish Bombs.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-26": {
+     "fileIndex": 25,
+     "file": "26 - The Clash - Charlie Don't Surf.flac",
+     "fileHint": "26 - The Clash - Charlie Don't Surf.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-27": {
+     "fileIndex": 26,
+     "file": "27 - The Clash - Rudie Can't Fail.flac",
+     "fileHint": "27 - The Clash - Rudie Can't Fail.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-28": {
+     "fileIndex": 27,
+     "file": "28 - The Clash - Stand By Me.flac",
+     "fileHint": "28 - The Clash - Stand By Me.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-29": {
+     "fileIndex": 28,
+     "file": "29 - The Clash - Brand New Cadillac.flac",
+     "fileHint": "29 - The Clash - Brand New Cadillac.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-30": {
+     "fileIndex": 29,
+     "file": "30 - The Clash - Julie's Been Working For The Drug Squad.flac",
+     "fileHint": "30 - The Clash - Julie's Been Working For The Drug Squad.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-31": {
+     "fileIndex": 30,
+     "file": "31 - The Clash - Groovy Times.flac",
+     "fileHint": "31 - The Clash - Groovy Times.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-32": {
+     "fileIndex": 31,
+     "file": "32 - The Clash - Gates Of The West.flac",
+     "fileHint": "32 - The Clash - Gates Of The West.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    }
+   },
+   "quality": {
+    "tier": "flac",
+    "codec": "FLAC",
+    "mime": "audio/flac",
+    "label": "FLAC · Lossless",
+    "points": 100,
+    "lossless": true
+   }
+  }
+ },
+ "folder-flac 18": {
+  "byTitle": {
+   "matched": true,
+   "partial": false,
+   "isArchive": false,
+   "averageConfidence": 1,
+   "audioFileCount": 18,
+   "tracks": {
+    "tr-1": {
+     "fileIndex": 0,
+     "file": "01 - The Clash - London's Burning.flac",
+     "fileHint": "01 - The Clash - London's Burning.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-2": {
+     "fileIndex": 1,
+     "file": "02 - The Clash - Safe European Home.flac",
+     "fileHint": "02 - The Clash - Safe European Home.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-3": {
+     "fileIndex": 2,
+     "file": "03 - The Clash - Know Your Rights.flac",
+     "fileHint": "03 - The Clash - Know Your Rights.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-4": {
+     "fileIndex": 3,
+     "file": "04 - The Clash - (White Man) In Hammersmith Palais.flac",
+     "fileHint": "04 - The Clash - (White Man) In Hammersmith Palais.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-5": {
+     "fileIndex": 4,
+     "file": "05 - The Clash - Janie Jones.flac",
+     "fileHint": "05 - The Clash - Janie Jones.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-6": {
+     "fileIndex": 5,
+     "file": "06 - The Clash - The Guns Of Brixton.flac",
+     "fileHint": "06 - The Clash - The Guns Of Brixton.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-7": {
+     "fileIndex": 6,
+     "file": "07 - The Clash - Complete Control.flac",
+     "fileHint": "07 - The Clash - Complete Control.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-8": {
+     "fileIndex": 7,
+     "file": "08 - The Clash - Tommy Gun.flac",
+     "fileHint": "08 - The Clash - Tommy Gun.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-9": {
+     "fileIndex": 8,
+     "file": "09 - The Clash - Clash City Rockers.flac",
+     "fileHint": "09 - The Clash - Clash City Rockers.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-10": {
+     "fileIndex": 9,
+     "file": "10 - The Clash - I Fought The Law.flac",
+     "fileHint": "10 - The Clash - I Fought The Law.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-11": {
+     "fileIndex": 10,
+     "file": "11 - The Clash - White Riot.flac",
+     "fileHint": "11 - The Clash - White Riot.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-12": {
+     "fileIndex": 11,
+     "file": "12 - The Clash - Should I Stay Or Should I Go.flac",
+     "fileHint": "12 - The Clash - Should I Stay Or Should I Go.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-13": {
+     "fileIndex": 12,
+     "file": "13 - The Clash - Rock The Casbah.flac",
+     "fileHint": "13 - The Clash - Rock The Casbah.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-14": {
+     "fileIndex": 13,
+     "file": "14 - The Clash - Train In Vain.flac",
+     "fileHint": "14 - The Clash - Train In Vain.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-15": {
+     "fileIndex": 14,
+     "file": "15 - The Clash - Bankrobber.flac",
+     "fileHint": "15 - The Clash - Bankrobber.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-16": {
+     "fileIndex": 15,
+     "file": "16 - The Clash - Career Opportunities.flac",
+     "fileHint": "16 - The Clash - Career Opportunities.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-17": {
+     "fileIndex": 16,
+     "file": "17 - The Clash - London Calling.flac",
+     "fileHint": "17 - The Clash - London Calling.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-18": {
+     "fileIndex": 17,
+     "file": "18 - The Clash - Straight To Hell.flac",
+     "fileHint": "18 - The Clash - Straight To Hell.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    }
+   },
+   "quality": {
+    "tier": "flac",
+    "codec": "FLAC",
+    "mime": "audio/flac",
+    "label": "FLAC · Lossless",
+    "points": 100,
+    "lossless": true
+   }
+  },
+  "whole": {
+   "matched": true,
+   "partial": false,
+   "isArchive": false,
+   "averageConfidence": 0.99,
+   "audioFileCount": 18,
+   "tracks": {
+    "tr-1": {
+     "fileIndex": 0,
+     "file": "01 - The Clash - London's Burning.flac",
+     "fileHint": "01 - The Clash - London's Burning.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-2": {
+     "fileIndex": 1,
+     "file": "02 - The Clash - Safe European Home.flac",
+     "fileHint": "02 - The Clash - Safe European Home.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-3": {
+     "fileIndex": 2,
+     "file": "03 - The Clash - Know Your Rights.flac",
+     "fileHint": "03 - The Clash - Know Your Rights.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-4": {
+     "fileIndex": 3,
+     "file": "04 - The Clash - (White Man) In Hammersmith Palais.flac",
+     "fileHint": "04 - The Clash - (White Man) In Hammersmith Palais.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-5": {
+     "fileIndex": 4,
+     "file": "05 - The Clash - Janie Jones.flac",
+     "fileHint": "05 - The Clash - Janie Jones.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-6": {
+     "fileIndex": 5,
+     "file": "06 - The Clash - The Guns Of Brixton.flac",
+     "fileHint": "06 - The Clash - The Guns Of Brixton.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-7": {
+     "fileIndex": 6,
+     "file": "07 - The Clash - Complete Control.flac",
+     "fileHint": "07 - The Clash - Complete Control.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-8": {
+     "fileIndex": 7,
+     "file": "08 - The Clash - Tommy Gun.flac",
+     "fileHint": "08 - The Clash - Tommy Gun.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-9": {
+     "fileIndex": 8,
+     "file": "09 - The Clash - Clash City Rockers.flac",
+     "fileHint": "09 - The Clash - Clash City Rockers.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-10": {
+     "fileIndex": 9,
+     "file": "10 - The Clash - I Fought The Law.flac",
+     "fileHint": "10 - The Clash - I Fought The Law.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-11": {
+     "fileIndex": 10,
+     "file": "11 - The Clash - White Riot.flac",
+     "fileHint": "11 - The Clash - White Riot.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-12": {
+     "fileIndex": 11,
+     "file": "12 - The Clash - Should I Stay Or Should I Go.flac",
+     "fileHint": "12 - The Clash - Should I Stay Or Should I Go.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-13": {
+     "fileIndex": 12,
+     "file": "13 - The Clash - Rock The Casbah.flac",
+     "fileHint": "13 - The Clash - Rock The Casbah.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-14": {
+     "fileIndex": 13,
+     "file": "14 - The Clash - Train In Vain.flac",
+     "fileHint": "14 - The Clash - Train In Vain.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-15": {
+     "fileIndex": 14,
+     "file": "15 - The Clash - Bankrobber.flac",
+     "fileHint": "15 - The Clash - Bankrobber.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-16": {
+     "fileIndex": 15,
+     "file": "16 - The Clash - Career Opportunities.flac",
+     "fileHint": "16 - The Clash - Career Opportunities.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-17": {
+     "fileIndex": 16,
+     "file": "17 - The Clash - London Calling.flac",
+     "fileHint": "17 - The Clash - London Calling.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-18": {
+     "fileIndex": 17,
+     "file": "18 - The Clash - Straight To Hell.flac",
+     "fileHint": "18 - The Clash - Straight To Hell.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    }
+   },
+   "quality": {
+    "tier": "flac",
+    "codec": "FLAC",
+    "mime": "audio/flac",
+    "label": "FLAC · Lossless",
+    "points": 100,
+    "lossless": true
+   }
+  },
+  "wholeAgain": {
+   "matched": true,
+   "partial": false,
+   "isArchive": false,
+   "averageConfidence": 0.99,
+   "audioFileCount": 18,
+   "tracks": {
+    "tr-1": {
+     "fileIndex": 0,
+     "file": "01 - The Clash - London's Burning.flac",
+     "fileHint": "01 - The Clash - London's Burning.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-2": {
+     "fileIndex": 1,
+     "file": "02 - The Clash - Safe European Home.flac",
+     "fileHint": "02 - The Clash - Safe European Home.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-3": {
+     "fileIndex": 2,
+     "file": "03 - The Clash - Know Your Rights.flac",
+     "fileHint": "03 - The Clash - Know Your Rights.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-4": {
+     "fileIndex": 3,
+     "file": "04 - The Clash - (White Man) In Hammersmith Palais.flac",
+     "fileHint": "04 - The Clash - (White Man) In Hammersmith Palais.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-5": {
+     "fileIndex": 4,
+     "file": "05 - The Clash - Janie Jones.flac",
+     "fileHint": "05 - The Clash - Janie Jones.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-6": {
+     "fileIndex": 5,
+     "file": "06 - The Clash - The Guns Of Brixton.flac",
+     "fileHint": "06 - The Clash - The Guns Of Brixton.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-7": {
+     "fileIndex": 6,
+     "file": "07 - The Clash - Complete Control.flac",
+     "fileHint": "07 - The Clash - Complete Control.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-8": {
+     "fileIndex": 7,
+     "file": "08 - The Clash - Tommy Gun.flac",
+     "fileHint": "08 - The Clash - Tommy Gun.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-9": {
+     "fileIndex": 8,
+     "file": "09 - The Clash - Clash City Rockers.flac",
+     "fileHint": "09 - The Clash - Clash City Rockers.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-10": {
+     "fileIndex": 9,
+     "file": "10 - The Clash - I Fought The Law.flac",
+     "fileHint": "10 - The Clash - I Fought The Law.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-11": {
+     "fileIndex": 10,
+     "file": "11 - The Clash - White Riot.flac",
+     "fileHint": "11 - The Clash - White Riot.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-12": {
+     "fileIndex": 11,
+     "file": "12 - The Clash - Should I Stay Or Should I Go.flac",
+     "fileHint": "12 - The Clash - Should I Stay Or Should I Go.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-13": {
+     "fileIndex": 12,
+     "file": "13 - The Clash - Rock The Casbah.flac",
+     "fileHint": "13 - The Clash - Rock The Casbah.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-14": {
+     "fileIndex": 13,
+     "file": "14 - The Clash - Train In Vain.flac",
+     "fileHint": "14 - The Clash - Train In Vain.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-15": {
+     "fileIndex": 14,
+     "file": "15 - The Clash - Bankrobber.flac",
+     "fileHint": "15 - The Clash - Bankrobber.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-16": {
+     "fileIndex": 15,
+     "file": "16 - The Clash - Career Opportunities.flac",
+     "fileHint": "16 - The Clash - Career Opportunities.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-17": {
+     "fileIndex": 16,
+     "file": "17 - The Clash - London Calling.flac",
+     "fileHint": "17 - The Clash - London Calling.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    },
+    "tr-18": {
+     "fileIndex": 17,
+     "file": "18 - The Clash - Straight To Hell.flac",
+     "fileHint": "18 - The Clash - Straight To Hell.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 0.95
+    }
+   },
+   "quality": {
+    "tier": "flac",
+    "codec": "FLAC",
+    "mime": "audio/flac",
+    "label": "FLAC · Lossless",
+    "points": 100,
+    "lossless": true
+   }
+  }
+ },
+ "tricky 32": {
+  "byTitle": {
+   "matched": true,
+   "partial": true,
+   "isArchive": false,
+   "averageConfidence": 1,
+   "audioFileCount": 32,
+   "tracks": {
+    "tr-1": {
+     "fileIndex": 0,
+     "file": "01 - The Clash - London's Burning.flac",
+     "fileHint": "01 - The Clash - London's Burning.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-3": {
+     "fileIndex": 2,
+     "file": "03 - The Clash - Know Your Rights.flac",
+     "fileHint": "03 - The Clash - Know Your Rights.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-5": {
+     "fileIndex": 4,
+     "file": "05 - The Clash - Janie Jones.flac",
+     "fileHint": "05 - The Clash - Janie Jones.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-7": {
+     "fileIndex": 6,
+     "file": "07 - The Clash - Complete Control.flac",
+     "fileHint": "07 - The Clash - Complete Control.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-8": {
+     "fileIndex": 7,
+     "file": "08 - The Clash - Tommy Gun.flac",
+     "fileHint": "08 - The Clash - Tommy Gun.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-9": {
+     "fileIndex": 8,
+     "file": "09 - The Clash - Clash City Rockers.flac",
+     "fileHint": "09 - The Clash - Clash City Rockers.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-11": {
+     "fileIndex": 10,
+     "file": "11 - The Clash - White Riot.flac",
+     "fileHint": "11 - The Clash - White Riot.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-12": {
+     "fileIndex": 11,
+     "file": "12 - Joe Strummer - Should I Stay Or Should I Go.flac",
+     "fileHint": "12 - Joe Strummer - Should I Stay Or Should I Go.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-13": {
+     "fileIndex": 12,
+     "file": "13 - The Clash - Rock The Casbah.flac",
+     "fileHint": "13 - The Clash - Rock The Casbah.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-15": {
+     "fileIndex": 14,
+     "file": "15 - The Clash - Bankrobber.flac",
+     "fileHint": "15 - The Clash - Bankrobber.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-16": {
+     "fileIndex": 15,
+     "file": "16 - The Clash - Caréér Opportunitiés.flac",
+     "fileHint": "16 - The Clash - Caréér Opportunitiés.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-17": {
+     "fileIndex": 16,
+     "file": "17 - The Clash - London Calling.flac",
+     "fileHint": "17 - The Clash - London Calling.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-19": {
+     "fileIndex": 18,
+     "file": "19 - The Clash - Hitsville U.K..flac",
+     "fileHint": "19 - The Clash - Hitsville U.K..flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-21": {
+     "fileIndex": 20,
+     "file": "21 - The Clash - This Is Radio Clash.flac",
+     "fileHint": "21 - The Clash - This Is Radio Clash.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-23": {
+     "fileIndex": 22,
+     "file": "23 - The Clash - Police On My Back.flac",
+     "fileHint": "23 - The Clash - Police On My Back.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-24": {
+     "fileIndex": 23,
+     "file": "24 - The Clash - Armagidéon Timé.flac",
+     "fileHint": "24 - The Clash - Armagidéon Timé.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-25": {
+     "fileIndex": 24,
+     "file": "25 - The Clash - Spanish Bombs.flac",
+     "fileHint": "25 - The Clash - Spanish Bombs.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-27": {
+     "fileIndex": 26,
+     "file": "27 - The Clash - Rudie Can't Fail.flac",
+     "fileHint": "27 - The Clash - Rudie Can't Fail.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-29": {
+     "fileIndex": 28,
+     "file": "29 - The Clash - Brand New Cadillac.flac",
+     "fileHint": "29 - The Clash - Brand New Cadillac.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-31": {
+     "fileIndex": 30,
+     "file": "31 - The Clash - Groovy Times.flac",
+     "fileHint": "31 - The Clash - Groovy Times.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    },
+    "tr-32": {
+     "fileIndex": 31,
+     "file": "32 - The Clash - Gatés Of Thé Wést.flac",
+     "fileHint": "32 - The Clash - Gatés Of Thé Wést.flac",
+     "isArchiveMember": false,
+     "size": 28000000,
+     "mime": "audio/flac",
+     "confidence": 1
+    }
+   },
+   "quality": {
+    "tier": "flac",
+    "codec": "FLAC",
+    "mime": "audio/flac",
+    "label": "FLAC · Lossless",
+    "points": 100,
+    "lossless": true
+   }
+  },
+  "whole": {
+   "matched": false,
+   "reason": "only mapped 24/32 tracks cleanly",
+   "averageConfidence": 0,
+   "audioFileCount": 0,
+   "tracks": {},
+   "quality": {
+    "tier": "flac",
+    "codec": "FLAC",
+    "mime": "audio/flac",
+    "label": "FLAC · Lossless",
+    "points": 100,
+    "lossless": true
+   }
+  },
+  "wholeAgain": {
+   "matched": false,
+   "reason": "only mapped 24/32 tracks cleanly",
+   "averageConfidence": 0,
+   "audioFileCount": 0,
+   "tracks": {},
+   "quality": {
+    "tier": "flac",
+    "codec": "FLAC",
+    "mime": "audio/flac",
+    "label": "FLAC · Lossless",
+    "points": 100,
+    "lossless": true
+   }
+  }
+ }
+}
