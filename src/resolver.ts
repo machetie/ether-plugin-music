@@ -186,8 +186,12 @@ const MAX_VERIFIED_TO_STOP = 3;
 const MAX_ALBUM_RESUMES = 3;
 /** A candidate's usenet_check is put off to the next slice at most this often; then it is verified with health unknown. */
 const MAX_CHECK_DEFERRALS = 2;
-/** A usenet_check the host answers "still running" (started, no verdict) is polled at most this often; then it is verified with health unknown. Counted apart from MAX_CHECK_DEFERRALS. */
-const MAX_PENDING_CHECK_POLLS = 4;
+/** A usenet_check the host answers "still running" (started, no verdict) is given up by time (PENDING_CHECK_GIVE_UP_MS); this count is only a safety net should the clock misbehave. Counted apart from MAX_CHECK_DEFERRALS. */
+const MAX_PENDING_CHECK_POLLS = 20;
+/** The host may answer "still running" after only its ~250 ms wait floor: a pending listing or check is not asked again sooner than this after the last such answer. */
+const PENDING_REASK_MIN_MS = 2000;
+/** A check still running this long after the host's first "still running" answer is verified unchecked (the host's check timeout is 15 s). */
+const PENDING_CHECK_GIVE_UP_MS = 20_000;
 /** An upgrade press (it answers the known copy) works on the search for no longer than this in its own call. */
 const UPGRADE_STEP_BUDGET_MS = 600;
 /** The listing of a deferred candidate is kept on the record only up to this many files. */
@@ -497,8 +501,10 @@ function isSoftLengthAlbumTitle(title: string): boolean {
 const MIN_VERIFIED_DURATION_SEC = 10;
 /** A candidate whose listing was started detached is not started again for this long. */
 const DETACH_MEMORY_MS = 60_000;
-/** A listing the host answered "still running" is asked again at most this many times (covers the host's 30 s flight), then it counts as failed. */
-const MAX_PENDING_LISTING_POLLS = 6;
+/** A listing the host answered "still running" is given up by time after this long since its first such answer (the host's flight has 30 s), then it counts as failed. */
+const PENDING_LISTING_GIVE_UP_MS = 30_000;
+/** Count safety net for the same, should the clock misbehave. */
+const MAX_PENDING_LISTING_POLLS = 20;
 /** The least wait sent to the host as a listing's timeoutMs. */
 const LISTING_MIN_TIMEOUT_MS = 500;
 /** After the host refuses a detached listing (rate limit), listings are one at a time for this long. */
@@ -861,13 +867,13 @@ interface ResolveStage {
   /** The plugin copy was promoted ahead of the queued candidates once: not again for this stage. */
   promoted?: boolean;
   /** The host answered "still running" for the listing of the candidate at nextIdx: its flight goes on, the next call joins it. */
-  pendingListing?: { ref: string; since: number; polls: number };
+  pendingListing?: { ref: string; since: number; polls: number; /** Time of the last "still running" answer (absent on a stage cached before it existed). */ last?: number };
   /** Slices this stage has run (a play call continuing it each time). */
   slices?: number;
   /** How often each candidate's usenet_check was deferred to the next slice: after MAX_CHECK_DEFERRALS it is verified unchecked. */
   deferrals?: Record<string, number>;
   /** How often the host answered each candidate's usenet_check "still running" (started, no verdict). Separate from deferrals. */
-  checkPolls?: Record<string, number>;
+  checkPolls?: Record<string, { n: number; since: number; last: number } | number>;
   /** The album record's `exhausted` as the song query found it (that search says nothing of the album's shortlist). */
   priorExhausted?: boolean;
 }
@@ -5549,6 +5555,13 @@ export class AlbumResolver {
     if (!allowUsenetCheck || stage.usenetCheckDisabled || !cand.nzbUrl) return "unknown";
     const used = stage.usenetChecksUsed || 0;
     if (used >= MAX_USENET_CHECKS_PER_ALBUM) return "unknown";
+    // The host answered this check "still running" a moment ago: not asked again before PENDING_REASK_MIN_MS (no host call,
+    // no token of the host's check limit, no allowance or deferral used).
+    {
+      const prev = stage.checkPolls?.[candidateRefOf(cand)];
+      const sinceLast = typeof prev === "object" && prev ? this.env.now() - prev.last : Infinity;
+      if (sinceLast >= 0 && sinceLast < PENDING_REASK_MIN_MS) return "defer";
+    }
     // Too late in this slice to fit inside Ether's 5 s deadline: check first thing next slice.
     // checkInSameCall=fast: a play call's check ignores the slice cutoff and the long-operation quota (the hard budget still applies).
     const sameCall = this.fast && this.settings.checkInSameCall === "fast";
@@ -5588,14 +5601,19 @@ export class AlbumResolver {
         if (res?.started === true) {
           const ref = candidateRefOf(cand);
           const polls = stage.checkPolls || (stage.checkPolls = {});
-          const n = (polls[ref] || 0) + 1;
-          polls[ref] = n;
+          const now = this.env.now();
+          const old = polls[ref];
+          // A number is a stage cached before the time was kept: its first answer counts as now.
+          const prev = typeof old === "object" && old ? old : { n: typeof old === "number" ? old : 0, since: now, last: now };
+          const n = prev.n + 1;
+          polls[ref] = { n, since: prev.since, last: now };
+          const waited = now - prev.since;
           const title = (cand.title || "").slice(0, 60);
-          if (n > MAX_PENDING_CHECK_POLLS) {
-            this.env.log("info", `resolve-album: usenet_check still running on host "${title}" after ${MAX_PENDING_CHECK_POLLS} polls; verified unchecked`);
+          if (n > MAX_PENDING_CHECK_POLLS || waited >= PENDING_CHECK_GIVE_UP_MS) {
+            this.env.log("info", `resolve-album: usenet_check still running on host "${title}" after ${n} polls waited=${waited}ms; verified unchecked`);
             return "unknown";
           }
-          this.env.log("info", `resolve-album: usenet_check still running on host "${title}" polls=${n}`);
+          this.env.log("info", `resolve-album: usenet_check still running on host "${title}" polls=${n} waited=${waited}ms`);
           // Each poll is a host call that takes a token from the host's 20/min usenet_check limit, so it stays counted
           // against the album's MAX_USENET_CHECKS_PER_ALBUM (once that is used up, later copies are verified unchecked).
           return "defer";
@@ -5756,6 +5774,16 @@ export class AlbumResolver {
 
     const listAt = this.env.now();
     const listingKept = stage.listed?.ref === candidateRefOf(cand);
+    // The host answered this listing "still running" a moment ago: not asked again before PENDING_REASK_MIN_MS. Handled as
+    // the pending answer below, without a host call (the stalled rule still runs on the next call).
+    {
+      const held = stage.pendingListing;
+      const sinceLast = held?.ref === candidateRefOf(cand) && typeof held.last === "number" ? this.env.now() - held.last : Infinity;
+      if (!listingKept && !this.earlyListings.has(candidateRefOf(cand)) && sinceLast >= 0 && sinceLast < PENDING_REASK_MIN_MS) {
+        stage.nextIdx--;
+        return true;
+      }
+    }
     const listed = this.listReleaseFiles(stage, cand);
     if (listed === "pending") {
       // The host is still listing this release. Not waited on again at once: the next call runs the stalled rule
@@ -5763,13 +5791,15 @@ export class AlbumResolver {
       const ref = candidateRefOf(cand);
       const before = stage.pendingListing?.ref === ref ? stage.pendingListing : undefined;
       const polls = (before?.polls ?? 0) + 1;
-      if (polls > MAX_PENDING_LISTING_POLLS) {
-        this.env.log("info", `resolve-album: listing still running on host "${(cand.title || "").slice(0, 60)}" after ${MAX_PENDING_LISTING_POLLS} polls; given up`);
+      const now = this.env.now();
+      const waited = now - (before?.since ?? now);
+      if (polls > MAX_PENDING_LISTING_POLLS || waited >= PENDING_LISTING_GIVE_UP_MS) {
+        this.env.log("info", `resolve-album: listing still running on host "${(cand.title || "").slice(0, 60)}" after ${polls} polls waited=${waited}ms; given up`);
         stage.pendingListing = undefined;
         return false;
       }
-      this.env.log("info", `resolve-album: listing still running on host "${(cand.title || "").slice(0, 60)}" polls=${polls}`);
-      stage.pendingListing = { ref, since: before?.since ?? this.env.now(), polls };
+      this.env.log("info", `resolve-album: listing still running on host "${(cand.title || "").slice(0, 60)}" polls=${polls} waited=${waited}ms`);
+      stage.pendingListing = { ref, since: before?.since ?? now, polls, last: now };
       stage.nextIdx--;
       return true;
     }

@@ -27,6 +27,7 @@ import {
   albumCacheKey,
   archiveMembersContradictAlbum,
   buildArchiveTrackHint,
+  candidateRefOf,
   classifyReleaseQuality,
   classifyVideoQuality,
   durationToleranceFor,
@@ -7143,14 +7144,20 @@ coldTest("listing cap 2: a listing the host still runs answers pending, the stag
   assert.equal(x.h.sends.filter((s) => normalizeText(s.query) === albumQueryOf).length, 1, "the stage was kept: one album search");
 });
 
-coldTest("listing cap 3: a listing still running after the poll cap is a failed listing (skipped, not asked again)", () => {
-  const x = listingCapHost({ deadline: "12s", pendingAsks: 100 });
+coldTest("listing cap 3: a listing still running after 30 s is a failed listing (skipped, not asked again); asks are 2 s apart (was: six polls)", () => {
+  const x = listingCapHost({ deadline: "12s", pendingAsks: 1000 });
   const r = x.h.play();
   assert.equal(r.servedAtMs, -1);
-  assert.equal(x.listings.filter((l) => l.kind === "usenet").length, 6 + 1, "six polls answered pending, the seventh went over the cap");
-  assert.ok(x.h.logs.some((l) => /listing still running on host .* polls=6/.test(l)), x.h.logs.join("\n"));
-  assert.ok(!x.h.logs.some((l) => /polls=7/.test(l)), x.h.logs.join("\n"));
-  assert.ok(x.h.logs.some((l) => /listing still running on host .* after 6 polls; given up/.test(l)), x.h.logs.join("\n"));
+  // The host's play loop gave up; later presses go on with the kept stage until the listing is given up by time.
+  for (let i = 0; i < 40 && !x.h.logs.some((l) => /listing still running on host .* given up/.test(l)); i++) {
+    x.h.advance(1000);
+    x.h.resolver.resolve({ item: x.h.item });
+  }
+  assert.ok(x.h.logs.some((l) => /listing still running on host .* polls=\d+ waited=\d+ms/.test(l)), x.h.logs.join("\n"));
+  const given = x.h.logs.find((l) => /listing still running on host .* after \d+ polls waited=(\d+)ms; given up/.test(l));
+  assert.ok(given, x.h.logs.join("\n"));
+  assert.ok(Number(/waited=(\d+)ms/.exec(given!)![1]) >= 30_000, given);
+  assert.ok(Number(/after (\d+) polls/.exec(given!)![1]) <= 20, `the time cap, not the count net: ${given}`);
 });
 
 coldTest("listing cap 4: a pending Usenet listing and a ready plugin copy: the next call serves the plugin copy without re-waiting on the listing", () => {
@@ -7222,12 +7229,12 @@ coldTest("check cap 2: a check the host still runs defers; the next call joins i
   assert.ok(!x.h.logs.some((l) => /verified unchecked/.test(l)), x.h.logs.join("\n"));
 });
 
-coldTest("check cap 3: three polls of a running check do not end as verified unchecked (separate from the 2 normal deferrals)", () => {
-  const x = checkCapHost({ deadline: "12s", pendingAsks: 3 });
+coldTest("check cap 3: two polls of a running check (2 s apart) do not end as verified unchecked (separate from the 2 normal deferrals)", () => {
+  const x = checkCapHost({ deadline: "12s", pendingAsks: 2 });
   const r = x.h.play();
   assert.ok(r.servedAtMs >= 0, x.h.logs.join("\n"));
-  assert.equal(x.checks.length, 4);
-  assert.ok(x.h.logs.some((l) => /usenet_check still running on host .* polls=3/.test(l)), x.h.logs.join("\n"));
+  assert.equal(x.checks.length, 3);
+  assert.ok(x.h.logs.some((l) => /usenet_check still running on host .* polls=2/.test(l)), x.h.logs.join("\n"));
   assert.ok(x.h.logs.some((l) => /usenet_check ok/.test(l)), x.h.logs.join("\n"));
   assert.ok(!x.h.logs.some((l) => /verified unchecked/.test(l)), x.h.logs.join("\n"));
 });
@@ -7235,11 +7242,106 @@ coldTest("check cap 3: three polls of a running check do not end as verified unc
 coldTest("check cap 4: polls count against the album's check allowance, so a check that never ends stops at 4 host calls", () => {
   const x = checkCapHost({ deadline: "12s", pendingAsks: 100 });
   const r = x.h.play();
+  // The play's 6 s album wait ends with the third poll (polls are 2 s apart now); later presses go on with the kept stage.
+  for (let i = 0; i < 20 && x.checks.length < 4; i++) {
+    x.h.advance(1000);
+    x.h.resolver.resolve({ item: x.h.item });
+  }
+  for (let i = 0; i < 10; i++) {
+    x.h.advance(1000);
+    x.h.resolver.resolve({ item: x.h.item });
+  }
   // Each poll takes a token from the host's 20/min usenet_check limit: no more host calls than MAX_USENET_CHECKS_PER_ALBUM.
   assert.equal(x.checks.length, 4, "four polls, then the album's allowance is used up and the copy is verified unchecked");
   assert.ok(x.h.logs.some((l) => /usenet_check still running on host .* polls=4/.test(l)), x.h.logs.join("\n"));
   assert.ok(!x.h.logs.some((l) => /polls=5/.test(l)), x.h.logs.join("\n"));
+  assert.ok(x.h.resolver.resolve({ item: x.h.item }).sources.length > 0, x.h.logs.join("\n"));
+});
+
+/** A host whose usenet_check / release_files for the Usenet release answer "still running" after only 250 ms until `flightMs` after the first ask. */
+function flightHost(opts: { listFlightMs?: number; checkFlightMs?: number }) {
+  const h: ReturnType<typeof coldStartHost> = coldStartHost({
+    isrc: false,
+    listMs: 700,
+    usenetServes: true,
+    deadline: "12s",
+    answer: (query) => (query === albumQueryOf ? { candidates: [h.usenet] } : { candidates: [] }),
+  });
+  const inner = h.env.sources.resolve;
+  const first: Record<string, number> = {};
+  const asks: Record<string, number[]> = { release_files: [], usenet_check: [] };
+  h.env.sources.resolve = (q: SourceQuery) => {
+    const flight = q.kind === "release_files" ? opts.listFlightMs : q.kind === "usenet_check" ? opts.checkFlightMs : undefined;
+    if (flight !== undefined && !(q.candidate as SourceCandidate).pluginRelease && !q.detach) {
+      const now = h.env.now();
+      asks[q.kind].push(now);
+      first[q.kind] ??= now;
+      if (now - first[q.kind] < flight) {
+        h.advance(250);
+        return { candidates: [], started: true } as never;
+      }
+    }
+    return inner(q);
+  };
+  /** Presses as the runner does: more calls after the play's own loop gave up, until served (or `maxMs`). */
+  const until = (maxMs: number) => {
+    let r = h.play();
+    for (let i = 0; i < maxMs / 500 && r.servedAtMs < 0; i++) {
+      h.advance(500);
+      const res = h.resolver.resolve({ item: h.item });
+      if (res.sources.length > 0) r = { ...r, servedAtMs: 0, last: { ...r.last, res } };
+    }
+    return r;
+  };
+  const gaps = (a: number[]) => a.slice(1).map((t, i) => t - a[i]);
+  return { h, asks, until, gaps };
+}
+
+coldTest("pending cap a: a listing the host answers still running after 250 ms is not asked again within 2 s and is not given up while its flight (8 s) runs", () => {
+  const x = flightHost({ listFlightMs: 8000 });
+  const r = x.until(30_000);
   assert.ok(r.servedAtMs >= 0, x.h.logs.join("\n"));
+  assert.ok(!x.h.logs.some((l) => /given up/.test(l)), x.h.logs.join("\n"));
+  const asks = x.asks.release_files;
+  assert.ok(asks.length >= 3 && asks.length <= 7, JSON.stringify(x.gaps(asks)));
+  for (const g of x.gaps(asks)) assert.ok(g >= 2000, `host listing asks ${JSON.stringify(x.gaps(asks))}`);
+  assert.ok(x.h.logs.some((l) => /listing still running on host .* polls=2 waited=\d+ms/.test(l)), x.h.logs.join("\n"));
+  assert.ok(x.h.logs.some((l) => /usenet_check ok/.test(l)), x.h.logs.join("\n"));
+});
+
+coldTest("pending cap b: a check answered still running after 250 ms is asked at most 4 times, 2 s apart, and is not verified unchecked while its flight (3.5 s) runs", () => {
+  const x = flightHost({ checkFlightMs: 3500 });
+  const r = x.until(30_000);
+  assert.ok(r.servedAtMs >= 0, x.h.logs.join("\n"));
+  const asks = x.asks.usenet_check;
+  assert.ok(asks.length <= 4 && asks.length >= 2, JSON.stringify(asks));
+  for (const g of x.gaps(asks)) assert.ok(g >= 2000, `host check asks ${JSON.stringify(x.gaps(asks))}`);
+  assert.ok(!x.h.logs.some((l) => /verified unchecked/.test(l)), x.h.logs.join("\n"));
+  assert.ok(x.h.logs.some((l) => /usenet_check ok/.test(l)), x.h.logs.join("\n"));
+  assert.ok(x.h.logs.some((l) => /usenet_check still running on host .* polls=1 waited=0ms/.test(l)), x.h.logs.join("\n"));
+});
+
+coldTest("pending cap c: a check still running 20 s after its first answer is verified unchecked (time cap, not the old 4 polls)", () => {
+  const x = flightHost({ checkFlightMs: 1_000_000 });
+  const r = x.until(60_000);
+  assert.ok(r.servedAtMs >= 0, x.h.logs.join("\n"));
+  assert.ok(x.asks.usenet_check.length <= 4, JSON.stringify(x.asks.usenet_check));
+  for (const g of x.gaps(x.asks.usenet_check)) assert.ok(g >= 2000, JSON.stringify(x.gaps(x.asks.usenet_check)));
+});
+
+coldTest("pending cap c2: a check past 20 s since its first still-running answer is verified unchecked; a stage cached with a number in checkPolls does not crash", () => {
+  const x = flightHost({ checkFlightMs: 1_000_000 });
+  x.h.play();
+  const r = x.h.resolver as unknown as { checkUsenetAvailability: (...a: unknown[]) => string };
+  const cand = x.h.usenet;
+  const ref = candidateRefOf(cand);
+  const mk = (polls: unknown) => ({ usenetChecksUsed: 1, checkPolls: { [ref]: polls } });
+  x.h.advance(5000);
+  const now = x.h.env.now();
+  assert.equal(r.checkUsenetAvailability("al-7001", cand, mk({ n: 1, since: now - 21_000, last: now - 5000 }), true, now), "unknown");
+  assert.ok(x.h.logs.some((l) => /usenet_check still running on host .* waited=2\d{4}ms; verified unchecked/.test(l)), x.h.logs.join("\n"));
+  assert.equal(r.checkUsenetAvailability("al-7001", cand, mk({ n: 1, since: now - 5000, last: now - 500 }), true, now), "defer", "held: no host call");
+  assert.equal(r.checkUsenetAvailability("al-7001", cand, mk(2), true, now), "defer", "an old stage's number is a poll, asked again");
 });
 
 coldTest("check cap 5: an old host (no verdict, no started) is unknown as before: no deferral, no poll log", () => {
