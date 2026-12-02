@@ -5749,8 +5749,9 @@ export class AlbumResolver {
       stage.nextIdx--;
       return true;
     }
-    if (!listed) return false;
+    // Listed or failed: either way this candidate is no longer pending on the host.
     if (stage.pendingListing?.ref === candidateRefOf(cand)) stage.pendingListing = undefined;
+    if (!listed) return false;
     const files = listed.files;
     const isCached = listed.cached;
     const listedMs = this.env.now() - listAt;
