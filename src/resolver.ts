@@ -5595,7 +5595,7 @@ export class AlbumResolver {
 
   /** A candidate's release_files: the answer kept from the slice that deferred its usenet_check,
    * else asked now. Null when listing failed; "pending" when the host is still listing it (its flight goes on). */
-  private listReleaseFiles(stage: { listed?: ListedCandidate }, cand: SourceCandidate): ListedCandidate | null | "pending" {
+  private listReleaseFiles(stage: { listed?: ListedCandidate }, cand: SourceCandidate, capWait = true): ListedCandidate | null | "pending" {
     const ref = candidateRefOf(cand);
     const kept = stage.listed;
     if (kept && kept.ref === ref) {
@@ -5616,7 +5616,7 @@ export class AlbumResolver {
     try {
       let res: ReturnType<HostEnv["sources"]["resolve"]>;
       try {
-        res = this.env.sources.resolve(this.releaseFilesQuery(cand));
+        res = this.env.sources.resolve(this.releaseFilesQuery(cand, false, capWait));
       } finally {
         if (this.fast) this.endBlocking(listAt);
       }
@@ -5641,7 +5641,7 @@ export class AlbumResolver {
   }
 
   /** The release_files ask for a candidate; skipProbe only when the setting says skip (never otherwise). */
-  private releaseFilesQuery(cand: SourceCandidate, detach = false): SourceQuery {
+  private releaseFilesQuery(cand: SourceCandidate, detach = false, capWait = true): SourceQuery {
     return {
       kind: "release_files",
       candidate: cand,
@@ -5650,7 +5650,7 @@ export class AlbumResolver {
       ...(this.settings.listingProbe === "skip" && isUsenetCandidate(cand) ? { skipProbe: true } : {}),
       ...(detach ? { detach: true } : {}),
       // A play call with a real deadline: the host stops waiting for the listing in time and answers "started" (a host that does not know the field ignores it).
-      ...(!detach && this.fast && this.deadlineMode && isUsenetCandidate(cand) ? { timeoutMs: Math.max(LISTING_MIN_TIMEOUT_MS, this.limits().hardMs - (this.env.now() - this.callAt)) } : {}),
+      ...(capWait && !detach && this.fast && this.deadlineMode && isUsenetCandidate(cand) ? { timeoutMs: Math.max(LISTING_MIN_TIMEOUT_MS, this.limits().hardMs - (this.env.now() - this.callAt)) } : {}),
     };
   }
 
@@ -6484,8 +6484,8 @@ export class AlbumResolver {
     allowUsenetCheck: boolean,
     startMs: number
   ): boolean {
-    const listed = this.listReleaseFiles(stage, cand);
-    // A listing the host is still running is skipped here (the concert stage does not wait for it).
+    // Concerts keep today's behaviour: no timeoutMs, so the host waits for the listing as before.
+    const listed = this.listReleaseFiles(stage, cand, false);
     if (!listed || listed === "pending") return false;
     const files = listed.files;
     const isCached = listed.cached;
