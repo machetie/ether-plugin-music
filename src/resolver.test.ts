@@ -2412,6 +2412,54 @@ test("#781: a usenet_check that would not fit the 5 s /resolve deadline is defer
   assert.equal(slices, 2);
 });
 
+test("a play call logs the start and end of each blocking host step (op start / op end)", () => {
+  const album = sampleDiscoveryAlbum();
+  const flac: SourceCandidate = {
+    title: "Daft Punk - Discovery (2001) [FLAC]",
+    indexer: "NZBgeek",
+    nzbUrl: "https://api.nzbgeek.info/api?t=get&id=oplog",
+    size: 430_000_000,
+  };
+  let clock = 1_760_000_000_000;
+  const cost: Record<string, number> = { indexer_search: 300, release_files: 1500, usenet_check: 500 };
+  const { env } = makeFakeHost({
+    onResolve: (q) => {
+      clock += cost[q.kind] || 0;
+      if (q.kind === "indexer_search") return { candidates: [flac] };
+      if (q.kind === "release_files") {
+        return { candidates: [{ ...q.candidate!, files: album.tracks.map((t, idx) => ({ index: idx, path: `${String(idx + 1).padStart(2, "0")} - ${t.title}.flac`, size: 30_000_000 })) }] };
+      }
+      if (q.kind === "usenet_check") return { candidates: [{ ...flac, usenetCheck: { available: true, checked: 32, missing: 0, cached: false } }] };
+      return { candidates: [] };
+    },
+  });
+  env.now = () => clock;
+  const logs: string[] = [];
+  env.log = (...args: unknown[]) => { logs.push(`${String(args[0])} ${String(args[1])}`); };
+  const cache = new KVCache(env);
+  cache.set("album_v2:al-302127", album, 60_000);
+  const settings = {
+    qualityPreference: "flac_preferred" as const,
+    newznabCategories: "3000,3010,3040",
+    videoQualityPreference: "uhd_preferred" as const,
+    concertNewznabCategories: "2000,2040,2045,3020,5000",
+    curatedSize: "standard" as const,
+    enrichMusicBrainz: false,
+  } as never;
+  const catalog = new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings);
+  const resolver = new AlbumResolver(env, cache, catalog, settings);
+  let res: ReturnType<typeof resolver.resolve> = { sources: [], pending: true };
+  for (let i = 0; i < 8 && res.pending; i++) res = resolver.resolve({ item: trackItemFor(album, 0) });
+  const startAt = logs.findIndex((l) => /^info op start release_files "Daft Punk - Discovery/.test(l));
+  const endAt = logs.findIndex((l) => /op end release_files "Daft Punk - Discovery.* took=1500ms/.test(l));
+  assert.ok(startAt >= 0, logs.join("\n"));
+  assert.ok(endAt > startAt, logs.join("\n"));
+  assert.match(logs[startAt], / at=\d+ms blk=\d+ms ops=\d+\/\d+ hard=\d+ dl=\d+$/);
+  assert.match(logs[endAt], /^info /, "a step of 1 s or more is logged at info");
+  assert.ok(logs.some((l) => /^info op start usenet_check "Daft Punk - Discovery/.test(l)), logs.join("\n"));
+  assert.ok(logs.some((l) => /^debug op end usenet_check .* took=500ms/.test(l)), "a quick step ends at debug level");
+});
+
 test("a song its album could not play is found on a single carrying the same recording (ISRC)", () => {
   const album = sampleDiscoveryAlbum();
   const single: SourceCandidate = {

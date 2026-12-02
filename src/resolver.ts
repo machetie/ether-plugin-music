@@ -2742,6 +2742,10 @@ export class AlbumResolver {
   /** This call's blocking time by kind (added to the play record in finishCall) and the kind of the operation in flight. */
   private callStats = { sN: 0, sMs: 0, pN: 0, pMs: 0, fMs: 0 };
   private openKind: "search" | "probe" | "fetch" = "probe";
+  /** Label of the blocking step in flight (only one is open at a time); printed by the op start/end log lines. */
+  private openLabel = "";
+  /** The host deadline in ms that setCallBudget used for this call (diagnostic log only). */
+  private callDeadlineMs = DEFAULT_CALL_DEADLINE_MS;
   /**
    * "" normally. While the song's own query is processed ahead of the album's verdict it is "~held:<item>":
    * that stage and its record are kept under their own keys (stageKeyOf / recordKeyOf) and only promoted
@@ -2858,6 +2862,7 @@ export class AlbumResolver {
         deadlineMs = parseDeadlineMs(this.env.runtime.limits()?.deadline) ?? DEFAULT_CALL_DEADLINE_MS;
       } catch { /* a host without runtime.limits: today's limits */ }
     }
+    this.callDeadlineMs = deadlineMs;
     this.budget = callBudgetFor(deadlineMs, s.resolverProbesPerCall ?? 2);
     // A file listing takes 2-7 s on the live server: with the deadline-based budget it is assumed to take resolverProbeWorstMs.
     this.deadlineMode = deadlineMs >= MIN_DEADLINE_BUDGET_MS;
@@ -2953,17 +2958,23 @@ export class AlbumResolver {
   }
 
   /** Counts the operation about to start; give the result to endBlocking when it is over. */
-  private beginBlocking(kind: "short" | "long", heavy = false): number {
+  private beginBlocking(kind: "short" | "long", label: string, heavy = false): number {
     this.blockingOps++;
     if (kind === "long") this.longOps++;
     if (heavy) this.heavyStarted = true;
     this.openKind = heavy ? "fetch" : kind === "long" ? "probe" : "search";
-    return this.env.now();
+    this.openLabel = label;
+    const now = this.env.now();
+    // A start line with no matching end line names the step that was still running when the host killed the call.
+    if (this.fast) this.env.log("info", `op start ${label} at=${now - this.callAt}ms blk=${this.blockingMs}ms ops=${this.blockingOps}/${this.longOps} hard=${this.limits().hardMs} dl=${this.callDeadlineMs}`);
+    return now;
   }
 
   private endBlocking(startedAt: number): void {
-    const took = Math.max(0, this.env.now() - startedAt);
+    const now = this.env.now();
+    const took = Math.max(0, now - startedAt);
     this.blockingMs += took;
+    if (this.fast) this.env.log(took < 1000 ? "debug" : "info", `op end ${this.openLabel} took=${took}ms at=${now - this.callAt}ms`);
     const st = this.callStats;
     if (this.openKind === "fetch") st.fMs += took;
     else if (this.openKind === "probe") { st.pN++; st.pMs += took; }
@@ -3939,7 +3950,7 @@ export class AlbumResolver {
         this.logOnce(`rec_late:${isrc}`, `resolve-recording: ${recording} MusicBrainz lookup left for the next call (this one has used ${this.env.now() - this.callAt}ms)`);
         return { pending: true, retryInMs: 250, sources: [] };
       }
-      const mbAt = mbCached ? 0 : this.beginBlocking("long", true);
+      const mbAt = mbCached ? 0 : this.beginBlocking("long", `mb ${isrc}`, true);
       let looked: ReturnType<MusicCatalog["recordingReleases"]>;
       try {
         looked = this.catalog.recordingReleases(isrc);
@@ -4347,7 +4358,7 @@ export class AlbumResolver {
     }
     const settleMs = fast && (mode === "short" || reAsk) ? 100 : interactive ? 300 : 500;
 
-    const blockAt = askTimeout > KICKOFF_TIMEOUT_MS && fast ? this.beginBlocking("short") : -1;
+    const blockAt = askTimeout > KICKOFF_TIMEOUT_MS && fast ? this.beginBlocking("short", `search "${query}"`) : -1;
     const reqAt = this.env.now();
     const busyUntil = fast ? reqAt + askTimeout + 400 : undefined;
     if (staleIncomplete) {
@@ -4548,7 +4559,7 @@ export class AlbumResolver {
       if (!metaCached && !this.canStart("long", METADATA_FETCH_WORST_MS)) {
         return { done: false, verifiedCount: 0, retryInMs: 250, deferred: true };
       }
-      const metaAt = metaCached ? 0 : this.beginBlocking("long", true);
+      const metaAt = metaCached ? 0 : this.beginBlocking("long", `meta ${albumId}`, true);
       let album: CanonicalAlbum | null;
       try {
         album = this.loadAlbumForResolve(albumId, item);
@@ -5335,7 +5346,7 @@ export class AlbumResolver {
       if (!this.canStart("long", DEBRID_CHECK_WORST_MS)) {
         return { ordered: [], rawCount: totalRawFromIndexer, deferredInFlight: true };
       }
-      const debridAt = this.beginBlocking("long");
+      const debridAt = this.beginBlocking("long", `debrid_check n=${hashesToCheck.length}`);
       let checkRes: ReturnType<HostEnv["sources"]["resolve"]>;
       try {
         checkRes = this.env.sources.resolve({
@@ -5532,7 +5543,7 @@ export class AlbumResolver {
       deferrals[ref] = (deferrals[ref] || 0) + 1;
       return "defer";
     }
-    const checkAt = this.beginBlocking("long");
+    const checkAt = this.beginBlocking("long", `usenet_check "${cand.title}"`);
     const checkStartedAt = this.env.now();
 
     stage.usenetChecksUsed = used + 1;
@@ -5591,7 +5602,7 @@ export class AlbumResolver {
       this.earlyListings.delete(ref);
       return early;
     }
-    const listAt = this.fast ? this.beginBlocking("long") : 0;
+    const listAt = this.fast ? this.beginBlocking("long", `release_files "${String(cand.title).slice(0, 50)}"`) : 0;
     this.noteListing();
     try {
       let res: ReturnType<HostEnv["sources"]["resolve"]>;
