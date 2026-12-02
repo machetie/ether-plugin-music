@@ -868,6 +868,8 @@ interface ResolveStage {
   upgrading?: boolean;
   /** The plugin copy was promoted ahead of the queued candidates once: not again for this stage. */
   promoted?: boolean;
+  /** The "listing more plugin copies as fallbacks" line was logged for this stage. */
+  pluginFallbackLogged?: boolean;
   /** The host answered "still running" for the listing of the candidate at nextIdx: its flight goes on, the next call joins it. */
   pendingListing?: { ref: string; since: number; polls: number; /** Time of the last "still running" answer (absent on a stage cached before it existed). */ last?: number };
   /** Slices this stage has run (a play call continuing it each time). */
@@ -4735,9 +4737,15 @@ export class AlbumResolver {
       if (stage.restoredAccepted && stage.nextIdx === 0 && serving.length > 0 && this.enoughServing(stage, serving)) break;
       // holdWeakCopy=fast: a copy that is servable under the fast rules goes out before the next listing starts
       // (the yield points below are not reached while the call has time left).
-      if (this.fast && this.settings.holdWeakCopy === "fast" && serving.length > 0 && stage.nextIdx > 0 && this.enoughServing(stage, serving)) break;
+      // Exception: only plugin (Soulseek) copies serve and the next candidate is one too: it is listed first (cheap), so Ether is offered a fallback.
+      const pluginFallbacks = this.pluginFallbackCount(stage, serving);
+      if (pluginFallbacks > 0 && !stage.pluginFallbackLogged) {
+        stage.pluginFallbackLogged = true;
+        this.env.log("debug", `resolve-album: ${albumId} one plugin copy verified, listing ${pluginFallbacks} more as fallbacks`);
+      }
+      if (pluginFallbacks === 0 && this.fast && this.settings.holdWeakCopy === "fast" && serving.length > 0 && stage.nextIdx > 0 && this.enoughServing(stage, serving)) break;
       // The song's query, the play may answer from it now: what is verified goes out, no further listing.
-      if (stage.trackPhase && serving.length > 0 && (this.songMayAnswer() || this.fastSongCopy(stage, serving.length))) break;
+      if (pluginFallbacks === 0 && stage.trackPhase && serving.length > 0 && (this.songMayAnswer() || this.fastSongCopy(stage, serving.length))) break;
       // Always allow at least 1 probe on a fresh continuation call; stop before blowing budget.
       if (!wide && stage.nextIdx > 0 && this.env.now() - startMs >= budgetMs) {
         if (this.enoughServing(stage, serving)) {
@@ -4830,8 +4838,9 @@ export class AlbumResolver {
             classifyReleaseQuality(x.cand.title || "", undefined, this.settings.qualityPreference).lossless
           );
       if (
-        stage.verified.some((v) => this.isSatisfiedAlbumRelease(v, stage.album.tracks.length)) ||
-        (hasFullVerified && !hasRemainingLossless)
+        (stage.verified.some((v) => this.isSatisfiedAlbumRelease(v, stage.album.tracks.length)) ||
+          (hasFullVerified && !hasRemainingLossless)) &&
+        this.pluginFallbackCount(stage, stage.verified.filter((v) => !stage.wantedId || v.tracks[stage.wantedId])) === 0
       ) {
         break;
       }
@@ -4857,6 +4866,26 @@ export class AlbumResolver {
       excludedSig: stage.excludedSig,
     };
     this.cache.set(this.stageKeyOf(albumId) + "~accepted", kept, ACCEPTED_KEEP_MS);
+  }
+
+  /**
+   * How many more plugin (Soulseek) copies are listed as fallbacks before the play answers: 0 unless every
+   * copy serving the track is a plugin copy, fewer than MAX_VERIFIED_TO_STOP are verified, and the next
+   * candidate in rank order is a plugin copy that can be listed now (a Usenet or debrid candidate is never
+   * listed for this; a listing that does not fit the call's budget ends the wait as before).
+   */
+  private pluginFallbackCount(stage: ResolveStage, serving: VerifiedAlbumRelease[]): number {
+    if (serving.length === 0 || serving.length >= MAX_VERIFIED_TO_STOP) return 0;
+    if (!serving.every((v) => v.sourceKind === "plugin")) return 0;
+    const next = stage.preRanked[stage.nextIdx];
+    if (!next || !isPluginCandidate(next.cand)) return 0;
+    if (stage.listed?.ref !== candidateRefOf(next.cand) && !this.canStart("long", this.listingWorstMs(SLOW_LISTING_WORST_MS))) return 0;
+    let n = 0;
+    for (let i = stage.nextIdx; i < stage.preRanked.length && n < MAX_VERIFIED_TO_STOP - serving.length; i++) {
+      if (!isPluginCandidate(stage.preRanked[i].cand)) break;
+      n++;
+    }
+    return n;
   }
 
   /**
