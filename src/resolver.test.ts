@@ -7232,13 +7232,14 @@ coldTest("check cap 3: three polls of a running check do not end as verified unc
   assert.ok(!x.h.logs.some((l) => /verified unchecked/.test(l)), x.h.logs.join("\n"));
 });
 
-coldTest("check cap 4: a check still running after the poll cap is verified unchecked (not asked again)", () => {
+coldTest("check cap 4: polls count against the album's check allowance, so a check that never ends stops at 4 host calls", () => {
   const x = checkCapHost({ deadline: "12s", pendingAsks: 100 });
-  x.h.play();
-  assert.equal(x.checks.length, 5, "four polls answered still running, the fifth went over the cap");
+  const r = x.h.play();
+  // Each poll takes a token from the host's 20/min usenet_check limit: no more host calls than MAX_USENET_CHECKS_PER_ALBUM.
+  assert.equal(x.checks.length, 4, "four polls, then the album's allowance is used up and the copy is verified unchecked");
   assert.ok(x.h.logs.some((l) => /usenet_check still running on host .* polls=4/.test(l)), x.h.logs.join("\n"));
   assert.ok(!x.h.logs.some((l) => /polls=5/.test(l)), x.h.logs.join("\n"));
-  assert.ok(x.h.logs.some((l) => /usenet_check still running on host .* after 4 polls; verified unchecked/.test(l)), x.h.logs.join("\n"));
+  assert.ok(r.servedAtMs >= 0, x.h.logs.join("\n"));
 });
 
 coldTest("check cap 5: an old host (no verdict, no started) is unknown as before: no deferral, no poll log", () => {

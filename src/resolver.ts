@@ -5596,8 +5596,8 @@ export class AlbumResolver {
             return "unknown";
           }
           this.env.log("info", `resolve-album: usenet_check still running on host "${title}" polls=${n}`);
-          // Joining the running check is not a new check: it does not use up the album's allowance.
-          stage.usenetChecksUsed = used;
+          // Each poll is a host call that takes a token from the host's 20/min usenet_check limit, so it stays counted
+          // against the album's MAX_USENET_CHECKS_PER_ALBUM (once that is used up, later copies are verified unchecked).
           return "defer";
         }
         return "unknown";
