@@ -495,6 +495,10 @@ function isSoftLengthAlbumTitle(title: string): boolean {
 const MIN_VERIFIED_DURATION_SEC = 10;
 /** A candidate whose listing was started detached is not started again for this long. */
 const DETACH_MEMORY_MS = 60_000;
+/** A listing the host answered "still running" is asked again at most this many times (covers the host's 30 s flight), then it counts as failed. */
+const MAX_PENDING_LISTING_POLLS = 6;
+/** The least wait sent to the host as a listing's timeoutMs. */
+const LISTING_MIN_TIMEOUT_MS = 500;
 /** After the host refuses a detached listing (rate limit), listings are one at a time for this long. */
 const DETACH_BACKOFF_MS = 30_000;
 /** A detached ask answered without `started` after this long waited for the listing: an old host. */
@@ -854,6 +858,8 @@ interface ResolveStage {
   upgrading?: boolean;
   /** The plugin copy was promoted ahead of the queued candidates once: not again for this stage. */
   promoted?: boolean;
+  /** The host answered "still running" for the listing of the candidate at nextIdx: its flight goes on, the next call joins it. */
+  pendingListing?: { ref: string; since: number; polls: number };
   /** Slices this stage has run (a play call continuing it each time). */
   slices?: number;
   /** How often each candidate's usenet_check was deferred to the next slice: after MAX_CHECK_DEFERRALS it is verified unchecked. */
@@ -4732,7 +4738,9 @@ export class AlbumResolver {
         !isPluginCandidate(stage.preRanked[stage.nextIdx].cand) &&
         (this.env.now() - (stage.startedAt ?? this.env.now()) >= ALBUM_VERDICT_WAIT_MS ||
           // Two slices without a verdict, but not while a deferred usenet_check is about to run first thing in this one.
-          ((stage.slices || 0) >= STALL_SLICES && stage.listed?.ref !== candidateRefOf(stage.preRanked[stage.nextIdx].cand)))
+          ((stage.slices || 0) >= STALL_SLICES && stage.listed?.ref !== candidateRefOf(stage.preRanked[stage.nextIdx].cand)) ||
+          // A listing the host is still running counts as a slice with nothing verified (as a killed call does): the plugin copy goes first.
+          stage.pendingListing?.ref === candidateRefOf(stage.preRanked[stage.nextIdx].cand))
       ) {
         const at = stage.preRanked.findIndex((x, i) => i > stage.nextIdx && isPluginCandidate(x.cand));
         if (at > 0) {
@@ -4766,7 +4774,8 @@ export class AlbumResolver {
         this.saveStage(albumId, stage);
         return { done: false, verifiedCount: 0, unsettled: this.stalledForSong(stage, serving.length) };
       }
-      if (!listingKept) this.startDetachedListings(stage, stage.nextIdx);
+      // One Usenet listing at a time while the host still runs one of this stage's (parallel listings contend).
+      if (!listingKept && !stage.pendingListing) this.startDetachedListings(stage, stage.nextIdx);
       stage.nextIdx++;
       const probeDeferred = this.probeSingleCandidate(stage, cand, preScore, allowUsenetCheck, startMs, Boolean(volume));
       if (probeDeferred) {
@@ -5585,8 +5594,8 @@ export class AlbumResolver {
   }
 
   /** A candidate's release_files: the answer kept from the slice that deferred its usenet_check,
-   * else asked now. Null when listing failed. */
-  private listReleaseFiles(stage: { listed?: ListedCandidate }, cand: SourceCandidate): ListedCandidate | null {
+   * else asked now. Null when listing failed; "pending" when the host is still listing it (its flight goes on). */
+  private listReleaseFiles(stage: { listed?: ListedCandidate }, cand: SourceCandidate): ListedCandidate | null | "pending" {
     const ref = candidateRefOf(cand);
     const kept = stage.listed;
     if (kept && kept.ref === ref) {
@@ -5614,6 +5623,8 @@ export class AlbumResolver {
       probeSkipped = res?.probeSkipped === true;
       if (probeSkipped) this.skippedSeen = true;
       const first = res?.candidates?.[0];
+      // The host stopped waiting at the timeoutMs this call sent: the listing goes on there, a later call joins it.
+      if (res?.started === true && !(first?.files && Array.isArray(first.files) && first.files.length > 0)) return "pending";
       if (first?.files && Array.isArray(first.files)) {
         files = first.files;
       }
@@ -5638,6 +5649,8 @@ export class AlbumResolver {
       magnet: cand.magnet,
       ...(this.settings.listingProbe === "skip" && isUsenetCandidate(cand) ? { skipProbe: true } : {}),
       ...(detach ? { detach: true } : {}),
+      // A play call with a real deadline: the host stops waiting for the listing in time and answers "started" (a host that does not know the field ignores it).
+      ...(!detach && this.fast && this.deadlineMode && isUsenetCandidate(cand) ? { timeoutMs: Math.max(LISTING_MIN_TIMEOUT_MS, this.limits().hardMs - (this.env.now() - this.callAt)) } : {}),
     };
   }
 
@@ -5713,7 +5726,24 @@ export class AlbumResolver {
     const listAt = this.env.now();
     const listingKept = stage.listed?.ref === candidateRefOf(cand);
     const listed = this.listReleaseFiles(stage, cand);
+    if (listed === "pending") {
+      // The host is still listing this release. Not waited on again at once: the next call runs the stalled rule
+      // (a ready plugin copy first) and then comes back to it, joining the host's flight.
+      const ref = candidateRefOf(cand);
+      const before = stage.pendingListing?.ref === ref ? stage.pendingListing : undefined;
+      const polls = (before?.polls ?? 0) + 1;
+      if (polls > MAX_PENDING_LISTING_POLLS) {
+        this.env.log("info", `resolve-album: listing still running on host "${(cand.title || "").slice(0, 60)}" after ${MAX_PENDING_LISTING_POLLS} polls; given up`);
+        stage.pendingListing = undefined;
+        return false;
+      }
+      this.env.log("info", `resolve-album: listing still running on host "${(cand.title || "").slice(0, 60)}" polls=${polls}`);
+      stage.pendingListing = { ref, since: before?.since ?? this.env.now(), polls };
+      stage.nextIdx--;
+      return true;
+    }
     if (!listed) return false;
+    if (stage.pendingListing?.ref === candidateRefOf(cand)) stage.pendingListing = undefined;
     const files = listed.files;
     const isCached = listed.cached;
     const listedMs = this.env.now() - listAt;
@@ -6455,7 +6485,8 @@ export class AlbumResolver {
     startMs: number
   ): boolean {
     const listed = this.listReleaseFiles(stage, cand);
-    if (!listed) return false;
+    // A listing the host is still running is skipped here (the concert stage does not wait for it).
+    if (!listed || listed === "pending") return false;
     const files = listed.files;
     const isCached = listed.cached;
 

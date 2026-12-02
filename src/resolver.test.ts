@@ -7091,3 +7091,86 @@ coldTest("holds PL2b plays 2/4/8/10: the accepting call is stopped by the operat
   assert.ok(first(fast).includes("usenet_check"), `${JSON.stringify(fast.r.calls.map((c) => [c.at, c.tookMs, c.seq]))}\n${fast.x.h.logs.join("\n")}`);
   assert.ok(fast.r.calls[0].tookMs <= 6000, `the call took ${fast.r.calls[0].tookMs} ms`);
 });
+
+/** A cold-start host whose Usenet listing answers "still running" (started, no files) for the first `pendingAsks` attached asks. */
+function listingCapHost(opts: { deadline?: string; pendingAsks: number; withPlugin?: boolean; settings?: Record<string, unknown>; copies?: number }) {
+  const asked = { usenet: 0 };
+  // The peer copy's name matches the album (the host's own slsk fixture is dropped at name ranking here).
+  const peer: SourceCandidate = { title: "ADELA - PRIMA (2024) [FLAC]", indexer: "SlskSource", size: 30_000_000, pluginRelease: { plugin: "community.slsksource", id: "nk" } };
+  const h: ReturnType<typeof coldStartHost> = coldStartHost({
+    isrc: false,
+    listMs: 700,
+    usenetServes: true,
+    deadline: opts.deadline,
+    settings: opts.settings,
+    answer: (query) => (query === albumQueryOf ? { candidates: [...(opts.copies ? [1, 2, 3].slice(0, opts.copies).map((n) => ({ ...h.usenet, title: `ADELA - PRIMA (2024) copy ${n} [FLAC]`, nzbUrl: `https://nzb.test/prima-${n}`, size: 300_000_000 + n })) : [h.usenet]), ...(opts.withPlugin ? [peer] : [])] } : { candidates: [] }),
+  });
+  const inner = h.env.sources.resolve;
+  const listings: Array<{ kind: string; ref: string; timeoutMs?: number; detach?: boolean }> = [];
+  h.env.sources.resolve = (q: SourceQuery) => {
+    if (q.kind === "release_files") {
+      const c = q.candidate as SourceCandidate;
+      listings.push({ kind: c.pluginRelease ? "plugin" : "usenet", ref: c.pluginRelease?.id || c.nzbUrl || "", timeoutMs: q.timeoutMs, detach: q.detach });
+      if (!c.pluginRelease && !q.detach && ++asked.usenet <= opts.pendingAsks) return { candidates: [], started: true } as never;
+      // The peer holds the whole album, so it is enough on its own.
+      if (c.pluginRelease) return { candidates: [{ ...c, files: filesOf(h.album.tracks.map((t, i) => `ADELA - PRIMA/${pad2(i + 1)} - ${t.title}.flac`)) }] } as never;
+    }
+    return inner(q);
+  };
+  return { h, listings, asked, peer };
+}
+
+coldTest("listing cap 1: timeoutMs is sent on a deadline-mode play call (at most the hard budget), never without a deadline; a host that ignores it serves as before", () => {
+  const withDl = listingCapHost({ deadline: "12s", pendingAsks: 0 });
+  const r = withDl.h.play();
+  assert.ok(r.servedAtMs >= 0, withDl.h.logs.join("\n"));
+  assert.ok(withDl.listings.length > 0);
+  for (const l of withDl.listings) assert.ok((l.timeoutMs ?? 0) >= 500 && (l.timeoutMs ?? 0) <= 9000, JSON.stringify(withDl.listings));
+  const noDl = listingCapHost({ pendingAsks: 0 });
+  const r2 = noDl.h.play();
+  assert.ok(r2.servedAtMs >= 0, noDl.h.logs.join("\n"));
+  assert.ok(noDl.listings.length > 0);
+  for (const l of noDl.listings) assert.equal(l.timeoutMs, undefined);
+});
+
+coldTest("listing cap 2: a listing the host still runs answers pending, the stage is kept, the next call gets the files and verifies", () => {
+  const x = listingCapHost({ deadline: "12s", pendingAsks: 1 });
+  const r = x.h.play();
+  assert.equal(r.calls[0].res.pending, true, JSON.stringify(r.calls[0].res));
+  assert.ok(r.servedAtMs >= 0, x.h.logs.join("\n"));
+  assert.equal(x.listings.filter((l) => l.kind === "usenet").length, 2, "asked once (still running), then joined");
+  assert.ok(x.h.logs.some((l) => /listing still running on host "ADELA - PRIMA \(2024\) \[FLAC\]" polls=1/.test(l)), x.h.logs.join("\n"));
+  assert.equal(x.h.sends.filter((s) => normalizeText(s.query) === albumQueryOf).length, 1, "the stage was kept: one album search");
+});
+
+coldTest("listing cap 3: a listing still running after the poll cap is a failed listing (skipped, not asked again)", () => {
+  const x = listingCapHost({ deadline: "12s", pendingAsks: 100 });
+  const r = x.h.play();
+  assert.equal(r.servedAtMs, -1);
+  assert.equal(x.listings.filter((l) => l.kind === "usenet").length, 6 + 1, "six polls answered pending, the seventh went over the cap");
+  assert.ok(x.h.logs.some((l) => /listing still running on host .* polls=6/.test(l)), x.h.logs.join("\n"));
+  assert.ok(!x.h.logs.some((l) => /polls=7/.test(l)), x.h.logs.join("\n"));
+  assert.ok(x.h.logs.some((l) => /listing still running on host .* after 6 polls; given up/.test(l)), x.h.logs.join("\n"));
+});
+
+coldTest("listing cap 4: a pending Usenet listing and a ready plugin copy: the next call serves the plugin copy without re-waiting on the listing", () => {
+  const x = listingCapHost({ deadline: "12s", pendingAsks: 1, withPlugin: true });
+  const r = x.h.play();
+  assert.ok(r.servedAtMs >= 0, `${JSON.stringify(r.calls.map((c) => [c.at, c.res.pending]))}\n${x.h.logs.join("\n")}`);
+  const order = x.listings.map((l) => l.kind);
+  assert.deepEqual(order.slice(0, 2), ["usenet", "plugin"], `listings ${order.join(",")}\n${x.h.logs.join("\n")}`);
+  assert.equal(order.length, 2, `the pending listing was not waited on again: ${order.join(",")}`);
+  assert.equal(r.calls[0].res.pending, true);
+  assert.equal(r.last.res.sources[0]?.release?.candidate?.pluginRelease?.id, x.peer.pluginRelease!.id);
+  assert.ok(x.h.logs.some((l) => /resolve-album: stalled al-7001 nothing verified/.test(l)), x.h.logs.join("\n"));
+});
+
+coldTest("listing cap 5: a detached start never carries timeoutMs; a plugin copy's listing neither", () => {
+  const x = listingCapHost({ deadline: "12s", pendingAsks: 0, copies: 3, withPlugin: true, settings: { resolverParallelListings: 2 } });
+  x.h.play();
+  const detached = x.listings.filter((l) => l.detach);
+  assert.ok(detached.length >= 1, JSON.stringify(x.listings));
+  for (const l of detached) assert.equal(l.timeoutMs, undefined);
+  for (const l of x.listings.filter((l) => l.kind === "plugin")) assert.equal(l.timeoutMs, undefined);
+  assert.ok(x.listings.some((l) => !l.detach && l.kind === "usenet" && (l.timeoutMs ?? 0) >= 500), JSON.stringify(x.listings));
+});
