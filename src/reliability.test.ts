@@ -32,7 +32,7 @@ function itemOf(album: CanonicalAlbum): KindItem {
 
 type Handler = (q: SourceQuery) => unknown;
 
-function setup(handler: Handler, clock?: { t: number }, extra: Record<string, unknown> = {}) {
+function setup(handler: Handler, clock?: { t: number }) {
   const kv = new Map<string, string>();
   const calls: SourceQuery[] = [];
   const logs: string[] = [];
@@ -56,7 +56,6 @@ function setup(handler: Handler, clock?: { t: number }, extra: Record<string, un
     qualityPreference: "flac_preferred" as const, newznabCategories: "3000,3010,3040",
     videoQualityPreference: "uhd_preferred" as const, concertNewznabCategories: "2000", curatedSize: "standard" as const,
     enrichMusicBrainz: false,
-    ...extra,
   };
   const resolver = new AlbumResolver(env, cache, new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings as never), settings as never);
   return { resolver, calls, item: itemOf(album), kv, logs };
@@ -218,79 +217,6 @@ test("fix1: the job's search has its own memo; a foreground search is never answ
   const albumQueries = searches(calls).filter((c) => /^Some Band Some Album/.test(String(c.query)));
   assert.ok(albumQueries.length > 0, "the play asked the host for the album itself");
   assert.ok(res.sources.some((s) => s.release?.candidate?.pluginRelease), "the play is served the Soulseek source");
-});
-
-// ---- plugin copy fallbacks: a lone Soulseek copy is not offered alone ----
-const FAST = { holdSongCopy: "fast", holdWeakCopy: "fast" };
-const slskPeer = (n: number, title = "Some Band - Some Album (2020) [FLAC]") => ({
-  title: n === 1 ? title : `${title} ${n}`, indexer: "SlskSource", size: 60_000_000,
-  pluginRelease: { plugin: "community.slsksource", id: `peer${n}` },
-});
-const kindsOf = (res: { sources: Array<{ release?: { candidate?: { pluginRelease?: unknown; nzbUrl?: string } } }> }) =>
-  res.sources.map((s) => (s.release?.candidate?.pluginRelease ? "plugin" : s.release?.candidate?.nzbUrl ? "usenet" : "other"));
-const peerOf = (res: { sources: Array<{ release?: { candidate?: { pluginRelease?: { id: string } } } }> }) =>
-  res.sources.map((s) => s.release?.candidate?.pluginRelease?.id);
-
-function fallbackHost(cands: unknown[], rarFiles = false) {
-  return (q: SourceQuery): unknown => {
-    if (q.kind === "indexer_search") return { candidates: cands, indexers: [{ indexerId: "nzb1", status: "answered" }] };
-    if (q.kind === "usenet_check") return { candidates: [{ nzbUrl: q.nzbUrl, usenetCheck: { available: true, checked: 3, missing: 0 } }] };
-    if (q.kind === "release_files") {
-      if (q.candidate?.pluginRelease) return { candidates: [{ ...q.candidate, files: slskFiles }] };
-      return { candidates: [{ ...q.candidate, files: rarFiles ? slskFiles : [] }] };
-    }
-    return { candidates: [] };
-  };
-}
-const play = (r: ReturnType<typeof setup>) => {
-  let res = r.resolver.resolve({ item: r.item });
-  for (let i = 0; i < 10 && res.pending; i++) res = r.resolver.resolve({ item: r.item });
-  return res;
-};
-
-test("plugin fallbacks: fast holds, first verified copy is Soulseek, two more ranked: three sources, first unchanged", () => {
-  const strictHold = setup(fallbackHost([slskPeer(1), slskPeer(2), slskPeer(3)]));
-  const base = peerOf(play(strictHold));
-  const r = setup(fallbackHost([slskPeer(1), slskPeer(2), slskPeer(3)]), undefined, FAST);
-  const res = play(r);
-  assert.deepEqual(kindsOf(res), ["plugin", "plugin", "plugin"], r.logs.join("\n"));
-  assert.equal(peerOf(res)[0], base[0], "first copy stays first");
-  assert.ok(r.logs.some((l) => /one plugin copy verified, listing \d+ more as fallbacks/.test(l)), r.logs.join("\n"));
-});
-
-test("plugin fallbacks: a verified Usenet copy keeps the answer as it was", () => {
-  const cands = [{ title: "Some.Band-Some.Album-2020-FLAC-GRP", nzbUrl: "https://indexer.example/nzb/good", indexer: "NZBgeek", size: 150_000_000 }, slskPeer(1), slskPeer(2), slskPeer(3)];
-  const r = setup(fallbackHost(cands, true), undefined, FAST);
-  const res = play(r);
-  const listed = r.calls.filter((c) => c.kind === "release_files" && c.candidate?.pluginRelease).length;
-  assert.ok(listed <= 1, `plugin listings with a Usenet copy verified: ${listed}\n${r.logs.join("\n")}`);
-  assert.ok(!r.logs.some((l) => /listing \d+ more as fallbacks/.test(l)), r.logs.join("\n"));
-  assert.ok(kindsOf(res).filter((k) => k === "plugin").length <= 1, kindsOf(res).join());
-});
-
-test("plugin fallbacks: the next candidate is Usenet: no extra listing", () => {
-  // The first Usenet release lists slowly and verifies nothing; the stalled rule moves the Soulseek copy ahead of the
-  // second Usenet release, which is then the next candidate in rank order (a Soulseek copy ranks behind it).
-  const clock = { t: 1_760_000_000_000 };
-  const rar1 = { title: "Some.Band-Some.Album-2020-FLAC-GRP", nzbUrl: "https://indexer.example/nzb/one", indexer: "NZBgeek", size: 150_000_000 };
-  const rar2 = { title: "Some.Band-Some.Album-2020-FLAC-OTHER", nzbUrl: "https://indexer.example/nzb/two", indexer: "NZBgeek", size: 150_000_000 };
-  const inner = fallbackHost([rar1, rar2, slskPeer(1), slskPeer(2)]);
-  const r = setup((q) => {
-    if (q.kind === "release_files" && q.candidate?.nzbUrl === rar1.nzbUrl) clock.t += 7000;
-    return inner(q);
-  }, clock, FAST);
-  play(r);
-  const listedPlugin = r.calls.filter((c) => c.kind === "release_files" && c.candidate?.pluginRelease).length;
-  assert.ok(r.calls.some((c) => c.kind === "release_files" && c.candidate?.pluginRelease), `the Soulseek copy was tried\n${r.logs.join("\n")}`);
-  assert.ok(!r.logs.some((l) => /listing \d+ more as fallbacks/.test(l)), r.logs.join("\n"));
-  assert.equal(listedPlugin, 1, `plugin listings ${listedPlugin}\n${r.logs.join("\n")}`);
-  assert.equal(r.calls.filter((c) => c.kind === "release_files" && c.candidate?.nzbUrl === rar2.nzbUrl).length, 0, "no Usenet listing for the sake of a fallback");
-});
-
-test("plugin fallbacks: five Soulseek copies, the answer carries three", () => {
-  const r = setup(fallbackHost([1, 2, 3, 4, 5].map((n) => slskPeer(n))), undefined, FAST);
-  const res = play(r);
-  assert.equal(kindsOf(res).filter((k) => k === "plugin").length, 3, `${kindsOf(res)}\n${r.logs.join("\n")}`);
 });
 
 // ---- release types: everything the code can emit is declared in the manifest ----

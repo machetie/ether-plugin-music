@@ -131,6 +131,10 @@ const DEBRID_CHECK_WORST_MS = 3000;
 const MAX_BLOCKING_OPS_PER_CALL = 2;
 const MAX_LONG_OPS_PER_CALL = 1;
 const LONG_OP_CUTOFF_MS = 1500;
+/** Worst case assumed for listing and matching one more plugin (Soulseek) copy as a fallback: a cheap host call (~5-15 ms listing, 10-370 ms matching), gated on time only. */
+const PLUGIN_FALLBACK_WORST_MS = 1000;
+/** A plugin listing that took longer than this in the call was not cheap: no further fallback copies are listed. */
+const PLUGIN_FALLBACK_CHEAP_MS = 500;
 /**
  * The limits of one play call. The numbers above assume a 5 s kill. With the host's real /resolve deadline
  * (12 s since v0.3.25) of 10 s or more: hard budget = deadline - 3 s, `probes` long operations (the setting
@@ -2770,6 +2774,10 @@ export class AlbumResolver {
   private playDirty = false;
   /** Blocking host operations this call has started, how many of them were long, and the time they took (see MAX_BLOCKING_OPS_PER_CALL). */
   private blockingOps = 0;
+  /** A plugin fallback copy is being listed: its listing counts as a short operation, not the call's long one. */
+  private fallbackListing = false;
+  /** How long this call's last plugin file listing took: fallbacks are only added while listings are cheap. */
+  private lastPluginListMs = 0;
   private longOps = 0;
   /** A metadata or MusicBrainz fetch (3.5-4 s real) has started in this call: nothing blocking starts after it. */
   private heavyStarted = false;
@@ -2934,6 +2942,14 @@ export class AlbumResolver {
     if (this.blockingOps >= lim.total && !(checkOfAccepted && this.deadlineMode)) return false;
     if (kind === "long" && !checkOfAccepted && (this.longOps >= lim.long || this.blockingMs >= lim.cutoffMs)) return false;
     return !this.tooLateFor(worstMs);
+  }
+
+  /** Whether one more plugin fallback copy may be listed and matched now: time only (no operation quota), and not after a metadata fetch. */
+  private fallbackCanStart(): boolean {
+    if (!this.fast) return true;
+    if (this.heavyStarted && !blockingLimits.afterFetch) return false;
+    if (this.lastPluginListMs > PLUGIN_FALLBACK_CHEAP_MS) return false;
+    return !this.tooLateFor(PLUGIN_FALLBACK_WORST_MS);
   }
 
   /** The play may answer from the song's query or other releases: the album has a verdict, or its stage has run ALBUM_VERDICT_WAIT_MS. */
@@ -3117,6 +3133,7 @@ export class AlbumResolver {
     this.filteredSearch = false;
     this.searchCapped = false;
     this.blockingOps = 0;
+    this.lastPluginListMs = 0;
     this.longOps = 0;
     this.blockingMs = 0;
     this.callStats = { sN: 0, sMs: 0, pN: 0, pMs: 0, fMs: 0 };
@@ -4163,6 +4180,7 @@ export class AlbumResolver {
     this.filteredSearch = false;
     this.searchCapped = false;
     this.blockingOps = 0;
+    this.lastPluginListMs = 0;
     this.longOps = 0;
     this.blockingMs = 0;
     this.callAt = this.env.now();
@@ -4802,7 +4820,7 @@ export class AlbumResolver {
       // of them used up, or too late in the call for it, the next call continues.
       const listingKept = stage.listed?.ref === candidateRefOf(cand);
       const usenetCand = isUsenetCandidate(cand);
-      if (!listingKept && !this.canStart("long", this.listingWorstMs(usenetCand ? NZB_LISTING_WORST_MS : SLOW_LISTING_WORST_MS))) {
+      if (!listingKept && !(pluginFallbacks > 0 ? this.fallbackCanStart() : this.canStart("long", this.listingWorstMs(usenetCand ? NZB_LISTING_WORST_MS : SLOW_LISTING_WORST_MS)))) {
         if (this.enoughServing(stage, serving)) break;
         this.saveStage(albumId, stage);
         return { done: false, verifiedCount: 0, unsettled: this.stalledForSong(stage, serving.length) };
@@ -4823,7 +4841,24 @@ export class AlbumResolver {
       // One Usenet listing at a time while the host still runs one of this stage's (parallel listings contend).
       if (!listingKept && !stage.pendingListing) this.startDetachedListings(stage, stage.nextIdx);
       stage.nextIdx++;
-      const probeDeferred = this.probeSingleCandidate(stage, cand, preScore, allowUsenetCheck, startMs, Boolean(volume));
+      const verifiedBefore = stage.verified.length;
+      this.fallbackListing = pluginFallbacks > 0;
+      let probeDeferred: boolean;
+      try {
+        probeDeferred = this.probeSingleCandidate(stage, cand, preScore, allowUsenetCheck, startMs, Boolean(volume));
+      } finally {
+        this.fallbackListing = false;
+      }
+      // A fallback copy is offered only when it is a full match for the track (not partial, not an archive member).
+      if (pluginFallbacks > 0) {
+        for (let i = stage.verified.length - 1; i >= verifiedBefore; i--) {
+          const v = stage.verified[i];
+          // A copy that does not hold the wanted track is not an answer for it either way: it stays (other tracks of the album use it).
+          if (stage.wantedId && !v.tracks[stage.wantedId]) continue;
+          const weak = Boolean(stage.wantedId && v.tracks[stage.wantedId]?.isArchiveMember) || (v.partial && !stage.trackPhase);
+          if (weak) stage.verified.splice(i, 1);
+        }
+      }
       if (probeDeferred) {
         // Its usenet_check did not fit this slice: it runs first in the next one.
         serving = stage.verified.filter((v) => !stage.wantedId || v.tracks[stage.wantedId]);
@@ -4898,7 +4933,7 @@ export class AlbumResolver {
     if (!serving.every((v) => v.sourceKind === "plugin")) return 0;
     const next = stage.preRanked[stage.nextIdx];
     if (!next || !isPluginCandidate(next.cand)) return 0;
-    if (stage.listed?.ref !== candidateRefOf(next.cand) && !this.canStart("long", this.listingWorstMs(SLOW_LISTING_WORST_MS))) return 0;
+    if (stage.listed?.ref !== candidateRefOf(next.cand) && !this.fallbackCanStart()) return 0;
     let n = 0;
     for (let i = stage.nextIdx; i < stage.preRanked.length && n < MAX_VERIFIED_TO_STOP - serving.length; i++) {
       if (!isPluginCandidate(stage.preRanked[i].cand)) break;
@@ -5714,7 +5749,7 @@ export class AlbumResolver {
       this.earlyListings.delete(ref);
       return early;
     }
-    const listAt = this.fast ? this.beginBlocking("long", `release_files "${String(cand.title).slice(0, 50)}"`) : 0;
+    const listAt = this.fast ? this.beginBlocking(this.fallbackListing ? "short" : "long", `release_files "${String(cand.title).slice(0, 50)}"`) : 0;
     this.noteListing();
     try {
       let res: ReturnType<HostEnv["sources"]["resolve"]>;
@@ -5722,6 +5757,7 @@ export class AlbumResolver {
         res = this.env.sources.resolve(this.releaseFilesQuery(cand, false, capWait));
       } finally {
         if (this.fast) this.endBlocking(listAt);
+        if (isPluginCandidate(cand)) this.lastPluginListMs = Math.max(0, this.env.now() - listAt);
       }
       probeSkipped = res?.probeSkipped === true;
       if (probeSkipped) this.skippedSeen = true;
