@@ -507,6 +507,8 @@ const PENDING_LISTING_GIVE_UP_MS = 30_000;
 const MAX_PENDING_LISTING_POLLS = 20;
 /** The least wait sent to the host as a listing's timeoutMs. */
 const LISTING_MIN_TIMEOUT_MS = 500;
+/** A pending listing or check whose last "still running" answer is older than this starts its give-up clock again. */
+const PENDING_STALE_GAP_MS = 10_000;
 /** After the host refuses a detached listing (rate limit), listings are one at a time for this long. */
 const DETACH_BACKOFF_MS = 30_000;
 /** A detached ask answered without `started` after this long waited for the listing: an old host. */
@@ -5604,7 +5606,9 @@ export class AlbumResolver {
           const now = this.env.now();
           const old = polls[ref];
           // A number is a stage cached before the time was kept: its first answer counts as now.
-          const prev = typeof old === "object" && old ? old : { n: typeof old === "number" ? old : 0, since: now, last: now };
+          let prev = typeof old === "object" && old ? old : { n: typeof old === "number" ? old : 0, since: now, last: now };
+          // A gap this long since the last "still running" answer means a new press: the host's flight is a new one.
+          if (now - prev.last > PENDING_STALE_GAP_MS) prev = { n: 0, since: now, last: now };
           const n = prev.n + 1;
           polls[ref] = { n, since: prev.since, last: now };
           const waited = now - prev.since;
@@ -5789,9 +5793,11 @@ export class AlbumResolver {
       // The host is still listing this release. Not waited on again at once: the next call runs the stalled rule
       // (a ready plugin copy first) and then comes back to it, joining the host's flight.
       const ref = candidateRefOf(cand);
-      const before = stage.pendingListing?.ref === ref ? stage.pendingListing : undefined;
-      const polls = (before?.polls ?? 0) + 1;
       const now = this.env.now();
+      const held = stage.pendingListing?.ref === ref ? stage.pendingListing : undefined;
+      // A gap this long since the last "still running" answer means a new press: the host's flight is a new one.
+      const before = held && !(held.last !== undefined && now - held.last > PENDING_STALE_GAP_MS) ? held : undefined;
+      const polls = (before?.polls ?? 0) + 1;
       const waited = now - (before?.since ?? now);
       if (polls > MAX_PENDING_LISTING_POLLS || waited >= PENDING_LISTING_GIVE_UP_MS) {
         this.env.log("info", `resolve-album: listing still running on host "${(cand.title || "").slice(0, 60)}" after ${polls} polls waited=${waited}ms; given up`);
