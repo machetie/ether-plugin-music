@@ -186,6 +186,8 @@ const MAX_VERIFIED_TO_STOP = 3;
 const MAX_ALBUM_RESUMES = 3;
 /** A candidate's usenet_check is put off to the next slice at most this often; then it is verified with health unknown. */
 const MAX_CHECK_DEFERRALS = 2;
+/** A usenet_check the host answers "still running" (started, no verdict) is polled at most this often; then it is verified with health unknown. Counted apart from MAX_CHECK_DEFERRALS. */
+const MAX_PENDING_CHECK_POLLS = 4;
 /** An upgrade press (it answers the known copy) works on the search for no longer than this in its own call. */
 const UPGRADE_STEP_BUDGET_MS = 600;
 /** The listing of a deferred candidate is kept on the record only up to this many files. */
@@ -864,6 +866,8 @@ interface ResolveStage {
   slices?: number;
   /** How often each candidate's usenet_check was deferred to the next slice: after MAX_CHECK_DEFERRALS it is verified unchecked. */
   deferrals?: Record<string, number>;
+  /** How often the host answered each candidate's usenet_check "still running" (started, no verdict). Separate from deferrals. */
+  checkPolls?: Record<string, number>;
   /** The album record's `exhausted` as the song query found it (that search says nothing of the album's shortlist). */
   priorExhausted?: boolean;
 }
@@ -5570,12 +5574,32 @@ export class AlbumResolver {
           kind: "usenet_check",
           candidate: cand,
           nzbUrl: cand.nzbUrl,
+          // A play call with a real deadline: the host stops waiting for the check in time and answers "started" (a host that does not know the field ignores it).
+          ...(this.fast && this.deadlineMode ? { timeoutMs: Math.max(LISTING_MIN_TIMEOUT_MS, this.limits().hardMs - (this.env.now() - this.callAt)) } : {}),
         });
       } finally {
         this.endBlocking(checkAt);
       }
       const verdict = res?.candidates?.[0]?.usenetCheck;
       if (!verdict || typeof verdict.available !== "boolean") {
+        // The host stopped waiting at the timeoutMs this call sent: the check goes on there. Keep the listing, check first
+        // next slice (it joins the host's flight). Counted apart from the normal deferrals, so a slow check is not
+        // turned into "verified unchecked" after two polls. A host without `started` answered for good: unknown, as before.
+        if (res?.started === true) {
+          const ref = candidateRefOf(cand);
+          const polls = stage.checkPolls || (stage.checkPolls = {});
+          const n = (polls[ref] || 0) + 1;
+          polls[ref] = n;
+          const title = (cand.title || "").slice(0, 60);
+          if (n > MAX_PENDING_CHECK_POLLS) {
+            this.env.log("info", `resolve-album: usenet_check still running on host "${title}" after ${MAX_PENDING_CHECK_POLLS} polls; verified unchecked`);
+            return "unknown";
+          }
+          this.env.log("info", `resolve-album: usenet_check still running on host "${title}" polls=${n}`);
+          // Joining the running check is not a new check: it does not use up the album's allowance.
+          stage.usenetChecksUsed = used;
+          return "defer";
+        }
         return "unknown";
       }
       if (!verdict.available) {

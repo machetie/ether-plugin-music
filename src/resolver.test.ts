@@ -7174,3 +7174,77 @@ coldTest("listing cap 5: a detached start never carries timeoutMs; a plugin copy
   for (const l of x.listings.filter((l) => l.kind === "plugin")) assert.equal(l.timeoutMs, undefined);
   assert.ok(x.listings.some((l) => !l.detach && l.kind === "usenet" && (l.timeoutMs ?? 0) >= 500), JSON.stringify(x.listings));
 });
+
+/** A cold-start host whose usenet_check answers "still running" (started, no verdict) for the first `pendingAsks` asks. */
+function checkCapHost(opts: { deadline?: string; pendingAsks: number; startedField?: boolean }) {
+  const h: ReturnType<typeof coldStartHost> = coldStartHost({
+    isrc: false,
+    listMs: 700,
+    usenetServes: true,
+    deadline: opts.deadline,
+    answer: (query) => (query === albumQueryOf ? { candidates: [h.usenet] } : { candidates: [] }),
+  });
+  const inner = h.env.sources.resolve;
+  const checks: Array<{ timeoutMs?: number }> = [];
+  const listings = { n: 0 };
+  h.env.sources.resolve = (q: SourceQuery) => {
+    if (q.kind === "release_files") listings.n++;
+    if (q.kind === "usenet_check") {
+      checks.push({ timeoutMs: q.timeoutMs });
+      if (checks.length <= opts.pendingAsks) return (opts.startedField === false ? { candidates: [{ ...(q.candidate as SourceCandidate) }] } : { candidates: [], started: true }) as never;
+    }
+    return inner(q);
+  };
+  return { h, checks, listings };
+}
+
+coldTest("check cap 1: usenet_check carries timeoutMs only on a deadline-mode play call (at most the hard budget)", () => {
+  const withDl = checkCapHost({ deadline: "12s", pendingAsks: 0 });
+  const r = withDl.h.play();
+  assert.ok(r.servedAtMs >= 0, withDl.h.logs.join("\n"));
+  assert.ok(withDl.checks.length > 0);
+  for (const c of withDl.checks) assert.ok((c.timeoutMs ?? 0) >= 500 && (c.timeoutMs ?? 0) <= 9000, JSON.stringify(withDl.checks));
+  const noDl = checkCapHost({ pendingAsks: 0 });
+  const r2 = noDl.h.play();
+  assert.ok(r2.servedAtMs >= 0, noDl.h.logs.join("\n"));
+  assert.ok(noDl.checks.length > 0);
+  for (const c of noDl.checks) assert.equal(c.timeoutMs, undefined);
+});
+
+coldTest("check cap 2: a check the host still runs defers; the next call joins it, gets the verdict, and the listing is not repeated", () => {
+  const x = checkCapHost({ deadline: "12s", pendingAsks: 1 });
+  const r = x.h.play();
+  assert.ok(r.servedAtMs >= 0, x.h.logs.join("\n"));
+  assert.equal(x.checks.length, 2, "asked once (still running), then joined");
+  assert.ok(x.h.logs.some((l) => /usenet_check still running on host "ADELA - PRIMA \(2024\) \[FLAC\]" polls=1/.test(l)), x.h.logs.join("\n"));
+  assert.ok(x.h.logs.some((l) => /usenet_check ok/.test(l)), x.h.logs.join("\n"));
+  assert.equal(x.listings.n, 1, "the listing was kept: listed once");
+  assert.ok(!x.h.logs.some((l) => /verified unchecked/.test(l)), x.h.logs.join("\n"));
+});
+
+coldTest("check cap 3: three polls of a running check do not end as verified unchecked (separate from the 2 normal deferrals)", () => {
+  const x = checkCapHost({ deadline: "12s", pendingAsks: 3 });
+  const r = x.h.play();
+  assert.ok(r.servedAtMs >= 0, x.h.logs.join("\n"));
+  assert.equal(x.checks.length, 4);
+  assert.ok(x.h.logs.some((l) => /usenet_check still running on host .* polls=3/.test(l)), x.h.logs.join("\n"));
+  assert.ok(x.h.logs.some((l) => /usenet_check ok/.test(l)), x.h.logs.join("\n"));
+  assert.ok(!x.h.logs.some((l) => /verified unchecked/.test(l)), x.h.logs.join("\n"));
+});
+
+coldTest("check cap 4: a check still running after the poll cap is verified unchecked (not asked again)", () => {
+  const x = checkCapHost({ deadline: "12s", pendingAsks: 100 });
+  x.h.play();
+  assert.equal(x.checks.length, 5, "four polls answered still running, the fifth went over the cap");
+  assert.ok(x.h.logs.some((l) => /usenet_check still running on host .* polls=4/.test(l)), x.h.logs.join("\n"));
+  assert.ok(!x.h.logs.some((l) => /polls=5/.test(l)), x.h.logs.join("\n"));
+  assert.ok(x.h.logs.some((l) => /usenet_check still running on host .* after 4 polls; verified unchecked/.test(l)), x.h.logs.join("\n"));
+});
+
+coldTest("check cap 5: an old host (no verdict, no started) is unknown as before: no deferral, no poll log", () => {
+  const x = checkCapHost({ deadline: "12s", pendingAsks: 1, startedField: false });
+  const r = x.h.play();
+  assert.ok(r.servedAtMs >= 0, x.h.logs.join("\n"));
+  assert.equal(x.checks.length, 1);
+  assert.ok(!x.h.logs.some((l) => /usenet_check still running/.test(l)), x.h.logs.join("\n"));
+});
