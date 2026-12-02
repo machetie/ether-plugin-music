@@ -148,6 +148,19 @@ export function callBudgetFor(deadlineMs: number, probes: number): { hardMs: num
   }
   return { hardMs: CALL_HARD_BUDGET_MS, total: MAX_BLOCKING_OPS_PER_CALL, long: MAX_LONG_OPS_PER_CALL, cutoffMs: LONG_OP_CUTOFF_MS };
 }
+/**
+ * A real host deadline under MIN_DEADLINE_BUDGET_MS (build 8 tells the guest min(slice, remaining chain)):
+ * margin = min(3000, max(300, 25% of the deadline)), hardMs = max(0, deadline - margin). One long operation
+ * while at least SHORT_DEADLINE_LISTING_MS remain (cutoff = hardMs - SHORT_DEADLINE_LISTING_MS), none when hardMs
+ * is below it: the call then answers pending with what it has. Listings get timeoutMs = hardMs - elapsed.
+ */
+const SHORT_DEADLINE_LISTING_MS = 1500;
+export function shortDeadlineBudgetFor(deadlineMs: number): { hardMs: number; total: number; long: number; cutoffMs: number } {
+  const margin = Math.min(DEADLINE_MARGIN_MS, Math.max(300, Math.round(deadlineMs * 0.25)));
+  const hardMs = Math.max(0, deadlineMs - margin);
+  const long = hardMs >= SHORT_DEADLINE_LISTING_MS ? 1 : 0;
+  return { hardMs, total: long + 1, long, cutoffMs: hardMs - SHORT_DEADLINE_LISTING_MS };
+}
 /** The first album search of a play waits this long at most: Usenet indexers answer in under 1 s, the rest is read again later. */
 const FAST_SEARCH_WAIT_MS = 900;
 /**
@@ -2763,6 +2776,8 @@ export class AlbumResolver {
   private probeWorstMs = 5000;
   /** True when this call's budget comes from a host deadline of 10 s or more (and resolverBudget is not legacy). */
   private deadlineMode = false;
+  /** A real host deadline under MIN_DEADLINE_BUDGET_MS (see shortDeadlineBudgetFor). */
+  private shortDeadline = false;
   private blockingMs = 0;
   /** This call's blocking time by kind (added to the play record in finishCall) and the kind of the operation in flight. */
   private callStats = { sN: 0, sMs: 0, pN: 0, pMs: 0, fMs: 0 };
@@ -2882,19 +2897,23 @@ export class AlbumResolver {
     const s = this.settings;
     this.probeWorstMs = s.resolverProbeWorstMs ?? 5000;
     let deadlineMs = DEFAULT_CALL_DEADLINE_MS;
+    let real = false;
     if (s.resolverBudget !== "legacy" && typeof this.env.runtime?.limits === "function") {
       try {
-        deadlineMs = parseDeadlineMs(this.env.runtime.limits()?.deadline) ?? DEFAULT_CALL_DEADLINE_MS;
+        const parsed = parseDeadlineMs(this.env.runtime.limits()?.deadline);
+        if (parsed != null) { deadlineMs = parsed; real = true; }
       } catch { /* a host without runtime.limits: today's limits */ }
     }
     this.callDeadlineMs = deadlineMs;
-    this.budget = callBudgetFor(deadlineMs, s.resolverProbesPerCall ?? 2);
+    this.shortDeadline = real && deadlineMs < MIN_DEADLINE_BUDGET_MS;
+    this.budget = this.shortDeadline ? shortDeadlineBudgetFor(deadlineMs) : callBudgetFor(deadlineMs, s.resolverProbesPerCall ?? 2);
     // A file listing takes 2-7 s on the live server: with the deadline-based budget it is assumed to take resolverProbeWorstMs.
-    this.deadlineMode = deadlineMs >= MIN_DEADLINE_BUDGET_MS;
+    this.deadlineMode = real;
   }
 
   /** Worst case assumed for one file listing: resolverProbeWorstMs with a deadline-based budget, else the fixed constant. */
   private listingWorstMs(fixedMs: number): number {
+    if (this.shortDeadline) return SHORT_DEADLINE_LISTING_MS;
     return this.deadlineMode ? this.probeWorstMs : fixedMs;
   }
 

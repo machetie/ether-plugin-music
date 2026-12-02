@@ -47,6 +47,7 @@ import {
   searchMemoKey,
   setMaxBlockingOpsPerCall,
   callBudgetFor,
+  shortDeadlineBudgetFor,
 } from "./resolver.ts";
 
 // The fake host here has no latency, so most tests here check WHAT is accepted, not how a play is split into
@@ -7180,6 +7181,34 @@ coldTest("listing cap 5: a detached start never carries timeoutMs; a plugin copy
   for (const l of detached) assert.equal(l.timeoutMs, undefined);
   for (const l of x.listings.filter((l) => l.kind === "plugin")) assert.equal(l.timeoutMs, undefined);
   assert.ok(x.listings.some((l) => !l.detach && l.kind === "usenet" && (l.timeoutMs ?? 0) >= 500), JSON.stringify(x.listings));
+});
+
+coldTest("short deadline 1: a real 6 s deadline is deadline mode (timeoutMs sent, under 6000), one long op per call; 12 s keeps its numbers", () => {
+  assert.deepEqual(shortDeadlineBudgetFor(6000), { hardMs: 4500, total: 2, long: 1, cutoffMs: 3000 });
+  assert.deepEqual(shortDeadlineBudgetFor(1200), { hardMs: 900, total: 1, long: 0, cutoffMs: -600 });
+  assert.deepEqual(shortDeadlineBudgetFor(100), { hardMs: 0, total: 1, long: 0, cutoffMs: -1500 });
+  assert.deepEqual(callBudgetFor(12_000, 2), { hardMs: 9000, total: 3, long: 2, cutoffMs: 5000 });
+  const x = listingCapHost({ deadline: "6s", pendingAsks: 0 });
+  const r = x.h.play();
+  assert.ok(r.servedAtMs >= 0, x.h.logs.join("\n"));
+  assert.ok(x.listings.length > 0);
+  for (const l of x.listings.filter((l) => l.kind === "usenet" && !l.detach)) assert.ok((l.timeoutMs ?? 0) >= 500 && (l.timeoutMs ?? 0) < 6000, JSON.stringify(x.listings));
+  for (const c of r.calls) assert.ok(c.longOps <= 1, `a call at ${c.at} started ${c.longOps} long ops`);
+});
+
+coldTest("short deadline 2: a real 1.2 s deadline starts no listing and answers pending quickly", () => {
+  const x = listingCapHost({ deadline: "1200ms", pendingAsks: 0 });
+  const r = x.h.play();
+  assert.equal(x.listings.filter((l) => !l.detach).length, 0, JSON.stringify(x.listings));
+  assert.equal(r.calls[0].res.pending, true, JSON.stringify(r.calls[0].res));
+  assert.ok(r.calls[0].tookMs < 1200, `took ${r.calls[0].tookMs}`);
+});
+
+coldTest("short deadline 3: resolverBudget=legacy with a 6 s deadline is the legacy budget (no timeoutMs)", () => {
+  const x = listingCapHost({ deadline: "6s", pendingAsks: 0, settings: { resolverBudget: "legacy" } });
+  const r = x.h.play();
+  assert.ok(r.servedAtMs >= 0, x.h.logs.join("\n"));
+  for (const l of x.listings) assert.equal(l.timeoutMs, undefined);
 });
 
 /** A cold-start host whose usenet_check answers "still running" (started, no verdict) for the first `pendingAsks` asks. */
