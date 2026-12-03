@@ -7424,8 +7424,8 @@ coldTest("check cap 5: an old host (no verdict, no started) is unknown as before
 const albumStageKey = (albumId: string): string => `${KV_KEYS.albumStage}${albumId}`;
 
 /** exclude-fast: the host sends client.host_refused (the ids it refused, a subset of exclude) on its re-ask and on later presses; the plugin keeps its record and answers at once, at any deadline. */
-function excludeFastHarness(withOtherCopy: boolean, deadline: string) {
-  const x = rejectedCopyHarness(withOtherCopy);
+function excludeFastHarness(withOtherCopy: boolean, deadline: string, onlyViaRecording = false) {
+  const x = rejectedCopyHarness(withOtherCopy, onlyViaRecording);
   x.h.env.runtime = { limits: () => ({ deadline }) } as never;
   const searchCount = () => x.h.calls.filter((q) => q.kind === "indexer_search").length;
   const fastLogs = () => x.h.logs.filter((l) => /^exclude-fast /.test(l));
@@ -7453,8 +7453,8 @@ test("exclude-fast (a): three copies, the refused one excluded: the other two an
   assert.equal(fastLogs().length, 0, "the record still held other copies");
 });
 
-test("exclude-fast (b): host_refused with a normal 12 s deadline, one copy: empty at once, record and stage kept, search started once, later repeats never wipe", () => {
-  const { item, h, ghId, album, searchCount, fastLogs, recordKept, refusedPress } = excludeFastHarness(false, "12s");
+test("exclude-fast (b): host_refused in a short (3 s) call, one copy: empty at once, record and stage kept, search started once, later repeats never wipe", () => {
+  const { item, h, ghId, album, searchCount, fastLogs, recordKept, refusedPress } = excludeFastHarness(false, "3s");
   assert.deepEqual(h.play(item).sources.map((s) => s.id), [ghId]);
   h.cache.set(albumStageKey(album.id), { sentinel: true }, 600_000);
   const before = searchCount();
@@ -7525,4 +7525,48 @@ test("exclude-fast (e): a track without an ISRC: copies its song query verified 
   assert.equal(searchCount(), before, "no search");
   assert.ok(recordKept());
   assert.deepEqual(fastLogs(), [`exclude-fast ${item.id}: 2 other listed copies`]);
+});
+
+test("exclude-fast (f): host_refused at 12 s, ISRC item without a memo: the plugin's recovery search runs and its other release answers", () => {
+  const { item, h, ghId, otherUrl, searchCount, fastLogs, recordKept, refusedPress } = excludeFastHarness(true, "12s", true);
+  assert.deepEqual(h.play(item).sources.map((s) => s.id), [ghId]);
+  const before = searchCount();
+  const r = refusedPress([ghId]);
+  assert.deepEqual(r.sources.map((s) => s.release?.candidate?.nzbUrl), [otherUrl], h.logs.join("\n"));
+  assert.ok(searchCount() > before, "the other releases were searched");
+  assert.ok(recordKept(), "the album record is kept");
+  assert.equal(fastLogs().filter((l) => /recovery search/.test(l)).length, 1);
+});
+
+test("exclude-fast (f2): the same press in a 3 s call: empty, one background kick, no recovery search", () => {
+  const { item, h, ghId, searchCount, fastLogs, recordKept, refusedPress } = excludeFastHarness(true, "3s", true);
+  h.play(item);
+  const before = searchCount();
+  assert.deepEqual(refusedPress([ghId]).sources, []);
+  assert.equal(searchCount(), before + 1, "only the kick");
+  assert.deepEqual(fastLogs(), [`exclude-fast ${item.id}: none listed, answering empty, background search started`]);
+  assert.ok(recordKept());
+  refusedPress([ghId]);
+  assert.equal(searchCount(), before + 1, "the kick is not repeated");
+});
+
+test("exclude-fast (f3): the recovery finds nothing at 12 s: empty, record and stage kept, later presses do not wipe", () => {
+  const { item, h, ghId, album, recordKept, refusedPress, fastLogs } = excludeFastHarness(false, "12s");
+  h.play(item);
+  h.cache.set(albumStageKey(album.id), { sentinel: true }, 600_000);
+  for (const ms of [0, 20_000, 120_000]) {
+    advance(h, ms);
+    assert.deepEqual(refusedPress([ghId]).sources, []);
+    assert.ok(recordKept() && h.cache.get(albumStageKey(album.id)));
+  }
+  assert.ok(fastLogs().some((l) => /none listed/.test(l)));
+});
+
+test("exclude-fast (g): the user's own exclusion empties the record, host_refused names something else: the cold path", () => {
+  const { item, h, ghId, searchCount, fastLogs, refusedPress } = excludeFastHarness(true, "12s");
+  h.play(item);
+  const before = searchCount();
+  refusedPress([ghId], [ghId], ["nzb:https://nzb.test/remembered"]);
+  assert.ok(searchCount() > before, "resolved afresh");
+  assert.equal(fastLogs().length, 0);
 });

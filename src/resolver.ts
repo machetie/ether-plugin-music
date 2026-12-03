@@ -341,10 +341,12 @@ function freshSearchKey(albumId: string): string {
  * `client.exclude`) on its same-press re-ask and on later presses from its memory, at any deadline. When such a call
  * has every copy of the album's record excluded, the record and its stage are kept, nothing is searched inline: the
  * other copies already listed answer, else the answer is empty at once and the song's search is started without
- * waiting (once per track and EXCLUDE_FAST_MARK_TTL_MS). An exclude without host_refused is the user's own failover
+ * waiting (once per track and EXCLUDE_FAST_MARK_TTL_MS); a call with room first runs the plugin's own recovery (otherCopiesFor). An exclude without host_refused is the user's own failover
  * and keeps the usual path (the album is resolved afresh).
  */
 const EXCLUDE_FAST_MARK_TTL_MS = 10 * 60 * 1000;
+/** A host deadline of at most this is the host's short re-ask (its cap is 3 s): no inline search. */
+const EXCLUDE_FAST_DEADLINE_MS = 3500;
 function excludeFastKey(albumId: string, itemId: string): string {
   return `exclfast:${albumId}:${itemId}`;
 }
@@ -3358,7 +3360,12 @@ export class AlbumResolver {
       // distinct exclude set (the record keeps the set it was resolved under; polls of the
       // song's fallback search with the same set must not start the album over each time).
       // The host refused the copy it was given: the record and its stage stay whatever the deadline (see EXCLUDE_FAST_MARK_TTL_MS).
-      if (sources.length === 0 && excluded.size > 0 && hostRefused.size > 0) return this.excludeFastAnswer(item, excluded, albumId);
+      // Unless the user's own ids (those the host did not refuse) already empty the record: then it is an explicit failover and keeps the cold path.
+      if (sources.length === 0 && excluded.size > 0 && hostRefused.size > 0) {
+        const userIds = new Set(Array.from(excluded).filter((e) => !hostRefused.has(e)));
+        const userEmptied = userIds.size > 0 && this.buildTrackSources(item, cached.releases, userIds, cached.usenetExtra).length === 0;
+        if (!userEmptied) return this.excludeFastAnswer(item, excluded, albumId);
+      }
       if (sources.length === 0 && excluded.size > 0 && cached.excludedSig !== excludedSigOf(excluded)) {
         this.cache.delete(albumCacheKey(albumId));
         this.cache.delete(albumStageKey(albumId));
@@ -3484,6 +3491,16 @@ export class AlbumResolver {
       this.env.log("debug", `exclude-fast ${item.id}: ${others.sources.length} other listed copies`);
       this.mutatePlay((p) => { p.via = "other-release"; });
       return this.offerSources(item, others.sources, others.releases, null, albumId);
+    }
+    // The plugin's own recovery for a refused item (the song's other releases, searched), as a repeat press runs it today,
+    // when the call has room: not in a short call (the host's re-ask), whose answer is empty and which starts the search below.
+    if (!(this.deadlineMode && this.callDeadlineMs <= EXCLUDE_FAST_DEADLINE_MS)) {
+      const other = this.otherCopiesFor(item, excluded);
+      if (other.pending) return other.pending;
+      if (other.sources.length > 0) {
+        this.env.log("debug", `exclude-fast ${item.id}: ${other.sources.length} other copies found by the recovery search`);
+        return this.offerSources(item, other.sources, [], null, albumId);
+      }
     }
     const markKey = excludeFastKey(albumId, item.id);
     if (typeof this.cache.get<number>(markKey) !== "number") {
@@ -3974,12 +3991,12 @@ export class AlbumResolver {
    * only while that search runs; a search that ends without a copy is not started again for
    * FRESH_SEARCH_TTL_MS (the refused copy is answered alone meanwhile).
    */
-  private otherCopiesFor(item: KindItem): { sources: PlayableSource[]; pending?: KindResolveResponse } {
+  private otherCopiesFor(item: KindItem, alsoExcluded?: Set<string>): { sources: PlayableSource[]; pending?: KindResolveResponse } {
     const guard = freshSearchKey(`rej:${item.id}`);
     if (this.cache.get<number>(guard)) return { sources: [] };
     if (this.env.now() - this.callAt >= CALL_SOFT_BUDGET_MS) return { sources: [] };
     // The refused copies are excluded: the recording's memo may hold the very release the host refused.
-    const res = this.resolveRecording(item, this.rejectedIds(item), NEGATIVE_RESPONSE_EMPTY_TTL_SEC);
+    const res = this.resolveRecording(item, alsoExcluded && alsoExcluded.size > 0 ? new Set([...this.rejectedIds(item), ...alsoExcluded]) : this.rejectedIds(item), NEGATIVE_RESPONSE_EMPTY_TTL_SEC);
     if (res.pending) return { sources: [], pending: res };
     if (res.sources.length > 0) return { sources: res.sources };
     // No verdict (MusicBrainz gave no answer, the play's searches used up, a search refused): asked again on a later press.
