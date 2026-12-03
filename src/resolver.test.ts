@@ -10,6 +10,7 @@ import type {
   VerifiedAlbumRelease,
 } from "./types.ts";
 import { KVCache, isHostFaultOrAbort, parseDeadlineMs, readSettings } from "./kv.ts";
+import { KV_KEYS } from "./kvkeys.ts";
 import { DeezerClient } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
 import { MusicCatalog } from "./catalog.ts";
@@ -7420,89 +7421,80 @@ coldTest("check cap 5: an old host (no verdict, no started) is unknown as before
   assert.ok(!x.h.logs.some((l) => /usenet_check still running/.test(l)), x.h.logs.join("\n"));
 });
 
-/** exclude-fast: the host's re-ask after a refusal carries a short deadline; the plugin answers at once and keeps its record. */
+const albumStageKey = (albumId: string): string => `${KV_KEYS.albumStage}${albumId}`;
+
+/** exclude-fast: the host sends client.host_refused (the ids it refused, a subset of exclude) on its re-ask and on later presses; the plugin keeps its record and answers at once, at any deadline. */
 function excludeFastHarness(withOtherCopy: boolean, deadline: string) {
   const x = rejectedCopyHarness(withOtherCopy);
   x.h.env.runtime = { limits: () => ({ deadline }) } as never;
   const searchCount = () => x.h.calls.filter((q) => q.kind === "indexer_search").length;
   const fastLogs = () => x.h.logs.filter((l) => /^exclude-fast /.test(l));
   const recordKept = () => (x.h.cache.get<{ releases: unknown[] }>(albumCacheKey(x.album.id))?.releases.length ?? 0) > 0;
-  return { ...x, searchCount, fastLogs, recordKept };
+  /** A press the host sends after refusing `refused`: exclude carries them, host_refused names them. */
+  const refusedPress = (refused: string[], exclude: string[] = refused, hostRefused: string[] = refused) => {
+    const req = (): KindResolveRequest => ({ item: x.item, client: { exclude, host_refused: hostRefused } });
+    let r = x.h.resolver.resolve(req());
+    for (let i = 0; i < 14 && r.pending; i++) r = x.h.resolver.resolve(req());
+    return r;
+  };
+  return { ...x, searchCount, fastLogs, recordKept, refusedPress };
 }
 
-test("exclude-fast (a): three copies, the served one excluded, short deadline: the other two answer at once, record kept, nothing searched", () => {
-  const { album, item, h, put, searchCount, fastLogs, recordKept } = excludeFastHarness(false, "3s");
+test("exclude-fast (a): three copies, the refused one excluded: the other two answer, nothing searched, no fast branch", () => {
+  const { album, item, h, put, searchCount, fastLogs, recordKept, refusedPress } = excludeFastHarness(false, "12s");
   put([verifiedFor(album, "x", { all: true }), verifiedFor(album, "y", { all: true, score: 60 }), verifiedFor(album, "z", { all: true, score: 50 })]);
   const first = h.play(item);
   assert.equal(first.sources[0].id, "nzb:https://nzb.test/x");
   const before = searchCount();
-  const again = h.play(item, [first.sources[0].id]);
+  const again = refusedPress([first.sources[0].id]);
   assert.deepEqual(again.sources.map((s) => s.id), ["nzb:https://nzb.test/y", "nzb:https://nzb.test/z"]);
   assert.equal(searchCount(), before, "no new search");
   assert.ok(recordKept());
-  assert.equal(fastLogs().length, 0, "the record still held other copies: not the fast branch");
+  assert.equal(fastLogs().length, 0, "the record still held other copies");
 });
 
-test("exclude-fast (b): one copy, excluded, short deadline: answers empty, keeps the record, starts the search once", () => {
-  const { item, h, ghId, searchCount, fastLogs, recordKept, album } = excludeFastHarness(false, "3s");
+test("exclude-fast (b): host_refused with a normal 12 s deadline, one copy: empty at once, record and stage kept, search started once, later repeats never wipe", () => {
+  const { item, h, ghId, album, searchCount, fastLogs, recordKept, refusedPress } = excludeFastHarness(false, "12s");
   assert.deepEqual(h.play(item).sources.map((s) => s.id), [ghId]);
+  h.cache.set(albumStageKey(album.id), { sentinel: true }, 600_000);
   const before = searchCount();
   const callsBefore = h.calls.length;
-  const r = h.play(item, [ghId]);
+  const r = refusedPress([ghId]);
   assert.equal(r.pending, undefined, "never pending");
   assert.deepEqual(r.sources, []);
   assert.ok(!h.calls.slice(callsBefore).some((q) => q.kind === "release_files" || q.kind === "usenet_check"), "no listing or check in the call");
   assert.ok(recordKept(), "the album record is not deleted");
-  assert.equal(h.cache.get<{ excludedSig?: string }>(albumCacheKey(album.id))?.excludedSig, undefined, "the record's own exclusion signature is untouched");
+  assert.ok(h.cache.get(albumStageKey(album.id)), "the stage is not deleted");
+  assert.equal(h.cache.get<{ excludedSig?: string }>(albumCacheKey(album.id))?.excludedSig, undefined);
   assert.equal(searchCount(), before + 1, "the search was started (and not waited for)");
   assert.deepEqual(fastLogs(), [`exclude-fast ${item.id}: none listed, answering empty, background search started`]);
-  // The same call again (the host polling or a second re-ask): empty again, no second search, no second line.
-  advance(h, 2000);
-  const second = h.play(item, [ghId]);
-  assert.deepEqual(second.sources, []);
+  // The same press again, seconds and minutes later (Ether's memory), and with a grown exclusion: empty, no wipe, no second search.
+  for (const ms of [2000, 30_000, 120_000]) {
+    advance(h, ms);
+    assert.deepEqual(refusedPress([ghId]).sources, []);
+    assert.ok(recordKept() && h.cache.get(albumStageKey(album.id)));
+  }
+  assert.deepEqual(refusedPress(["nzb:https://nzb.test/other"].concat(ghId)).sources, []);
   assert.equal(searchCount(), before + 1, "the search is not started twice");
   assert.equal(fastLogs().length, 1);
   assert.ok(recordKept());
 });
 
-test("exclude-fast (c): a call with a long deadline (an explicit failover) keeps the cold path", () => {
-  const { item, h, ghId, searchCount, fastLogs } = excludeFastHarness(true, "12s");
-  assert.deepEqual(h.play(item).sources.map((s) => s.id), [ghId]);
-  const before = searchCount();
-  h.play(item, [ghId]);
-  assert.ok(searchCount() > before, "the album is resolved afresh");
-  assert.equal(fastLogs().length, 0);
-  // A host without a deadline too (legacy hosts, the older tests).
-  const legacy = rejectedCopyHarness(false);
-  legacy.h.play(legacy.item);
-  legacy.h.play(legacy.item, [legacy.ghId]);
-  assert.ok(!legacy.h.logs.some((l) => /^exclude-fast /.test(l)));
+test("exclude-fast (c): an exclude without host_refused (the user's failover) keeps the cold path, at any deadline", () => {
+  for (const deadline of ["12s", "3s", ""]) {
+    const { item, h, ghId, searchCount, fastLogs, cache } = { ...excludeFastHarness(true, deadline || "12s"), cache: null };
+    void cache;
+    if (!deadline) h.env.runtime = undefined;
+    assert.deepEqual(h.play(item).sources.map((s) => s.id), [ghId]);
+    const before = searchCount();
+    h.play(item, [ghId]);
+    assert.ok(searchCount() > before, `the album is resolved afresh (deadline ${deadline || "none"})`);
+    assert.equal(fastLogs().length, 0);
+  }
 });
 
-test("exclude-fast (c2): the same exclusion after the quick answer's window takes the cold path", () => {
-  const { item, h, ghId, searchCount, fastLogs } = excludeFastHarness(false, "3s");
-  h.play(item);
-  h.play(item, [ghId]);
-  assert.equal(fastLogs().length, 1);
-  const before = searchCount();
-  advance(h, 20_000);
-  h.play(item, [ghId]);
-  assert.equal(fastLogs().length, 1, "no second quick answer");
-  assert.ok(searchCount() > before, "the usual path ran: the album search was sent");
-  assert.ok(h.logs.some((l) => /^resolve-album: /.test(l)), "the album was resolved afresh");
-});
-
-test("exclude-fast (c3): a 5 s deadline is no re-ask: the cold path", () => {
-  const { item, h, ghId, fastLogs, searchCount } = excludeFastHarness(true, "5s");
-  h.play(item);
-  const before = searchCount();
-  h.play(item, [ghId]);
-  assert.equal(fastLogs().length, 0);
-  assert.ok(searchCount() > before);
-});
-
-test("exclude-fast (d): the served copy excluded, the recording's memo lists other copies: they answer at once, record kept", () => {
-  const { album, item, h, ghId, put, searchCount, fastLogs, recordKept } = excludeFastHarness(false, "3s");
+test("exclude-fast (d): the recording's memo lists other copies: they answer at once, record kept", () => {
+  const { album, item, h, ghId, put, searchCount, fastLogs, recordKept, refusedPress } = excludeFastHarness(false, "12s");
   put([verifiedFor(album, "gh", { all: true })]);
   h.cache.set(albumCacheKey("rec-USABC1200004"), {
     albumId: "rec-USABC1200004", resolvedAt: 0, expiresAt: Date.now() + 3_600_000, exhausted: true,
@@ -7510,8 +7502,26 @@ test("exclude-fast (d): the served copy excluded, the recording's memo lists oth
   }, 3_600_000);
   assert.deepEqual(h.play(item).sources.map((s) => s.id), [ghId]);
   const before = searchCount();
-  const r = h.play(item, [ghId]);
+  const r = refusedPress([ghId]);
   assert.deepEqual(r.sources.map((s) => s.id), ["nzb:https://nzb.test/single1", "nzb:https://nzb.test/single2"]);
+  assert.equal(searchCount(), before, "no search");
+  assert.ok(recordKept());
+  assert.deepEqual(fastLogs(), [`exclude-fast ${item.id}: 2 other listed copies`]);
+});
+
+test("exclude-fast (e): a track without an ISRC: copies its song query verified and the stage holds answer at once", () => {
+  const { album, item, h, ghId, put, searchCount, fastLogs, recordKept, refusedPress } = excludeFastHarness(false, "12s");
+  delete (item.hints as Record<string, unknown>).isrc;
+  put([verifiedFor(album, "gh", { all: true })]);
+  h.cache.set(albumCacheKey(album.id) + `~held:${item.id}`, {
+    albumId: album.id, resolvedAt: 0, expiresAt: Date.now() + 3_600_000, exhausted: true,
+    releases: [verifiedFor(album, "peer1", { trackIdx: 0, kind: "plugin" })],
+  }, 3_600_000);
+  h.cache.set(albumStageKey(album.id), { verified: [verifiedFor(album, "stage1", { trackIdx: 0, partial: true }), verifiedFor(album, "gh", { all: true })] }, 600_000);
+  assert.deepEqual(h.play(item).sources.map((s) => s.id), [ghId]);
+  const before = searchCount();
+  const r = refusedPress([ghId]);
+  assert.deepEqual(r.sources.map((s) => s.id).sort(), ["nzb:https://nzb.test/stage1", "plg:community.slsksource:peer1"].sort());
   assert.equal(searchCount(), before, "no search");
   assert.ok(recordKept());
   assert.deepEqual(fastLogs(), [`exclude-fast ${item.id}: 2 other listed copies`]);

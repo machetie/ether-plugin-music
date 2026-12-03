@@ -337,21 +337,16 @@ function freshSearchKey(albumId: string): string {
   return `${KV_KEYS.freshSearch}${albumId}`;
 }
 /**
- * Fast answer after the host's own exclusion (Ether re-asks once, with a short deadline, after it refused the copy
- * this plugin served). When `client.exclude` removes every copy of the album's record and the call's real host
- * deadline is at most EXCLUDE_FAST_DEADLINE_MS (the re-ask's cap is 3 s; ordinary plays get 12 s, never under ~10.8 s), the record is kept and the call answers at once: copies already
- * listed elsewhere (the recording's memo), else nothing, with the search started without waiting. The marker keeps
- * a call that comes back (the same exclusion) EXCLUDE_FAST_WINDOW_MS or later from answering empty again: it takes the
- * usual path (the album is resolved afresh, the started search is read from its memo).
+ * Fast answer after the host's own refusal. Ether sends `client.host_refused` (the ids it refused, a subset of
+ * `client.exclude`) on its same-press re-ask and on later presses from its memory, at any deadline. When such a call
+ * has every copy of the album's record excluded, the record and its stage are kept, nothing is searched inline: the
+ * other copies already listed answer, else the answer is empty at once and the song's search is started without
+ * waiting (once per track and EXCLUDE_FAST_MARK_TTL_MS). An exclude without host_refused is the user's own failover
+ * and keeps the usual path (the album is resolved afresh).
  */
-const EXCLUDE_FAST_DEADLINE_MS = 3500;
-const EXCLUDE_FAST_WINDOW_MS = 15_000;
 const EXCLUDE_FAST_MARK_TTL_MS = 10 * 60 * 1000;
-function excludeFastKey(albumId: string, excluded: Set<string>): string {
-  // The signature holds whole magnets and NZB URLs: a short hash keeps the key small.
-  let h = 5381;
-  for (const ch of excludedSigOf(excluded)) h = (Math.imul(h, 33) + ch.charCodeAt(0)) | 0;
-  return `exclfast:${albumId}:${(h >>> 0).toString(36)}:${excluded.size}`;
+function excludeFastKey(albumId: string, itemId: string): string {
+  return `exclfast:${albumId}:${itemId}`;
 }
 function unscoredKey(albumId: string): string {
   return `${KV_KEYS.unscored}${albumId}`;
@@ -3309,6 +3304,10 @@ export class AlbumResolver {
       (Array.isArray(req.client?.exclude) ? req.client!.exclude : []).map((s) => String(s))
     );
 
+    const hostRefused = new Set(
+      (Array.isArray(req.client?.host_refused) ? (req.client!.host_refused as unknown[]) : []).map((x) => String(x))
+    );
+
     // Sources already known when a repeat makes the search go on: they are the answer whenever
     // that search is still running, stays unfinished or finds nothing. Looking for more never
     // costs the listener a source that plays.
@@ -3358,9 +3357,9 @@ export class AlbumResolver {
       // Every cached release was excluded on failover: the album is resolved again, once per
       // distinct exclude set (the record keeps the set it was resolved under; polls of the
       // song's fallback search with the same set must not start the album over each time).
+      // The host refused the copy it was given: the record and its stage stay whatever the deadline (see EXCLUDE_FAST_MARK_TTL_MS).
+      if (sources.length === 0 && excluded.size > 0 && hostRefused.size > 0) return this.excludeFastAnswer(item, excluded, albumId);
       if (sources.length === 0 && excluded.size > 0 && cached.excludedSig !== excludedSigOf(excluded)) {
-        const quick = this.excludeFastAnswer(item, excluded, albumId);
-        if (quick) return quick;
         this.cache.delete(albumCacheKey(albumId));
         this.cache.delete(albumStageKey(albumId));
       } else if (excluded.size === 0 && !cached.exhausted && cached.releases.length > 0 && (cached.resumes || 0) < MAX_ALBUM_RESUMES) {
@@ -3475,40 +3474,50 @@ export class AlbumResolver {
   }
 
   /**
-   * The host's exclusion removed every copy of the album's record and this call is short (see EXCLUDE_FAST_DEADLINE_MS):
-   * keep the record, answer the other copies already listed (the recording's memo, read from the cache only), else
-   * answer nothing at once and start the song's search without waiting. Null: not a fast call, the usual path runs.
+   * The host refused a copy and the exclusion removed every copy of the album's record (see EXCLUDE_FAST_MARK_TTL_MS):
+   * answer the other copies already listed, else nothing at once and start the song's search without waiting. The
+   * record and its stage are never deleted here, and nothing is resolved inline.
    */
-  private excludeFastAnswer(item: KindItem, excluded: Set<string>, albumId: string): KindResolveResponse | null {
-    if (!this.deadlineMode || this.callDeadlineMs > EXCLUDE_FAST_DEADLINE_MS) return null;
-    const others = this.listedOtherCopies(item, excluded);
+  private excludeFastAnswer(item: KindItem, excluded: Set<string>, albumId: string): KindResolveResponse {
+    const others = this.listedOtherCopies(item, excluded, albumId);
     if (others.sources.length > 0) {
       this.env.log("debug", `exclude-fast ${item.id}: ${others.sources.length} other listed copies`);
       this.mutatePlay((p) => { p.via = "other-release"; });
       return this.offerSources(item, others.sources, others.releases, null, albumId);
     }
-    const markKey = excludeFastKey(albumId, excluded);
-    const mark = this.cache.get<number>(markKey);
-    const now = this.env.now();
-    // Asked again with the same exclusion after the quick answer's window: a new press, the usual path (the search started then is in its memo).
-    if (typeof mark === "number" && now - mark >= EXCLUDE_FAST_WINDOW_MS) return null;
-    if (typeof mark !== "number") {
-      this.cache.set(markKey, now, EXCLUDE_FAST_MARK_TTL_MS);
+    const markKey = excludeFastKey(albumId, item.id);
+    if (typeof this.cache.get<number>(markKey) !== "number") {
+      this.cache.set(markKey, this.env.now(), EXCLUDE_FAST_MARK_TTL_MS);
       this.env.log("debug", `exclude-fast ${item.id}: none listed, answering empty, background search started`);
       this.kickOffExcludeSearch(item, albumId, markKey);
     }
     return { sources: [], ttlSec: INCOMPLETE_EMPTY_TTL_SEC };
   }
 
-  /** Copies of the track already listed beyond the album's record: the recording's memo (other releases with the same ISRC). Cache reads only; no search. */
-  private listedOtherCopies(item: KindItem, excluded: Set<string>): { sources: PlayableSource[]; releases: VerifiedAlbumRelease[] } {
+  /**
+   * Copies of the track already listed beyond the album's record, from the cache only (no search, no key listing):
+   * the recording's memo (other releases with the same ISRC), and for a track without an ISRC too the copies the song's
+   * own query and the album's stage have verified but not committed (the held record, the stage's verified list, the
+   * accepted copies), each by this track's id. Title and duration were matched when those were verified.
+   */
+  private listedOtherCopies(item: KindItem, excluded: Set<string>, albumId: string): { sources: PlayableSource[]; releases: VerifiedAlbumRelease[] } {
     const hints = (item.hints || {}) as Record<string, unknown>;
+    const releases: VerifiedAlbumRelease[] = [];
+    const add = (list: VerifiedAlbumRelease[] | undefined) => {
+      for (const r of list || []) if (r.tracks?.[item.id] && !releases.some((x) => x.releaseId === r.releaseId)) releases.push(r);
+    };
     const recording = recordingOf(String(hints.isrc || ""));
-    if (!recording) return { sources: [], releases: [] };
-    const done = this.cache.get<CachedAlbumResolution>(albumCacheKey(`rec-${recording.slice("isrc:".length)}`));
-    if (!done || done.negative) return { sources: [], releases: [] };
-    const releases = releasesForItem(done.releases, item.id);
-    return { sources: this.buildTrackSources(item, releases, excluded), releases };
+    if (recording) {
+      const done = this.cache.get<CachedAlbumResolution>(albumCacheKey(`rec-${recording.slice("isrc:".length)}`));
+      if (done && !done.negative) add(releasesForItem(done.releases, item.id));
+    }
+    const heldKey = `~held:${item.id}`;
+    const held = this.cache.get<CachedAlbumResolution>(albumCacheKey(albumId) + heldKey);
+    if (held && !held.negative) add(held.releases);
+    add(this.cache.get<ResolveStage>(albumStageKey(albumId))?.verified);
+    add(this.cache.get<ResolveStage>(albumStageKey(albumId) + heldKey)?.verified);
+    add(this.cache.get<AcceptedCopies>(albumStageKey(albumId) + "~accepted")?.verified);
+    return { sources: releases.length > 0 ? this.buildTrackSources(item, releases, excluded) : [], releases };
   }
 
   /** Starts the song's first query on the host without waiting (as kickOffSongQuery); its answer is read from the memo by the next call that searches. */
