@@ -7609,6 +7609,77 @@ test("exclude-fast (g): the user's own exclusion empties the record, host_refuse
   assert.equal(fastLogs().length, 0);
 });
 
+/** F5 step 0: after a host refusal with no other listed copy, the album's next ranked candidate is listed (pending meanwhile). */
+function listNextHarness(deadline: string, more: boolean, settings: Record<string, unknown> = {}) {
+  const album = albumOf("al-9611", "Test Band", "Test Album", 2001, trackTitles("Disc Song", 5), {}, 240);
+  const item = trackItemFor(album, 0);
+  const one: SourceCandidate = { title: "Test Band - Test Album (2001) [FLAC]", indexer: "NZBgeek", nzbUrl: "https://nzb.test/one", size: 150_000_000 };
+  const two: SourceCandidate = { title: "Test Band - Test Album (2001) FLAC", indexer: "NZBgeek", nzbUrl: "https://nzb.test/two", size: 150_000_000 };
+  const h = harness(album, (q) => {
+    if (q.kind === "indexer_search") return { candidates: more ? [one, two] : [one] };
+    if (q.kind === "release_files") {
+      const c = q.candidate as SourceCandidate;
+      return { candidates: [{ ...c, files: filesOf(album.tracks.map((t, i) => `${pad2(i + 1)} ${t.title}.flac`)) }] };
+    }
+    if (q.kind === "usenet_check") return usenetOk(q.candidate as SourceCandidate);
+    return { candidates: [] };
+  }, undefined as never);
+  h.env.runtime = { limits: () => ({ deadline }) } as never;
+  Object.assign((h.resolver as unknown as { settings: Record<string, unknown> }).settings, settings);
+  h.cache.set(albumCacheKey(album.id), {
+    albumId: album.id, resolvedAt: 0, expiresAt: Date.now() + 3_600_000, exhausted: !more, resumes: 0, probedRefs: ["nzb:https://nzb.test/one"],
+    releases: [{ ...verifiedFor(album, "one", { all: true }), releaseId: "nzb:https://nzb.test/one", candidate: one }],
+  }, 3_600_000);
+  const oneId = "nzb:https://nzb.test/one";
+  const press = () => h.resolver.resolve({ item, client: { exclude: [oneId], host_refused: [oneId] } });
+  const listed = () => h.calls.filter((q) => q.kind === "release_files").map((q) => (q.candidate as SourceCandidate).nzbUrl);
+  return { h, item, album, press, listed, oneId };
+}
+
+test("exclude-fast F5: refused copy, more ranked candidates: the next one is listed, nothing is answered empty", () => {
+  const { h, press, listed, oneId } = listNextHarness("12s", true);
+  let r = press();
+  for (let i = 0; i < 14 && r.pending; i++) { advance(h, 400); r = press(); }
+  assert.deepEqual(r.sources.map((s) => s.id), ["nzb:https://nzb.test/two"], h.logs.join("\n"));
+  assert.ok(new Set(listed()).size === 1 && listed()[0] === "https://nzb.test/two", "rank 2 listed, the refused one not again");
+  assert.ok(!h.logs.some((l) => /answering empty/.test(l)));
+  // The refused release stays in the album's record (other tracks still play from it).
+  assert.ok(h.cache.get<{ releases: Array<{ releaseId: string }> }>(albumCacheKey("al-9611"))?.releases.some((x) => x.releaseId === oneId));
+});
+
+test("exclude-fast F5: in Ether's 3 s re-ask the answer is pending (never empty), and the next press at the full deadline serves rank 2", () => {
+  const { h, press, listed, oneId } = listNextHarness("3s", true);
+  const r = press();
+  assert.equal(r.pending, true, h.logs.join("\n"));
+  assert.deepEqual(r.sources, []);
+  assert.ok(!h.logs.some((l) => /answering empty/.test(l)));
+  assert.ok(!listed().includes("https://nzb.test/one"));
+  h.env.runtime = { limits: () => ({ deadline: "12s" }) } as never;
+  advance(h, 5000);
+  let r2 = press();
+  for (let i = 0; i < 14 && r2.pending; i++) { advance(h, 400); r2 = press(); }
+  assert.deepEqual(r2.sources.map((s) => s.id), ["nzb:https://nzb.test/two"], h.logs.join("\n"));
+  assert.ok(!r2.sources.some((s) => s.id === oneId));
+});
+
+test("exclude-fast F5: refused copy, no candidates left: the empty answer as before", () => {
+  const { h, press, listed } = listNextHarness("3s", false);
+  const r = press();
+  assert.equal(r.pending, undefined);
+  assert.deepEqual(r.sources, []);
+  assert.deepEqual(listed(), []);
+  assert.ok(h.logs.some((l) => /none listed, answering empty/.test(l)), h.logs.join("\n"));
+});
+
+test("exclude-fast F5: listNextAfterRefusal=false keeps the empty answer", () => {
+  const { h, press, listed } = listNextHarness("12s", true, { listNextAfterRefusal: false });
+  const r = press();
+  assert.equal(r.pending, undefined);
+  assert.deepEqual(r.sources, []);
+  assert.deepEqual(listed(), []);
+  assert.ok(h.logs.some((l) => /none listed, answering empty/.test(l)));
+});
+
 test("cache-only detail and incomplete search results never delay another track's first Play", () => {
   const album = sampleDiscoveryAlbum();
   const answered = { indexerId: "live", status: "answered", ms: 200 };

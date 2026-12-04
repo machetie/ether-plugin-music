@@ -180,6 +180,12 @@
           "description": "On (default): a Usenet post whose name is one file (.par2, .sfv, .nfo, .nzb, .jpg, .m3u, .vol01+02) is listed after every other candidate, and a release found unplayable for good (articles missing, no audio files in a complete listing) is not listed again for 7 days. Off keeps the earlier behaviour.",
           "default": true
         },
+        "listNextAfterRefusal": {
+          "type": "boolean",
+          "title": "After a refusal, list the album's next candidate",
+          "description": "On (default): when Ether refuses a copy and no other copy is listed, the album's search goes on with its next ranked candidate and the answer is pending meanwhile. Off answers empty at once, as before.",
+          "default": true
+        },
         "checkBesideListing": {
           "type": "boolean",
           "title": "Check a Usenet release beside its listing",

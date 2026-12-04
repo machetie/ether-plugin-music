@@ -3700,6 +3700,9 @@ export class AlbumResolver {
       this.mutatePlay((p) => { p.via = "other-release"; });
       return this.offerSources(item, others.sources, others.releases, null, albumId);
     }
+    // More ranked candidates of the album remain: the listing goes on down the list (the album path's own rules and budgets).
+    const next = this.listNextAfterRefusal(item, excluded, albumId);
+    if (next) return next;
     // The plugin's own recovery for a refused item (the song's other releases, searched), as a repeat press runs it today,
     // when the call has room: not in a short call (the host's re-ask), whose answer is empty and which starts the search below.
     if (!(this.deadlineMode && this.callDeadlineMs <= EXCLUDE_FAST_DEADLINE_MS)) {
@@ -3717,6 +3720,38 @@ export class AlbumResolver {
       this.kickOffExcludeSearch(item, albumId, markKey);
     }
     return { sources: [], ttlSec: INCOMPLETE_EMPTY_TTL_SEC };
+  }
+
+  /**
+   * After a host refusal, with no other copy listed: while the album's record says the shortlist was not used up, the
+   * album's search goes on from the candidates not listed yet (a stage built from the record, the refused release held
+   * out of the copies counted). A copy found answers; a step that is not finished answers pending; nothing found, a
+   * search that gave no verdict or no candidates left returns null (the caller answers as before).
+   */
+  private listNextAfterRefusal(item: KindItem, excluded: Set<string>, albumId: string): KindResolveResponse | null {
+    if (this.settings.listNextAfterRefusal === false || this.backgroundJob) return null;
+    const rec = this.cache.get<CachedAlbumResolution>(albumCacheKey(albumId));
+    if (!rec || rec.negative || rec.releases.length === 0 || rec.exhausted || rec.searchIncomplete || (rec.resumes || 0) >= MAX_ALBUM_RESUMES) return null;
+    const refused = new Set([...excluded, ...this.hostRefusedIds(item).ids]);
+    this.refusalResume = refused;
+    let step: ReturnType<AlbumResolver["stepResolveAlbum"]>;
+    try {
+      step = this.stepResolveAlbum(albumId, item, excluded, RESOLVE_STEP_BUDGET_MS, true);
+    } finally {
+      this.refusalResume = null;
+    }
+    if (!step.done) {
+      this.env.log("debug", `exclude-fast ${item.id}: the host refused a copy; listing the album's next candidate (pending)`);
+      return { pending: true, retryInMs: step.retryInMs ?? 250, sources: [] };
+    }
+    if (step.inconclusive) return null;
+    const fresh = this.cache.get<CachedAlbumResolution>(albumCacheKey(albumId));
+    if (!fresh || fresh.negative) return null;
+    const sources = this.buildTrackSources(item, fresh.releases, excluded, fresh.usenetExtra);
+    if (sources.length === 0) return null;
+    this.env.log("debug", `exclude-fast ${item.id}: ${sources.length} copies from the album's next candidates`);
+    this.mutatePlay((p) => { p.via = "other-release"; });
+    return this.offerSources(item, sources, fresh.releases, null, albumId);
   }
 
   /**
@@ -5005,7 +5040,7 @@ export class AlbumResolver {
       // A search that goes on for another track of an album already listed starts from what the
       // earlier one found and leaves out the candidates it listed.
       const priorRec = this.cache.get<CachedAlbumResolution>(albumCacheKey(albumId));
-      const prior = excluded.size === 0 || trackQuery ? priorRec : null;
+      const prior = excluded.size === 0 || trackQuery || this.refusalResume ? priorRec : null;
       const earlier = prior && !prior.negative && prior.releases.length > 0 ? prior : null;
       const queryState = trackQuery ? this.cache.get<TrackQueryState>(trackQueryKey(albumId, item.id)) : null;
       // Copies an earlier stage of this album accepted before it expired: the new stage starts from them.
@@ -5079,7 +5114,8 @@ export class AlbumResolver {
         preRanked: searched.ordered.slice(0, MAX_FILE_LIST_PROBES),
         nextIdx: 0,
         verified: [
-          ...(earlier ? earlier.releases.filter((r) => !r.isArchiveFallback && !r.isUnconfirmedDebridFallback).map((r) => ({ ...r })) : []),
+          // A release the host refused stays in the record (earlierReleases) but does not count as a copy found: the listing goes on past it.
+          ...(earlier ? earlier.releases.filter((r) => !r.isArchiveFallback && !r.isUnconfirmedDebridFallback && !(this.refusalResume && isReleaseExcluded(this.refusalResume, r.releaseId, r.candidate))).map((r) => ({ ...r })) : []),
           ...(restored ? restored.verified.filter((r) => !earlier?.releases.some((e) => e.releaseId === r.releaseId)).map((r) => ({ ...r })) : []),
         ],
         archiveFallbacks: [],
@@ -5090,7 +5126,7 @@ export class AlbumResolver {
         ...(this.filteredSearch ? { filtered: true } : {}),
         ...(searched.unscored ? { hadUnscored: true } : {}),
         ...(earlier ? { earlierReleases: earlier.releases.map((r) => ({ ...r })) } : {}),
-        ...(earlier && !trackQuery && !earlier.releases.some((r) => r.qualityTier === "flac" || r.qualityTier === "flac24") ? { upgrading: true } : {}),
+        ...(earlier && !trackQuery && !this.refusalResume && !earlier.releases.some((r) => r.qualityTier === "flac" || r.qualityTier === "flac24") ? { upgrading: true } : {}),
         usenetChecksUsed: restored?.usenetChecksUsed ?? 0,
         usenetCheckDisabled: false,
         startedAt: restored ? Math.min(restored.startedAt, this.env.now()) : this.env.now(),
@@ -5462,6 +5498,8 @@ export class AlbumResolver {
   private albumLoadFailed = false;
   /** Set by resolveAlbumItem around its album step: a track missing from the album's list may go to the song phase first. */
   private songFirstArmed = false;
+  /** Set while listNextAfterRefusal runs the album step: the ids the host refused (they are held out of the copies the stage counts). */
+  private refusalResume: Set<string> | null = null;
 
   private loadAlbumForResolve(albumId: string, item: KindItem): CanonicalAlbum | null {
     this.albumLoadFailed = false;

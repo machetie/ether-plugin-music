@@ -323,6 +323,8 @@ export interface PluginSettings {
   resolverParallelListings?: number;
   /** false: posts named like a single file (.par2, .sfv, ...) are not ranked last, and releases found unplayable are not remembered. Default on. */
   skipNonAlbumPosts?: boolean;
+  /** false: after the host refuses a copy and no other copy is listed, the answer is empty (the album's next ranked candidate is not listed). Default on. */
+  listNextAfterRefusal?: boolean;
   /** false: no usenet_check is started beside a Usenet listing. Default on. */
   checkBesideListing?: boolean;
   /** "on": the host's album-open call (prewarm route) resolves the album in the background. Default "off". */
