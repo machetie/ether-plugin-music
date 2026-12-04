@@ -5,7 +5,7 @@ import { KVCache, readSettings } from "./kv.ts";
 import { DeezerClient } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
 import { MusicCatalog } from "./catalog.ts";
-import { AlbumResolver, nonAlbumPostName, setMaxBlockingOpsPerCall } from "./resolver.ts";
+import { AlbumResolver, albumCacheKey, nonAlbumPostName, setMaxBlockingOpsPerCall } from "./resolver.ts";
 
 setMaxBlockingOpsPerCall(1000);
 
@@ -83,7 +83,7 @@ function setup(cands: unknown[], listingOf: (q: SourceQuery) => unknown, userSet
     return job;
   };
   const listed = (nzb: string) => calls.filter((c) => c.kind === "release_files" && c.candidate?.nzbUrl === nzb).length;
-  return { press, play, calls, logs, kv, listed, advance: (ms: number) => { clock += ms; } };
+  return { press, play, calls, logs, kv, listed, cache, resolver, items, advance: (ms: number) => { clock += ms; } };
 }
 
 const asListing = (q: SourceQuery, files: unknown[]) => ({ candidates: [{ ...(q.candidate as object), files }] });
@@ -435,4 +435,71 @@ test("a later call of the play keeps the short read (the long wait is for the fi
   h.resolver.resolve({ item: h.item });
   const later = h.calls.slice(before).filter((c) => c.kind === "indexer_search" && (c.timeoutMs ?? 0) > 1);
   for (const c of later) assert.ok((c.timeoutMs ?? 0) <= 900, JSON.stringify(c));
+});
+
+/** F6 step 3: the album record offers a second copy from another source; a refused copy leaves the record for its track. */
+function recordRelease(kind: "plugin" | "usenet", id: string, score: number, albumId = "al-9") {
+  const tracks: Record<string, unknown> = {};
+  for (const [i, t] of albumOf(albumId).tracks.entries()) tracks[t.id] = { fileIndex: i, file: `0${i + 1} - ${t.title}.flac`, fileHint: `0${i + 1} - ${t.title}.flac`, size: 25_000_000, mime: "audio/flac", confidence: 0.95 };
+  return {
+    releaseId: kind === "plugin" ? `plg:community.easynews-music:${id}` : `nzb:https://indexer.example/nzb/${id}`,
+    sourceKind: kind, qualityTier: "flac", codec: "FLAC", mime: "audio/flac", label: `FLAC ${id}`, score,
+    candidate: kind === "plugin" ? { title: id, pluginRelease: { plugin: "community.easynews-music", id } } : { title: id, nzbUrl: `https://indexer.example/nzb/${id}`, indexer: "NZBgeek" },
+    tracks,
+  };
+}
+function seedRecord(h: ReturnType<typeof setup>, releases: unknown[], extra: Record<string, unknown> = {}) {
+  h.cache.set(albumCacheKey("al-9"), { albumId: "al-9", resolvedAt: T0, expiresAt: T0 + DAY, exhausted: true, resumes: 0, releases, ...extra } as never, DAY);
+}
+const ok = (q: SourceQuery) => ({ candidates: [{ ...(q.candidate as object), usenetCheck: { available: true, checked: 10, missing: 0 } }] });
+const EASY = "plg:community.easynews-music:easy";
+const NZB = "nzb:https://indexer.example/nzb/news";
+
+test("F6: a record with an Easynews Music copy and a usenet copy answers both, the better first, never more than two", () => {
+  const h = setup([], () => ({ candidates: [] }));
+  seedRecord(h, [recordRelease("plugin", "easy", 100), recordRelease("plugin", "easy2", 98), recordRelease("usenet", "news", 90)]);
+  const r = h.resolver.resolve({ item: h.items["al-9"] });
+  assert.deepEqual(r.sources.map((s) => s.id), [EASY, NZB], h.logs.join("\n"));
+});
+
+test("F6: a record whose copies all come from one source answers as before", () => {
+  const h = setup([], () => ({ candidates: [] }));
+  seedRecord(h, [recordRelease("plugin", "easy", 100), recordRelease("plugin", "easy2", 98), recordRelease("plugin", "easy3", 97)]);
+  const r = h.resolver.resolve({ item: h.items["al-9"] });
+  assert.equal(r.sources.length, 3);
+});
+
+test("F6: secondCopyFromOtherSource=false keeps every copy of the record and a refused copy in it", () => {
+  const h = setup([], () => ({ candidates: [] }), { secondCopyFromOtherSource: false });
+  seedRecord(h, [recordRelease("plugin", "easy", 100), recordRelease("plugin", "easy2", 98), recordRelease("usenet", "news", 90)]);
+  const r = h.resolver.resolve({ item: h.items["al-9"] });
+  assert.deepEqual(r.sources.map((s) => s.id), [EASY, "plg:community.easynews-music:easy2", NZB]);
+  h.resolver.resolve({ item: h.items["al-9"], client: { exclude: [EASY], host_refused: [EASY] } });
+  const rec = h.cache.get<{ releases: Array<{ releaseId: string; tracks: Record<string, unknown> }> }>(albumCacheKey("al-9"))!;
+  assert.ok(rec.releases.find((x) => x.releaseId === EASY)!.tracks["al-9-tr-1"], "still in the record for the track");
+});
+
+test("F6: the host's refusal of the Easynews copy drops it from the record for that track; the usenet copy answers, other tracks keep both", () => {
+  const h = setup([], () => ({ candidates: [] }));
+  seedRecord(h, [recordRelease("plugin", "easy", 100), recordRelease("usenet", "news", 90)]);
+  const r = h.resolver.resolve({ item: h.items["al-9"], client: { exclude: [EASY], host_refused: [EASY] } });
+  assert.deepEqual(r.sources.map((s) => s.id), [NZB], h.logs.join("\n"));
+  const rec = h.cache.get<{ releases: Array<{ releaseId: string; tracks: Record<string, unknown> }> }>(albumCacheKey("al-9"))!;
+  const easy = rec.releases.find((x) => x.releaseId === EASY)!;
+  assert.equal(easy.tracks["al-9-tr-1"], undefined);
+  assert.ok(easy.tracks["al-9-tr-2"], "the album's other track still has it");
+  // The next press with no exclusion no longer offers it to this track.
+  const again = h.resolver.resolve({ item: h.items["al-9"] });
+  assert.deepEqual(again.sources.map((s) => s.id), [NZB]);
+});
+
+test("F6: a record with only the refused copy goes the album path (the next ranked candidate is listed), not an empty answer", () => {
+  const more = cand("Some.Band-Some.Album-2020-FLAC-next", "next");
+  const h = setup([more], (q) => asListing(q, GOOD), {}, ok);
+  seedRecord(h, [recordRelease("plugin", "easy", 100)], { exhausted: false, probedRefs: [EASY] });
+  const press = () => h.resolver.resolve({ item: h.items["al-9"], client: { exclude: [EASY], host_refused: [EASY] } });
+  let r = press();
+  for (let i = 0; i < 14 && r.pending; i++) { h.advance(400); r = press(); }
+  assert.deepEqual(r.sources.map((s) => s.id), ["nzb:https://indexer.example/nzb/next"], h.logs.join("\n"));
+  assert.ok(h.calls.some((c) => c.kind === "release_files"), "the next candidate was listed");
 });

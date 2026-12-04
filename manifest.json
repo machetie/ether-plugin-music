@@ -188,6 +188,12 @@
           "maximum": 10,
           "default": 5
         },
+        "secondCopyFromOtherSource": {
+          "type": "boolean",
+          "title": "Offer a second copy from another source",
+          "description": "On (default): an answer from the album's record carries the best copy of the track and, when the record holds a verified copy from a different source (Usenet beside a source plugin, or another plugin), that one second, so Ether can fail over without asking again. A copy Ether refuses is also forgotten for that track in the record at once, and the album's search goes on. Off keeps the earlier behaviour.",
+          "default": true
+        },
         "firstSearchWaitMs": {
           "type": "integer",
           "title": "First album search wait (ms)",

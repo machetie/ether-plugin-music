@@ -329,6 +329,8 @@ export interface PluginSettings {
   listNextAfterRefusal?: boolean;
   /** 0 to 10, default 5: the duration tolerance of a file in the matched album release whose name carries the requested track number and title is at least this percent of the track's length. 0 turns it off. */
   exactMatchTolPct?: number;
+  /** false: the album record's answer is not widened with a copy from a second source, and a copy the host refused stays in the record for its track. Default on. */
+  secondCopyFromOtherSource?: boolean;
   /** false: no usenet_check is started beside a Usenet listing. Default on. */
   checkBesideListing?: boolean;
   /** "on": the host's album-open call (prewarm route) resolves the album in the background. Default "off". */

@@ -3491,6 +3491,11 @@ export class AlbumResolver {
         }
         cached = dropped;
       }
+      // A copy the host refused leaves the record for this track at once (see forgetRefusedRecordCopies).
+      if (hostRefused.size > 0 && this.settings.secondCopyFromOtherSource !== false) {
+        const forgotten = this.forgetRefusedRecordCopies(item, albumId, cached, hostRefused);
+        if (forgotten) cached = forgotten;
+      }
       const sources = this.buildTrackSources(item, cached.releases, excluded, cached.usenetExtra);
       if (sources.length > 0) {
         // The host asks again with no exclusion when it refused every source it was given (it
@@ -3503,7 +3508,7 @@ export class AlbumResolver {
         if (upgradeDue) upgradeMode = true;
         if (upgradeDue) this.env.log("debug", `resolve: ${item.id} the record holds no lossless copy; searching on for one (resume ${(cached.resumes || 0) + 1})`);
         if (!upgradeDue && (!again || sources.some((s) => !again.refused.has(s.id)))) {
-          return this.offerSources(item, sources, cached.releases, again, albumId, excluded);
+          return this.offerSources(item, again ? sources : this.withSecondSource(sources, cached.releases), cached.releases, again, albumId, excluded);
         }
         // Asked again and nothing new to offer. If the search cannot go on, it starts afresh, once
         // per album per FRESH_SEARCH_TTL_MS: the record keeps its releases (they are listed already)
@@ -3665,6 +3670,54 @@ export class AlbumResolver {
     kept.push([id, now]);
     this.cache.set(UNPLAYABLE_KEY, { e: kept.slice(-MAX_UNPLAYABLE_ENTRIES) }, UNPLAYABLE_TTL_MS);
     this.env.log("info", `resolve-album: remembered unplayable usenet "${(cand.title || "").slice(0, 60)}" (${why}) for 7 days`);
+  }
+
+  /** The source a record copy comes from: the plugin that answered it, "usenet" or "debrid". Two copies of one source fail the same way. */
+  private sourceKeyOf(rel: VerifiedAlbumRelease): string {
+    if (rel.sourceKind === "plugin") return `plg:${rel.candidate?.pluginRelease?.plugin || rel.candidate?.indexer || "?"}`;
+    return rel.sourceKind;
+  }
+
+  /**
+   * secondCopyFromOtherSource: an answer from the album's record is the best copy and, when the record holds a verified copy
+   * of the track from another source, the best of those second (never more than two, never two of one source). A single
+   * source answers as before. Archive and unconfirmed Debrid guesses are not verified copies and never fill the second place.
+   */
+  private withSecondSource(sources: PlayableSource[], releases: VerifiedAlbumRelease[]): PlayableSource[] {
+    if (this.settings.secondCopyFromOtherSource === false || sources.length < 2) return sources;
+    const relOf = (s: PlayableSource) => releases.find((r) => r.releaseId === s.id);
+    const first = relOf(sources[0]);
+    if (!first) return sources;
+    const firstKey = this.sourceKeyOf(first);
+    const second = sources.slice(1).find((s) => {
+      const r = relOf(s);
+      return r && !r.isArchiveFallback && !r.isUnconfirmedDebridFallback && this.sourceKeyOf(r) !== firstKey;
+    });
+    if (!second) return sources;
+    this.env.log("debug", `resolve: second copy from another source: ${sources[0].id} then ${second.id}`);
+    return [sources[0], second];
+  }
+
+  /**
+   * secondCopyFromOtherSource: a copy of the record the host refused (client.host_refused) no longer serves that track in the
+   * record (it stayed 24 h before). The release stays in the record, with its other tracks, so the album's search can go on
+   * from the candidates not listed yet (listNextAfterRefusal) and nothing answers empty while one remains. Returns the changed
+   * record, or null when nothing was dropped. Archive and unconfirmed Debrid guesses have their own rule (dropRefusedFallbacks).
+   */
+  private forgetRefusedRecordCopies(item: KindItem, albumId: string, cached: CachedAlbumResolution, hostRefused: Set<string>): CachedAlbumResolution | null {
+    let changed = false;
+    const releases = cached.releases.map((r, i) => {
+      if (r.isArchiveFallback || r.isUnconfirmedDebridFallback || !r.tracks[item.id]) return r;
+      if (!isReleaseExcluded(hostRefused, r.releaseId, r.candidate, i)) return r;
+      changed = true;
+      const { [item.id]: _gone, ...tracks } = r.tracks;
+      return { ...r, tracks };
+    });
+    if (!changed) return null;
+    this.env.log("debug", `resolve: ${item.id} the host refused a copy of the album's record; forgotten for this track`);
+    const next: CachedAlbumResolution = { ...cached, releases };
+    this.cache.set(albumCacheKey(albumId), next, Math.max(60_000, cached.expiresAt - this.env.now()));
+    return next;
   }
 
   /** The refs of the archive fallbacks the host refused for this album (24 h). */

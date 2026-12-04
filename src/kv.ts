@@ -173,6 +173,7 @@ export function readSettings(env: HostEnv, reqSettings?: Record<string, unknown>
     resolverParallelListings: Number.isFinite(parRaw) ? Math.min(3, Math.max(1, parRaw)) : 1,
     skipNonAlbumPosts: base?.skipNonAlbumPosts !== false,
     exactMatchTolPct: Number.isFinite(Number(base?.exactMatchTolPct)) && base?.exactMatchTolPct !== null && base?.exactMatchTolPct !== "" ? Math.min(10, Math.max(0, Number(base?.exactMatchTolPct))) : 5,
+    secondCopyFromOtherSource: base?.secondCopyFromOtherSource !== false,
     firstSearchWaitMs: Number.isFinite(Number(base?.firstSearchWaitMs)) && base?.firstSearchWaitMs !== null && base?.firstSearchWaitMs !== "" ? Math.min(4000, Math.max(900, Math.round(Number(base?.firstSearchWaitMs)))) : 3000,
     listNextAfterRefusal: base?.listNextAfterRefusal !== false,
     checkBesideListing: base?.checkBesideListing !== false,

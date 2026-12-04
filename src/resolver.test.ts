@@ -3570,6 +3570,7 @@ test("sources: every verified release for a track is returned, whole albums firs
     tracks: { [album.tracks[0].id]: { fileIndex: 0, file: "01.flac", fileHint: "01.flac", size: 40_000_000, mime: "audio/flac", confidence: 0.95 } },
   });
   const h = harness(album, () => ({ candidates: [] }));
+  Object.assign((h.resolver as unknown as { settings: Record<string, unknown> }).settings, { secondCopyFromOtherSource: false }); // these tests pin the full list of copies (F6 caps an answer at two)
   h.cache.set(albumCacheKey(album.id), {
     albumId: album.id, resolvedAt: 0, expiresAt: Date.now() + 3_600_000, exhausted: true,
     releases: [mk("partial-a", true, "usenet", 190), mk("whole-d", false, "usenet", 160), mk("whole-b", false, "plugin", 120), mk("partial-c", true, "plugin", 150)],
@@ -3615,6 +3616,7 @@ test("client.exclude in the host's id form removes that source from the answer",
     candidate: { title: "three", infoHash: "AABBCCDDEEFF00112233445566778899AABBCCDD", cached: true },
   };
   const h = harness(album, () => ({ candidates: [] }));
+  Object.assign((h.resolver as unknown as { settings: Record<string, unknown> }).settings, { secondCopyFromOtherSource: false }); // these tests pin the full list of copies (F6 caps an answer at two)
   h.cache.set(albumCacheKey(album.id), { albumId: album.id, resolvedAt: 0, expiresAt: Date.now() + 3_600_000, exhausted: true, releases: [usenet, plugin, torrent] }, 3_600_000);
   const item = trackItemFor(album, 0);
   const labels = (exclude?: string[]) => h.play(item, exclude).sources.map((s) => s.label);
