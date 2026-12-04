@@ -227,6 +227,15 @@ const MAX_MAYBE_PROBES = 4;
 const MAX_VOLUME_PROBES = 2;
 const MAX_FILE_LIST_PROBES = 6 + MAX_USENET_PROBES + 4 + MAX_PLUGIN_PROBES + MAX_MAYBE_PROBES + MAX_VOLUME_PROBES;
 const MAX_USENET_CHECKS_PER_ALBUM = 4;
+/** checkBesideListing: how long a beside-check asks the host to wait (the host answers "started" and the check goes on), the most host asks for one candidate, and the time reserved for one ask. */
+const BESIDE_WAIT_MS = 250;
+const MAX_BESIDE_ASKS = 4;
+const BESIDE_CHECK_WORST_MS = 400;
+/** What an unset checkBesideListing means (on). Only tests that pin the earlier behaviour change it. */
+let checkBesideDefault = true;
+export function setCheckBesideDefault(on: boolean): void {
+  checkBesideDefault = on;
+}
 /** Probing for a second source beside a lone partial or archive-member one stops after this long. */
 const MORE_PROBING_MAX_MS = 20_000;
 /** A request for a track this soon after the last answer for it is the host asking again (not at once, not much later). */
@@ -316,6 +325,8 @@ interface PlayRecord {
   sMs?: number;
   pN?: number;
   pMs?: number;
+  /** Usenet checks started beside a listing (checkBesideListing). */
+  cb?: number;
   fMs?: number;
   wMs?: number;
   /** How the play started: "cache" (a cached album record on the first call) or "cold". */
@@ -965,6 +976,10 @@ interface ResolveStage {
   deferrals?: Record<string, number>;
   /** How often the host answered each candidate's usenet_check "still running" (started, no verdict). Separate from deferrals. */
   checkPolls?: Record<string, { n: number; since: number; last: number } | number>;
+  /** checkBesideListing: the usenet_check started beside each candidate's listing (by release ref): still running on the host, ok, or dead. n: host asks, last: when the latest was sent. */
+  beside?: Record<string, { s: "started" | "ok" | "dead"; n: number; last: number }>;
+  /** The host refused or could not take a beside-check: none more in this stage. */
+  besideOff?: boolean;
   /** The album record's `exhausted` as the song query found it (that search says nothing of the album's shortlist). */
   priorExhausted?: boolean;
 }
@@ -2917,7 +2932,7 @@ export class AlbumResolver {
   private shortDeadline = false;
   private blockingMs = 0;
   /** This call's blocking time by kind (added to the play record in finishCall) and the kind of the operation in flight. */
-  private callStats = { sN: 0, sMs: 0, pN: 0, pMs: 0, fMs: 0 };
+  private callStats = { sN: 0, sMs: 0, pN: 0, pMs: 0, fMs: 0, cb: 0 };
   private openKind: "search" | "probe" | "fetch" = "probe";
   /** Label of the blocking step in flight (only one is open at a time); printed by the op start/end log lines. */
   private openLabel = "";
@@ -3263,7 +3278,7 @@ export class AlbumResolver {
     this.lastPluginListMs = 0;
     this.longOps = 0;
     this.blockingMs = 0;
-    this.callStats = { sN: 0, sMs: 0, pN: 0, pMs: 0, fMs: 0 };
+    this.callStats = { sN: 0, sMs: 0, pN: 0, pMs: 0, fMs: 0, cb: 0 };
     this.heavyStarted = false;
     this.playUnpersisted = false;
     this.holdSources = false;
@@ -3306,13 +3321,14 @@ export class AlbumResolver {
     play.sMs = (play.sMs || 0) + st.sMs;
     play.pN = (play.pN || 0) + st.pN;
     play.pMs = (play.pMs || 0) + st.pMs;
+    play.cb = (play.cb || 0) + st.cb;
     play.fMs = (play.fMs || 0) + st.fMs;
     if (this.skippedSeen) play.ps = true;
     play.end = endAt;
     const known = this.playStored || play.first < this.callAt;
     if (known) this.playDirty = true;
     const summary = (what: string): void => {
-      this.env.log("info", `resolve: ${itemId} ${what} after ${Math.max(0, endAt - play.first)}ms via ${play.via || "album"} path=${play.path || "cold"} calls=${play.calls} call=${play.cMs} search=${play.sN}/${play.sMs} probe=${play.pN}/${play.pMs} fetch=${play.fMs} pending=${play.wMs || 0} budget=${this.limits().hardMs}/${this.limits().long} hold=${this.holdLetters()} ${this.copyTimes(play, res)} lprobe=${play.ps ? "s" : "a"}`);
+      this.env.log("info", `resolve: ${itemId} ${what} after ${Math.max(0, endAt - play.first)}ms via ${play.via || "album"} path=${play.path || "cold"} calls=${play.calls} call=${play.cMs} search=${play.sN}/${play.sMs} probe=${play.pN}/${play.pMs} fetch=${play.fMs} pending=${play.wMs || 0} budget=${this.limits().hardMs}/${this.limits().long} hold=${this.holdLetters()} ${this.copyTimes(play, res)} lprobe=${play.ps ? "s" : "a"} chkBeside=${play.cb || 0}`);
     };
     if (res.sources.length > 0) {
       // Said only for a play that had something to wait for (not for an answer from a cached record
@@ -5997,6 +6013,11 @@ export class AlbumResolver {
     startMs: number
   ): "available" | "dead" | "unknown" | "defer" {
     if (!allowUsenetCheck || stage.usenetCheckDisabled || !cand.nzbUrl) return "unknown";
+    // The check started beside this candidate's listing already answered ok: no second check after the match.
+    if (stage.beside?.[candidateRefOf(cand)]?.s === "ok") {
+      this.env.log("debug", `resolve-album: usenet_check of ${albumId} "${(cand.title || "").slice(0, 60)}" reused from the one started beside the listing`);
+      return "available";
+    }
     const used = stage.usenetChecksUsed || 0;
     if (used >= MAX_USENET_CHECKS_PER_ALBUM) return "unknown";
     // The host answered this check "still running" a moment ago: not asked again before PENDING_REASK_MIN_MS (no host call,
@@ -6089,6 +6110,68 @@ export class AlbumResolver {
       this.env.log("debug", `resolve-album: usenet_check skipped (${String(err).slice(0, 120)})`);
       return "unknown";
     }
+  }
+
+  /**
+   * checkBesideListing: a usenet_check for the candidate whose listing starts now. The host keeps a check that
+   * outlasts the short wait running (it answers "started"); the next poll of the candidate asks again. "dead" when
+   * the check says so: the candidate is dropped without waiting for its listing. An "ok" is kept for after the match.
+   * At least one of the album's checks is left for that final check.
+   */
+  private checkBeside(stage: ResolveStage, cand: SourceCandidate, allowUsenetCheck: boolean): "dead" | "none" {
+    if ((this.settings.checkBesideListing ?? checkBesideDefault) === false || !allowUsenetCheck || stage.usenetCheckDisabled || stage.besideOff) return "none";
+    if (!cand.nzbUrl || !isUsenetCandidate(cand)) return "none";
+    const ref = candidateRefOf(cand);
+    const map = stage.beside || (stage.beside = {});
+    const rec = map[ref];
+    if (rec?.s === "dead") return "dead";
+    if (rec?.s === "ok") return "none";
+    const startedAt = this.env.now();
+    if (rec) {
+      if (rec.n >= MAX_BESIDE_ASKS || startedAt - rec.last < PENDING_REASK_MIN_MS) return "none";
+    } else {
+      const used = stage.usenetChecksUsed || 0;
+      if (used > MAX_USENET_CHECKS_PER_ALBUM - 2) return "none";
+      if (!this.canStart("short", BESIDE_CHECK_WORST_MS)) return "none";
+      stage.usenetChecksUsed = used + 1;
+      this.callStats.cb++;
+    }
+    const title = (cand.title || "").slice(0, 60);
+    let res: ReturnType<HostEnv["sources"]["resolve"]>;
+    try {
+      res = this.env.sources.resolve({ kind: "usenet_check", candidate: cand, nzbUrl: cand.nzbUrl, timeoutMs: BESIDE_WAIT_MS });
+    } catch (err) {
+      rethrowHostFault(err);
+      stage.besideOff = true;
+      this.env.log("debug", `resolve-album: usenet_check beside the listing skipped (${String(err).slice(0, 120)})`);
+      return "none";
+    } finally {
+      this.blockingMs += Math.max(0, this.env.now() - startedAt);
+    }
+    const now = this.env.now();
+    const n = (rec?.n ?? 0) + 1;
+    const verdict = res?.candidates?.[0]?.usenetCheck;
+    if (!verdict || typeof verdict.available !== "boolean") {
+      if (res?.started === true) {
+        map[ref] = { s: "started", n, last: now };
+        this.env.log("debug", `resolve-album: usenet_check beside the listing of "${title}" still running on host asks=${n}`);
+      } else {
+        stage.besideOff = true;
+      }
+      return "none";
+    }
+    if (!verdict.available) {
+      map[ref] = { s: "dead", n, last: now };
+      this.env.log(
+        "info",
+        `resolve-album: drop dead usenet ${stage.album.id} "${title}" reason=${verdict.reason || "unavailable"} missing=${verdict.missing}/${verdict.checked} cached=${Boolean(verdict.cached)} playbackFailed=${Boolean(verdict.playbackFailed)} beside the listing in ${now - startedAt}ms`
+      );
+      if (CONCLUSIVE_DEAD_REASON_RE.test(String(verdict.reason || ""))) this.rememberUnplayable(cand, String(verdict.reason));
+      return "dead";
+    }
+    map[ref] = { s: "ok", n, last: now };
+    this.env.log("info", `resolve-album: usenet_check ok ${stage.album.id} "${title}" beside the listing checked=${verdict.checked} missing=${verdict.missing} cached=${Boolean(verdict.cached)}`);
+    return "none";
   }
 
   /** A candidate's release_files: the answer kept from the slice that deferred its usenet_check,
@@ -6233,6 +6316,11 @@ export class AlbumResolver {
         stage.nextIdx--;
         return true;
       }
+    }
+    if (!listingKept && !this.earlyListings.has(candidateRefOf(cand)) && this.checkBeside(stage, cand, allowUsenetCheck) === "dead") {
+      // Dead by the check: the listing the host may still run is not waited for.
+      if (stage.pendingListing?.ref === candidateRefOf(cand)) stage.pendingListing = undefined;
+      return false;
     }
     const listed = this.listReleaseFiles(stage, cand);
     if (listed === "pending") {

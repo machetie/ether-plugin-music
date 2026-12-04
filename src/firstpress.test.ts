@@ -162,13 +162,13 @@ test("multi-volume archive listing with 0 audio members is not remembered", () =
 test("usenet_check archive_compressed is remembered; a transient answer is not", () => {
   const url = "https://indexer.example/nzb/a";
   const dead = (reason: string) => (_q: SourceQuery) => ({ candidates: [{ usenetCheck: { available: false, reason, checked: 10, missing: 10 } }] });
-  const h = setup([cand("Some.Band-Some.Album-2020-FLAC-A", "a")], (q) => asListing(q, GOOD), {}, dead("archive_compressed"));
+  const h = setup([cand("Some.Band-Some.Album-2020-FLAC-A", "a")], (q) => asListing(q, GOOD), { checkBesideListing: false }, dead("archive_compressed"));
   h.play("al-9");
   assert.equal(h.listed(url), 1);
   h.advance(60_000);
   h.play("al-10");
   assert.equal(h.listed(url), 1);
-  const t = setup([cand("Some.Band-Some.Album-2020-FLAC-A", "a")], (q) => asListing(q, GOOD), {}, dead("timeout"));
+  const t = setup([cand("Some.Band-Some.Album-2020-FLAC-A", "a")], (q) => asListing(q, GOOD), { checkBesideListing: false }, dead("timeout"));
   t.play("al-9");
   t.advance(60_000);
   t.play("al-10");
@@ -183,4 +183,72 @@ test("the unplayable store is capped, oldest out", () => {
   const rec = JSON.parse(h.kv.get("unplayable_v1:all")!).v.e as Array<[string, number]>;
   assert.equal(rec.length, 2000);
   assert.equal(rec[0][0], old[6][0]);
+});
+
+// ---- A5: usenet_check beside the listing (checkBesideListing) ----
+
+const checks = (h: ReturnType<typeof setup>) => h.calls.filter((c) => c.kind === "usenet_check");
+const nzbOf = (c: SourceQuery) => String(c.candidate?.nzbUrl).split("/").pop();
+const verdict = (available: boolean, reason?: string) => ({ candidates: [{ usenetCheck: { available, reason, checked: 10, missing: available ? 0 : 10 } }] });
+const flacA = "Some.Band-Some.Album-2020-FLAC-A";
+
+test("beside-check: a check that answers dead drops the candidate before its listing; the next one is listed in the same call", () => {
+  const h = setup(
+    [cand(flacA, "a"), cand("Some.Band-Some.Album-2020-FLAC-B", "b")],
+    (q) => asListing(q, GOOD),
+    {},
+    (q) => (nzbOf(q) === "a" ? verdict(false, "segment_absent_from_nzb") : verdict(true))
+  );
+  const res = h.play("al-9");
+  assert.equal(h.listed("https://indexer.example/nzb/a"), 0);
+  assert.ok(h.listed("https://indexer.example/nzb/b") >= 1);
+  assert.ok(res.sources.length > 0);
+  assert.ok(h.logs.some((l) => l.includes("drop dead usenet") && l.includes("beside the listing")), h.logs.join("\n"));
+  assert.ok(Array.from(h.kv.keys()).some((k) => k.startsWith("unplayable_v1:")), "conclusive reason remembered");
+  assert.ok(checks(h).every((c) => typeof c.timeoutMs === "number" && c.timeoutMs <= 500), "short wait: the host keeps the check running");
+});
+
+test("beside-check: a check still running when the listing is pending is polled; dead on the poll drops the candidate without re-asking the listing", () => {
+  let asks = 0;
+  const h = setup(
+    [cand(flacA, "a")],
+    () => ({ started: true, candidates: [] }),
+    {},
+    () => (++asks === 1 ? { started: true, candidates: [] } : verdict(false, "articles_missing"))
+  );
+  const url = "https://indexer.example/nzb/a";
+  const first = h.play("al-9");
+  assert.equal(first.sources.length, 0);
+  assert.equal(h.listed(url), 1);
+  assert.equal(asks, 1);
+  h.advance(2500);
+  h.play("al-9");
+  assert.equal(asks, 2, "polled once on the next call");
+  assert.equal(h.listed(url), 1, "the listing is not asked again after the check said dead");
+  assert.ok(h.logs.some((l) => l.includes("drop dead usenet") && l.includes("reason=articles_missing")), h.logs.join("\n"));
+});
+
+test("beside-check: an ok check is reused after the match, no second check runs", () => {
+  const h = setup([cand(flacA, "a")], (q) => asListing(q, GOOD), {}, () => verdict(true));
+  const res = h.play("al-9");
+  assert.ok(res.sources.length > 0);
+  assert.equal(checks(h).length, 1);
+  assert.ok(h.logs.some((l) => l.includes("reused from the one started beside the listing")), h.logs.join("\n"));
+});
+
+test("beside-check: at most 3 of the album's 4 checks are spent beside listings, one stays for the final check", () => {
+  const many = ["a", "b", "c", "d", "e", "f"].map((x) => cand(`Some.Band-Some.Album-2020-FLAC-${x.toUpperCase()}`, x));
+  const h = setup(many, (q) => asListing(q, NO_AUDIO), {}, () => verdict(true));
+  h.play("al-9");
+  h.advance(60_000);
+  h.play("al-9");
+  assert.ok(h.calls.filter((c) => c.kind === "release_files").length >= 4, "more candidates listed than checked");
+  assert.equal(checks(h).length, 3);
+});
+
+test("beside-check: checkBesideListing=false starts no check before the listing (today's order)", () => {
+  const h = setup([cand(flacA, "a")], (q) => asListing(q, GOOD), { checkBesideListing: false }, () => verdict(false, "archive_compressed"));
+  h.play("al-9");
+  const kinds = h.calls.map((c) => c.kind).filter((k) => k === "release_files" || k === "usenet_check");
+  assert.deepEqual(kinds, ["release_files", "usenet_check"]);
 });

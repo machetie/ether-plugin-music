@@ -180,6 +180,12 @@
           "description": "On (default): a Usenet post whose name is one file (.par2, .sfv, .nfo, .nzb, .jpg, .m3u, .vol01+02) is listed after every other candidate, and a release found unplayable for good (articles missing, no audio files in a complete listing) is not listed again for 7 days. Off keeps the earlier behaviour.",
           "default": true
         },
+        "checkBesideListing": {
+          "type": "boolean",
+          "title": "Check a Usenet release beside its listing",
+          "description": "On (default): when a Usenet release starts its file listing, a usenet_check for the same release starts too. A release the check finds dead is dropped without waiting for the listing, and a check that passed is not repeated after the match. Off keeps the earlier behaviour.",
+          "default": true
+        },
         "prewarmOnOpen": {
           "type": "string",
           "title": "Resolve an album when it is opened",

@@ -172,6 +172,7 @@ export function readSettings(env: HostEnv, reqSettings?: Record<string, unknown>
     listingProbe: base?.listingProbe === "skip" ? "skip" : "auto",
     resolverParallelListings: Number.isFinite(parRaw) ? Math.min(3, Math.max(1, parRaw)) : 1,
     skipNonAlbumPosts: base?.skipNonAlbumPosts !== false,
+    checkBesideListing: base?.checkBesideListing !== false,
     prewarmOnOpen: base?.prewarmOnOpen === "on" ? "on" : "off",
     resolverBudget,
     resolverProbesPerCall,

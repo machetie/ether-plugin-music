@@ -6,9 +6,10 @@ import { DeezerClient } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
 import { MusicCatalog } from "./catalog.ts";
 import { createHandler } from "./index.ts";
-import { AlbumResolver, isPlausibleTrackSize, setMaxBlockingOpsPerCall } from "./resolver.ts";
+import { AlbumResolver, isPlausibleTrackSize, setCheckBesideDefault, setMaxBlockingOpsPerCall } from "./resolver.ts";
 
 setMaxBlockingOpsPerCall(1000);
+setCheckBesideDefault(false);
 
 function albumOf(): CanonicalAlbum {
   return {
@@ -187,7 +188,7 @@ test("a served copy from a probe-skipped listing carries no size, and the line s
   for (let i = 0; i < 8 && res.pending; i++) res = h.resolver.resolve({ item: h.item });
   assert.ok(res.sources.length > 0);
   for (const s of res.sources) assert.equal(s.size, undefined);
-  assert.ok(h.logs.some((l) => / lprobe=s$/.test(l)), h.logs.join("\n"));
+  assert.ok(h.logs.some((l) => / lprobe=s chkBeside=\d+$/.test(l)), h.logs.join("\n"));
 });
 
 test("listingProbe=skip on a host that never says probeSkipped: the line says lprobe=a", () => {
@@ -195,7 +196,7 @@ test("listingProbe=skip on a host that never says probeSkipped: the line says lp
   h.resolver.resolve({ item: h.item });
   for (let i = 0; i < 8; i++) h.resolver.resolve({ item: h.item });
   const line = h.logs.find((l) => / resolve: .* (served|gave up|still pending) after/.test(l));
-  assert.match(line || "", / lprobe=a$/);
+  assert.match(line || "", / lprobe=a chkBeside=\d+$/);
 });
 
 test("prewarm: off answers at once and searches nothing; on resolves the album from the host's body", () => {
@@ -224,7 +225,7 @@ test("the summary line says lprobe=s with skip and lprobe=a otherwise", () => {
     for (let i = 0; i < 8; i++) h.resolver.resolve({ item: h.item });
     const line = h.logs.find((l) => / resolve: .* (served|gave up|still pending) after/.test(l));
     assert.ok(line, h.logs.join("\n"));
-    assert.match(line, new RegExp(` lprobe=${letter}$`));
+    assert.match(line, new RegExp(` lprobe=${letter} chkBeside=\\d+$`));
   }
 });
 
