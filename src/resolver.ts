@@ -1133,6 +1133,8 @@ export function isOtherTitleForSelfTitledAlbum(
 const SEQUEL_NOT_NUMBER_NEXT = new Set([
   "bit", "bits", "khz", "hz", "cd", "cds", "cdm", "cdr", "lp", "lps", "disc", "discs", "dvd", "tracks", "track",
   "years", "year", "anniversary", "1",
+  // Count words: "2 Bonus Tracks", "2 Disk Set", "2 x CD", "3 SACD", "2 Vinyl", "2 Edition".
+  "bonus", "disk", "disks", "sacd", "x", "set", "vinyl", "bluray", "edition", "editions", "box", "singles", "cassette", "cassettes", "tape", "tapes",
 ]);
 const SEQUEL_ROMAN: Record<string, number> = { i: 1, ii: 2, iii: 3, iv: 4, v: 5, vi: 6, vii: 7, viii: 8, ix: 9, x: 10 };
 
@@ -1152,7 +1154,8 @@ function sequelNumberOf(token: string): number {
 export function namesSequelOfAlbum(normRel: string, normAlbum: string, rawRel = ""): boolean {
   if (!normAlbum) return false;
   // A post named after a file ("Discovery - 12 - Veridis Quo.flac"): the number is a track number.
-  if (/\.(?:flac|mp3|m4a|wav|ogg|opus|ape|wv|aac|wma|aiff?)\b/i.test(rawRel)) return false;
+  // A real file name ends in its extension (or a quote, a bracket, a path separator or "yEnc" after it); ".FLAC-GROUP" is a scene tag.
+  if (/\.(?:flac|mp3|m4a|wav|ogg|opus|ape|wv|aac|wma|aiff?)(?:["'\])}\/]|\s+yenc\b|\s*$)/i.test(rawRel)) return false;
   let album = normAlbum.split(/\s+/);
   const lastWord = album[album.length - 1];
   const own = album.length > 1 ? (/^\d+$/.test(lastWord) ? Number(lastWord) : SEQUEL_ROMAN[lastWord] || 0) : 0;
@@ -6306,7 +6309,18 @@ export class AlbumResolver {
     // another album): a track picked from it by name would be wrong or ambiguous.
     // What the listing shows of the audio: archive members and files beside the archives. A release whose visible
     // audio names no track of the album is another album, not one that hides its audio in volumes.
-    const visibleAudioFiles = expandReleaseFiles(files).filter((f) => Boolean(audioFormatOfPath(f.path)));
+    // Files whose names hold no title word ("01.flac", "Track 01.flac") can not contradict the album by title, and a
+    // set of files listed twice (a FLAC folder and an MP3 folder of the same names) is one set.
+    const seenNames = new Set<string>();
+    const visibleAudioFiles = expandReleaseFiles(files).filter((f) => {
+      if (!audioFormatOfPath(f.path)) return false;
+      const base = normalizeText((f.path.replace(/\\/g, "/").split("/").pop() || f.path).replace(/\.[^.]+$/, ""));
+      if (base.split(" ").every((w) => w === "" || /^\d+$/.test(w) || w === "track" || w === "tr" || w === "disc" || w === "cd")) return false;
+      if (f.isArchiveMember) return true;
+      if (seenNames.has(base)) return false;
+      seenNames.add(base);
+      return true;
+    });
     const expandedContradictsAlbum = archiveMembersContradictAlbum(album, visibleAudioFiles);
     if (expandedContradictsAlbum && isUsenet && archiveFiles.length > 0 && !expandedCompleteListing) {
       this.env.log(

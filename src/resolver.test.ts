@@ -7824,3 +7824,49 @@ test("refused verified release keeps today's behaviour: answered alone again", (
   advance(h, 10_000);
   assert.deepEqual(h.play(item).sources.map((s) => s.id), [ghId]);
 });
+
+// ---- review follow-up for 5b3fff4 ----
+
+test("sequel number: a dotted scene name is not a file name; count words after a number are not a sequel", () => {
+  const accepted = (artistName: string, title: string, year: number, name: string) =>
+    preScoreAlbumCandidate({ title: name, nzbUrl: "https://x.test/1", indexer: "x" }, { artistName, title, year, releaseType: "album", durationSec: 2400 }, "flac_preferred").accepted;
+  assert.equal(accepted("Led Zeppelin", "Led Zeppelin", 1969, "Led.Zeppelin.Led.Zeppelin.II.1969.FLAC-GRP"), false);
+  assert.equal(accepted("Neu!", "NEU!", 1972, "Neu.NEU.2.2008.FLAC-WALKMAN"), false);
+  assert.equal(accepted("Neu!", "NEU!", 1972, "Neu!.NEU!.2.1973.FLAC-GRP"), false);
+  // Real file names stay exempt (the number is a track number).
+  assert.equal(accepted("Daft Punk", "Discovery", 2001, "Daft Punk - Discovery - 12 - Veridis Quo.flac"), true);
+  assert.equal(accepted("Daft Punk", "Discovery", 2001, "Daft Punk - Discovery [2/14] - \"02-aerodynamic.flac\" yEnc"), true);
+  for (const same of [
+    "Album [2 Bonus Tracks]", "Album 2 Bonus", "Album 3 bonus tracks", "Album (2 Disk Set)", "Album 2 Disks", "Album 2 Disc",
+    "Album 2CD", "Album 2 x CD", "Album 3 SACD", "Album 2LP", "Album 2 LP", "Album 2 Bonus Discs", "Album 2 Vinyl", "Album 2 Edition",
+  ]) {
+    assert.equal(accepted("Some Band", "Album", 1999, `Some Band - ${same} (1999) [FLAC]`), true, `${same} is not a sequel`);
+  }
+  assert.equal(accepted("Some Band", "Album", 1999, "Some Band - Album 2 (2003) [FLAC]"), false, "a real sequel stays rejected");
+});
+
+test("archive fallback: files with no title words and a format duplicate set do not contradict the album", () => {
+  const album = sampleDiscoveryAlbum();
+  const t = album.tracks.map((x) => x.title);
+  const cand: SourceCandidate = { title: "Daft Punk - Discovery (2001) [FLAC]", nzbUrl: "https://althub.test/api?t=get&id=12", indexer: "altHUB", size: 400_000_000 };
+  const served = (names: string[]) => {
+    const resolver = resolverFor(album, (q) => {
+      if (q.kind === "indexer_search") return { candidates: [cand] };
+      if (q.kind === "release_files") {
+        return { candidates: [{ ...q.candidate!, files: [...names.map((path, index) => ({ index, path, size: 30_000_000 })), { index: names.length, path: "dp.part01.rar", size: 20_000_000 }] }] };
+      }
+      if (q.kind === "usenet_check") return { candidates: [{ nzbUrl: q.nzbUrl, usenetCheck: { available: true, checked: 4, missing: 0 } }] };
+      return { candidates: [] };
+    });
+    let res = resolver.resolve({ item: trackItemFor(album, 0) });
+    for (let i = 0; i < 6 && res.pending; i++) res = resolver.resolve({ item: trackItemFor(album, 0) });
+    return res.sources.length;
+  };
+  for (const names of [
+    ["01.flac", "02.flac", "03.flac"],
+    ["Track 01.flac", "Track 02.flac", "Track 03.flac"],
+    ["01 - .flac", "02 - .flac", "03 - .flac"],
+  ]) assert.equal(served(names), 1, `untitled files ${names[0]} say nothing against the album`);
+  // The album twice, a FLAC folder and an MP3 folder with the same names: one set.
+  assert.equal(served([...t.map((x, i) => `flac/${pad2(i + 1)} - ${x}.flac`), ...t.map((x, i) => `mp3/${pad2(i + 1)} - ${x}.mp3`)]), 1);
+});
