@@ -202,6 +202,14 @@
           "maximum": 4000,
           "default": 3000
         },
+        "firstPressRescueMs": {
+          "type": "integer",
+          "title": "First-press rescue after (ms)",
+          "description": "A play that has no accepted copy this long after it began gets one rescue: the song's own queries are asked again on every source and the first copy that matches the track is served, without waiting for the album's verdict. The album's own work carries on for the next tracks. 0 turns the rescue off.",
+          "minimum": 0,
+          "maximum": 25000,
+          "default": 15000
+        },
         "listNextAfterRefusal": {
           "type": "boolean",
           "title": "After a refusal, list the album's next candidate",

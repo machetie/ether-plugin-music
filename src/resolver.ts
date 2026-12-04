@@ -337,6 +337,8 @@ interface PlayRecord {
   /** The "still pending" and "gave up" summary lines have been logged. */
   sp?: boolean;
   gu?: boolean;
+  /** The first-press rescue has started for this play (it runs once per play). */
+  rr?: boolean;
   /** Per copy of the wanted track (by release ref): play age in ms when it passed listing and matching (a) and when its availability check passed (c). */
   cp?: Record<string, { a: number; c?: number }>;
   /** Play age in ms when the last listing of a candidate started, and when a verified song copy was last held back by the album gate. */
@@ -345,6 +347,9 @@ interface PlayRecord {
 }
 /** A play this old that is still answered "pending" gets one summary line (Plexamp hangs up at about 15 s). */
 const PLAY_LATE_LOG_MS = 15_000;
+/** The first-press rescue: the most call time it may spend, and how many song queries it asks. */
+const RESCUE_CAP_MS = 4500;
+const RESCUE_MAX_QUERIES = 2;
 /** A search that starts afresh for an album the host keeps asking about: at most once per this long. */
 const FRESH_SEARCH_TTL_MS = 10 * 60 * 1000;
 function freshSearchKey(albumId: string): string {
@@ -2969,6 +2974,8 @@ export class AlbumResolver {
    * to the album's record when the play may answer from them (see missOnAlbum).
    */
   private holdKey = "";
+  /** The first-press rescue is running: its candidates are listed plugin copies first (cheap). */
+  private rescueActive = false;
   /** The key of the held song record of the missOnAlbum call in progress (holdSongCopy=fast reads it). */
   private heldRecordKey = "";
   /** The album has no verdict yet in this call: the song's results are held until songMayAnswer(). */
@@ -3036,6 +3043,7 @@ export class AlbumResolver {
         }
       }
       rec.kicked = rec.kicked || stored.kicked;
+      rec.rr = rec.rr || stored.rr;
       rec.served = rec.served || stored.served;
       rec.via = rec.via ?? stored.via;
       rec.recEmptyTtlSec = rec.recEmptyTtlSec ?? stored.recEmptyTtlSec;
@@ -3322,10 +3330,107 @@ export class AlbumResolver {
     this.fast = true;
     this.beginPlay(item.id);
     try {
+      const rescued = this.firstPressRescue(req);
+      if (rescued) return this.finishCall(item.id, rescued);
       return this.finishCall(item.id, this.resolveAlbumItem(req));
     } finally {
       this.flushPlay();
     }
+  }
+
+  /**
+   * First-press rescue (firstPressRescueMs). A play with no accepted copy that is old enough gets, once, a fresh
+   * pass over the song's own queries: they are asked again on every source (under a memo of their own, so the
+   * album's are left alone) and judged by the track-match gate (a one-track stand-in album, as the recording path
+   * does; no album completeness test), plugin copies listed first. The first copy that matches the track is
+   * served at once, with no holds. The album's stage and record are never replaced: its work carries on for the
+   * next tracks.
+   */
+  private firstPressRescue(req: KindResolveRequest): KindResolveResponse | null {
+    const play = this.play;
+    const item = req.item;
+    const after = Number(this.settings.firstPressRescueMs ?? 15000);
+    if (!play || !this.fast || !(after > 0) || play.rr || play.served) return null;
+    const age = this.env.now() - play.first;
+    if (age < after || (play.cp && Object.keys(play.cp).length > 0)) return null;
+    const hints = (item.hints || {}) as Record<string, unknown>;
+    const albumId = String(item.parentId || hints.albumId || "");
+    if (!albumId || !item.title) return null;
+    const excluded = new Set((Array.isArray(req.client?.exclude) ? req.client!.exclude : []).map((x) => String(x)));
+    // Only a first press: a repeat after a failed copy (exclusions, host refusals) has its own path.
+    if (excluded.size > 0 || (Array.isArray(req.client?.host_refused) && req.client!.host_refused.length > 0)) return null;
+    // A record that already serves the track answers through the normal path.
+    const rec = this.cachedAlbum(albumId);
+    if (rec && !rec.negative && this.buildTrackSources(item, rec.releases, excluded, rec.usenetExtra).length > 0) return null;
+    // Marked and written before any host call, so an overlapping call does not run it twice.
+    this.mutatePlay((p) => { p.rr = true; });
+    this.flushPlay();
+    const startedAt = this.env.now();
+    const synthId = `${albumId}~rescue`;
+    const wasRefused = this.searchRefused;
+    this.searchRefused = false;
+    for (const k of [albumStageKey(synthId), albumCacheKey(synthId), trackQueryKey(synthId, item.id), `album_v2:${synthId}`]) this.cache.delete(k);
+    const trackArtist = String(hints.trackArtistName || item.fields?.artistName || hints.artistName || "").trim();
+    const albumArtist = String(hints.artistName || item.fields?.artistName || trackArtist).trim();
+    const realAlbum = this.cache.get<CanonicalAlbum>(`album_v2:${albumId}`);
+    const standIn: CanonicalAlbum = {
+      id: synthId, deezerAlbumId: 0, artistId: `ar-${Number(hints.deezerArtistId) || 0}`, deezerArtistId: Number(hints.deezerArtistId) || 0,
+      artistName: albumArtist, title: String(hints.albumTitle || item.fields?.albumTitle || item.title), releaseDate: "", year: Number(hints.year || item.year) || 0,
+      releaseType: "single", genres: [], label: "", fans: 0, durationSec: Number(hints.durationSec || item.fields?.duration || 0),
+      trackCount: 1, discCount: 1, coverXL: "", coverBig: "", curation: [],
+      tracks: [{
+        id: item.id, deezerTrackId: Number(hints.deezerTrackId) || 0, title: item.title, disc: 1, trackNumber: 0,
+        durationSec: Number(hints.durationSec || item.fields?.duration || 0), explicit: false, isrc: String(hints.isrc || "") || undefined,
+        artistName: trackArtist || albumArtist,
+      }],
+      recordingTarget: { releaseTrackCount: Math.max(1, realAlbum?.tracks.length || 12) },
+    };
+    this.cache.set(`album_v2:${synthId}`, standIn, STAGE_CACHE_TTL_MS);
+    const queries = this.pendingTrackQueries(item, synthId).slice(0, RESCUE_MAX_QUERIES);
+    let served: PlayableSource[] = [];
+    let releases: VerifiedAlbumRelease[] = [];
+    const prevMode = this.sendMode;
+    this.sendMode = "short";
+    this.rescueActive = true;
+    try {
+      for (const q of queries) {
+        for (let i = 0; i < 3 && served.length === 0; i++) {
+          if (this.env.now() - startedAt >= RESCUE_CAP_MS) break;
+          const step = this.stepResolveAlbum(synthId, item, excluded, RESOLVE_STEP_BUDGET_MS, false, q);
+          const got = this.cache.get<CachedAlbumResolution>(albumCacheKey(synthId));
+          if (got && !got.negative && got.releases.length > 0) {
+            served = this.buildTrackSources(item, got.releases, excluded);
+            releases = got.releases;
+          }
+          if (step.done || step.deferred || this.searchRefused || this.searchCapped) break;
+        }
+        if (served.length > 0 || this.env.now() - startedAt >= RESCUE_CAP_MS) break;
+      }
+    } finally {
+      this.rescueActive = false;
+      this.sendMode = prevMode;
+    }
+    const at = this.env.now() - play.first;
+    this.cache.delete(albumStageKey(synthId));
+    if (served.length === 0) {
+      // The host refused the search (an unattended one): nothing was asked, the rescue may run on a later call.
+      if (this.searchRefused) this.mutatePlay((p) => { p.rr = false; });
+      else this.env.log("info", `first-press rescue at ${at}ms: none`);
+      this.searchRefused = this.searchRefused || wasRefused;
+      return null;
+    }
+    this.searchRefused = wasRefused;
+    const first = served[0].release?.candidate;
+    this.env.log("info", `first-press rescue at ${at}ms: served ${String(first?.indexer || first?.pluginRelease?.plugin || "source")}`);
+    this.mutatePlay((p) => { p.via = "first-press"; });
+    // Kept in the album's record for the next press of this track, beside what the album's own search found.
+    const real = this.cache.get<CachedAlbumResolution>(albumCacheKey(albumId));
+    if (real && !real.negative) {
+      const merged = [...real.releases];
+      for (const r of releases) if (!merged.some((x) => x.releaseId === r.releaseId)) merged.push(r);
+      this.cache.set(albumCacheKey(albumId), { ...real, releases: merged.slice(0, MAX_CACHED_RELEASES) }, Math.max(60_000, real.expiresAt - this.env.now()));
+    }
+    return this.offerSources(item, served, releases, this.repeatOf(item, excluded), albumId);
   }
 
   /**
@@ -5207,7 +5312,7 @@ export class AlbumResolver {
         skipRefs,
         resumes: trackQuery ? (priorRec?.resumes || 0) : earlier ? (earlier.resumes || 0) + 1 : 0,
         ...(trackQuery ? { trackPhase: true, priorExhausted: Boolean(priorRec?.exhausted) } : {}),
-        preRanked: searched.ordered.slice(0, MAX_FILE_LIST_PROBES),
+        preRanked: (this.rescueActive ? [...searched.ordered.filter((x) => isPluginCandidate(x.cand)), ...searched.ordered.filter((x) => !isPluginCandidate(x.cand))] : searched.ordered).slice(0, MAX_FILE_LIST_PROBES),
         nextIdx: 0,
         verified: [
           // A release the host refused stays in the record (earlierReleases) but does not count as a copy found: the listing goes on past it.

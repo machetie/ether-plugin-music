@@ -331,6 +331,8 @@ export interface PluginSettings {
   exactMatchTolPct?: number;
   /** false: the album record's answer is not widened with a copy from a second source, and a copy the host refused stays in the record for its track. Default on. */
   secondCopyFromOtherSource?: boolean;
+  /** 0 or 5000 to 25000, default 15000: a play with no accepted copy after this many ms gets one rescue (single-track queries, the track-match gate, no holds). 0 turns it off. */
+  firstPressRescueMs?: number;
   /** false: no usenet_check is started beside a Usenet listing. Default on. */
   checkBesideListing?: boolean;
   /** "on": the host's album-open call (prewarm route) resolves the album in the background. Default "off". */

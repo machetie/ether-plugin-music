@@ -331,4 +331,10 @@ test("readSettings: exactMatchTolPct defaults to 5, is clamped to 0..10; listNex
   assert.equal(read({ listNextAfterRefusal: false }).listNextAfterRefusal, false);
   assert.equal(read({}).secondCopyFromOtherSource, true);
   assert.equal(read({ secondCopyFromOtherSource: false }).secondCopyFromOtherSource, false);
+  assert.equal(read({}).firstPressRescueMs, 15000);
+  assert.equal(read({ firstPressRescueMs: "" }).firstPressRescueMs, 15000);
+  assert.equal(read({ firstPressRescueMs: null }).firstPressRescueMs, 15000);
+  assert.equal(read({ firstPressRescueMs: 0 }).firstPressRescueMs, 0);
+  assert.equal(read({ firstPressRescueMs: 1000 }).firstPressRescueMs, 5000);
+  assert.equal(read({ firstPressRescueMs: 99999 }).firstPressRescueMs, 25000);
 });

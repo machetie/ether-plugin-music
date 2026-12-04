@@ -175,6 +175,7 @@ export function readSettings(env: HostEnv, reqSettings?: Record<string, unknown>
     exactMatchTolPct: Number.isFinite(Number(base?.exactMatchTolPct)) && base?.exactMatchTolPct !== null && base?.exactMatchTolPct !== "" ? Math.min(10, Math.max(0, Number(base?.exactMatchTolPct))) : 5,
     secondCopyFromOtherSource: base?.secondCopyFromOtherSource !== false,
     firstSearchWaitMs: Number.isFinite(Number(base?.firstSearchWaitMs)) && base?.firstSearchWaitMs !== null && base?.firstSearchWaitMs !== "" ? Math.min(4000, Math.max(900, Math.round(Number(base?.firstSearchWaitMs)))) : 3000,
+    firstPressRescueMs: Number.isFinite(Number(base?.firstPressRescueMs)) && base?.firstPressRescueMs !== null && base?.firstPressRescueMs !== "" ? (Number(base?.firstPressRescueMs) <= 0 ? 0 : Math.min(25000, Math.max(5000, Math.round(Number(base?.firstPressRescueMs))))) : 15000,
     listNextAfterRefusal: base?.listNextAfterRefusal !== false,
     checkBesideListing: base?.checkBesideListing !== false,
     prewarmOnOpen: base?.prewarmOnOpen === "on" ? "on" : "off",

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import type { CanonicalAlbum, HostEnv, KindItem, SourceQuery } from "./types.ts";
 import { KVCache, readSettings } from "./kv.ts";
+import { KV_KEYS } from "./kvkeys.ts";
 import { DeezerClient } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
 import { MusicCatalog } from "./catalog.ts";
@@ -10,6 +11,7 @@ import { AlbumResolver, albumCacheKey, nonAlbumPostName, setMaxBlockingOpsPerCal
 setMaxBlockingOpsPerCall(1000);
 
 const T0 = 1_760_000_000_000;
+const albumStageKey = (albumId: string): string => `${KV_KEYS.albumStage}${albumId}`;
 const DAY = 24 * 60 * 60 * 1000;
 
 function albumOf(id: string): CanonicalAlbum {
@@ -502,4 +504,116 @@ test("F6: a record with only the refused copy goes the album path (the next rank
   for (let i = 0; i < 14 && r.pending; i++) { h.advance(400); r = press(); }
   assert.deepEqual(r.sources.map((s) => s.id), ["nzb:https://indexer.example/nzb/next"], h.logs.join("\n"));
   assert.ok(h.calls.some((c) => c.kind === "release_files"), "the next candidate was listed");
+});
+
+// ---- F1b: first-press rescue (firstPressRescueMs) ----
+
+const SLSK = (title: string) => ({ title, indexer: "SlskSource", size: 25_000_000, pluginRelease: { plugin: "community.slsksource", id: "s1" } });
+
+/**
+ * A play whose album path is busy (its only candidate's listing never finishes) and whose song query is answered by
+ * SlskSource from `songAt` ms on. The play is polled every 500 ms until it answers or `maxMs` pass.
+ */
+function rescueHarness(o: { songAt: number; files?: Array<{ index: number; path: string; size: number }>; tracks?: number; settings?: Record<string, unknown>; maxMs?: number; listMs?: number }) {
+  const kv = new Map<string, string>();
+  const calls: SourceQuery[] = [];
+  const logs: string[] = [];
+  let clock = T0;
+  const files = o.files ?? [{ index: 0, path: "First Song.flac", size: 25_000_000 }];
+  const env: HostEnv = {
+    now: () => clock,
+    log: (...a: unknown[]) => { logs.push(a.map(String).join(" ")); },
+    kv: {
+      get: (k) => kv.get(k) ?? null,
+      put: (k, v) => { kv.set(k, v); },
+      delete: (k) => { kv.delete(k); },
+      list: (p = "") => Array.from(kv.keys()).filter((k) => k.startsWith(p)),
+    },
+    http: { fetch: () => ({ status: 404, headers: {}, body: "" }) },
+    settings: { get: () => o.settings ?? {} },
+    sources: {
+      resolve: (q: SourceQuery) => {
+        calls.push(q);
+        if (q.kind === "indexers") return { candidates: [], indexers: [{ indexerId: "nzb1", indexer: "NZBgeek", kind: "newznab" }, { indexerId: "slsk", indexer: "SlskSource", kind: "plugin" }] } as never;
+        if (q.kind === "indexer_search") {
+          if (String(q.query).includes("First Song")) {
+            if (clock - T0 < o.songAt) return { candidates: [], indexers: [{ indexerId: "nzb1", status: "answered" }, { indexerId: "slsk", status: "pending" }] } as never;
+            return { candidates: [SLSK("Some Band - First Song [FLAC]")], indexers: [{ indexerId: "nzb1", status: "answered" }, { indexerId: "slsk", status: "answered" }] } as never;
+          }
+          return { candidates: [1, 2, 3, 4, 5, 6].map((n) => cand(`Some.Band-Some.Album-2020-FLAC-${n}`, `busy${n}`)), indexers: [{ indexerId: "nzb1", status: "answered" }, { indexerId: "slsk", status: "pending" }] } as never;
+        }
+        if (q.kind === "release_files") {
+          if (q.candidate?.pluginRelease) return { candidates: [{ ...(q.candidate as object), files }] } as never;
+          // A slow listing of something else (3 s), so the album path is busy call after call.
+          clock += o.listMs ?? 3000;
+          return { candidates: [{ ...(q.candidate as object), files: [{ index: 0, path: "Elsewhere - Other Thing.flac", size: 25_000_000 }, { index: 1, path: "Elsewhere - Another Thing.flac", size: 25_000_000 }] }] } as never;
+        }
+        return { candidates: [] } as never;
+      },
+    },
+  } as unknown as HostEnv;
+  const cache = new KVCache(env);
+  const settings = { ...readSettings(env), enrichMusicBrainz: false };
+  const resolver = new AlbumResolver(env, cache, new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings as never), settings as never);
+  const album = albumOf("al-9");
+  if (o.tracks) {
+    album.tracks = Array.from({ length: o.tracks }, (_, i) => ({ ...album.tracks[0], id: `al-9-tr-${i + 1}`, deezerTrackId: i + 1, title: i === 0 ? "First Song" : `Other Song ${i + 1}`, trackNumber: i + 1 }));
+    album.trackCount = o.tracks;
+  }
+  cache.set("album_v2:al-9", album, 100 * DAY);
+  const item = itemOf(album);
+  let res = resolver.resolve({ item });
+  const maxMs = o.maxMs ?? 40_000;
+  while (res.pending && clock - T0 < maxMs) {
+    clock += 500;
+    res = resolver.resolve({ item });
+  }
+  const rescueLogs = () => logs.filter((l) => l.includes("first-press rescue at"));
+  return { res, logs, calls, cache, resolver, item, rescueLogs, age: () => clock - T0, step: () => { clock += 500; return resolver.resolve({ item }); } };
+}
+
+test("F1b: album path busy at 15 s and SlskSource answers the song query: served by the rescue, the album's stage is kept", () => {
+  const h = rescueHarness({ songAt: 15_000 });
+  assert.equal(h.res.sources.length, 1, h.logs.join("\n"));
+  assert.equal(h.res.sources[0].release?.candidate?.indexer, "SlskSource");
+  assert.ok(h.age() >= 15_000 && h.age() < 20_000, `served at ${h.age()}`);
+  assert.equal(h.rescueLogs().length, 1);
+  assert.match(h.rescueLogs()[0], /first-press rescue at \d+ms: served SlskSource/);
+  const stage = h.cache.get<{ nextIdx: number; pendingListing?: unknown }>(albumStageKey("al-9"));
+  assert.ok(stage, "the album's stage is still there for the next tracks");
+  assert.ok(stage!.nextIdx >= 1 || stage!.pendingListing, "its busy listing is where it was");
+});
+
+test("F1b: an answer before 15 s (the song query is quick) is no rescue", () => {
+  const h = rescueHarness({ songAt: 7000, listMs: 1000 });
+  assert.equal(h.res.sources.length, 1, h.logs.join("\n"));
+  assert.ok(h.age() < 15_000, `served at ${h.age()}\n` + h.logs.filter((l) => /resolve: al|rescue|serve |song query/.test(l)).join("\n"));
+  assert.equal(h.rescueLogs().length, 0);
+});
+
+test("F1b: firstPressRescueMs=0 turns it off; the same play is not rescued", () => {
+  const h = rescueHarness({ songAt: 15_000, files: [{ index: 0, path: "01.flac", size: 25_000_000 }], tracks: 12, settings: { firstPressRescueMs: 0 }, maxMs: 30_000 });
+  assert.equal(h.res.sources.length, 0);
+  assert.equal(h.rescueLogs().length, 0);
+});
+
+test("F1b: a single file the album gate calls incomplete but the track gate matches is served by the rescue", () => {
+  // "01.flac" in a release named for the song: the album's own rules (12 tracks) find no title; the track gate reads the release name.
+  const files = [{ index: 0, path: "01.flac", size: 25_000_000 }];
+  const off = rescueHarness({ songAt: 15_000, files, tracks: 12, settings: { firstPressRescueMs: 0 }, maxMs: 30_000 });
+  assert.equal(off.res.sources.length, 0, "without the rescue the album gate refuses it");
+  assert.ok(off.logs.some((l) => l.includes("incomplete release")), off.logs.filter((l) => l.includes("reject")).join("\n"));
+  const on = rescueHarness({ songAt: 15_000, files, tracks: 12 });
+  assert.equal(on.res.sources.length, 1, on.logs.filter((l) => l.includes("rescue") || l.includes("reject")).join("\n"));
+  assert.match(on.rescueLogs()[0] || "", /served SlskSource/);
+});
+
+test("F1b: the rescue runs once per play: none found, later calls do not run it again", () => {
+  const h = rescueHarness({ songAt: 1e9, maxMs: 30_000 });
+  assert.equal(h.rescueLogs().length, 1, h.logs.join("\n"));
+  assert.match(h.rescueLogs()[0], /first-press rescue at \d+ms: none/);
+  const before = h.calls.length;
+  for (let i = 0; i < 6; i++) h.step();
+  assert.equal(h.rescueLogs().length, 1, "still one");
+  assert.ok(h.calls.length >= before);
 });
