@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { HostEnv } from "./types.ts";
-import { KVCache, kvKeyClass } from "./kv.ts";
+import { KVCache, kvKeyClass, readSettings } from "./kv.ts";
 
 const QUOTA_ERR = '__ETHER_FAULT__{"code":"quota_exceeded","message":"plugins: storage quota exceeded"}';
 
@@ -316,4 +316,17 @@ test("kv: a MusicBrainz copy goes after the catalogue copies; an unchanged recor
   c.advance(20 * 60_000);
   cache.set("trk_q_v2:al-1:tr-1", { a: 1 }, HOUR);
   assert.equal(puts, 2, "under 75% left: written again, the record is renewed");
+});
+
+test("readSettings: exactMatchTolPct defaults to 5, is clamped to 0..10; listNextAfterRefusal defaults on", () => {
+  const read = (user: Record<string, unknown>) => readSettings({ settings: { get: () => user } } as unknown as HostEnv);
+  assert.equal(read({}).exactMatchTolPct, 5);
+  assert.equal(read({ exactMatchTolPct: "" }).exactMatchTolPct, 5);
+  assert.equal(read({ exactMatchTolPct: 0 }).exactMatchTolPct, 0);
+  assert.equal(read({ exactMatchTolPct: 3 }).exactMatchTolPct, 3);
+  assert.equal(read({ exactMatchTolPct: 40 }).exactMatchTolPct, 10);
+  assert.equal(read({ exactMatchTolPct: -2 }).exactMatchTolPct, 0);
+  assert.equal(read({ exactMatchTolPct: "abc" }).exactMatchTolPct, 5);
+  assert.equal(read({}).listNextAfterRefusal, true);
+  assert.equal(read({ listNextAfterRefusal: false }).listNextAfterRefusal, false);
 });

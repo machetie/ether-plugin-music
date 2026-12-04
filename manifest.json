@@ -180,6 +180,14 @@
           "description": "On (default): a Usenet post whose name is one file (.par2, .sfv, .nfo, .nzb, .jpg, .m3u, .vol01+02) is listed after every other candidate, and a release found unplayable for good (articles missing, no audio files in a complete listing) is not listed again for 7 days. Off keeps the earlier behaviour.",
           "default": true
         },
+        "exactMatchTolPct": {
+          "type": "number",
+          "title": "Duration tolerance for an exact album match (%)",
+          "description": "A file in the matched album release whose name carries the requested track number and title is allowed to run this percent of the track's length off the catalogue's (a 295 s track: 15 s at 5). Everything else keeps the usual tolerance. 0 turns it off.",
+          "minimum": 0,
+          "maximum": 10,
+          "default": 5
+        },
         "listNextAfterRefusal": {
           "type": "boolean",
           "title": "After a refusal, list the album's next candidate",

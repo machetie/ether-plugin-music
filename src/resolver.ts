@@ -556,6 +556,26 @@ export function durationToleranceFor(durationSec: number, context?: { title?: st
   }
   return Math.max(7, Math.round(0.03 * durationSec));
 }
+/**
+ * Whether a served file's name carries the requested track's number and title: the number leads the name
+ * (with or without zero padding, or as "disc-track" / "disc.track" on a multi-disc album) and the title's words
+ * stand in it. A name with the title only, or another number, is not this match.
+ */
+export function fileNamesTrack(fileName: string, trackNumber: number, title: string, disc = 1): boolean {
+  const base = String(fileName || "").split(/[\\/]/).pop() || "";
+  const stem = base.replace(/\.[A-Za-z0-9]{2,5}$/, "");
+  const n = Math.round(trackNumber);
+  if (!(n > 0) || !title.trim()) return false;
+  const lead = stem.match(/^\s*(\d{1,3})(?:\s*[-._]\s*(\d{1,3}))?(?=[^\d]|$)/);
+  if (!lead) return false;
+  const first = Number(lead[1]);
+  const second = lead[2] !== undefined ? Number(lead[2]) : undefined;
+  const numberOk = second !== undefined ? first === disc && second === n : first === n;
+  if (!numberOk) return false;
+  const key = normalizeTitleKey(title);
+  if (key.length < 2) return false;
+  return ` ${normalizeTitleKey(stem)} `.includes(` ${key} `);
+}
 const SOFT_WORDS = "live|concert|demo|sessions?|acoustic|unplugged|rehearsal|alternate|alternative";
 /** A track title marked as another take at its END: "(Live at ...)", "[Demo]", "- Live", "(Concert Version)". A bare word does not count. */
 const SOFT_TRACK_RES = [
@@ -6749,6 +6769,17 @@ export class AlbumResolver {
           title: item.title,
           albumTitle: String(hints.albumTitle || item.fields?.albumTitle || ""),
         });
+        // The file is in the matched album release and its name carries the requested number and title: the catalogue's
+        // length may be another master's by a few percent, and the number+title match is what makes it the right song.
+        const pct = this.settings.exactMatchTolPct;
+        if (typeof pct === "number" && pct > 0 && !rel.partial && !rel.isArchiveFallback && !rel.isUnconfirmedDebridFallback) {
+          const name = String(releaseHint.fileHint || releaseHint.file || "");
+          const number = Number(hints.trackNumber ?? item.index ?? 0);
+          const disc = Number(item.fields?.discNumber || hints.disc || 1) || 1;
+          if (name && fileNamesTrack(name, number, String(item.title || ""), disc)) {
+            source.durationToleranceSec = Math.max(source.durationToleranceSec, Math.round((durationSec * pct) / 100));
+          }
+        }
       }
       sources.push(source);
       if (rel.sourceKind === "plugin") offeredPlugin = true;

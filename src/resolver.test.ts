@@ -32,6 +32,7 @@ import {
   classifyReleaseQuality,
   classifyVideoQuality,
   durationToleranceFor,
+  fileNamesTrack,
   expandReleaseFiles,
   formatDroppedAtNameRanking,
   formatRankedCandidates,
@@ -7607,6 +7608,49 @@ test("exclude-fast (g): the user's own exclusion empties the record, host_refuse
   refusedPress([ghId], [ghId], ["nzb:https://nzb.test/remembered"]);
   assert.ok(searchCount() > before, "resolved afresh");
   assert.equal(fastLogs().length, 0);
+});
+
+/** F5: exactMatchTolPct widens the declared tolerance for a file whose name carries the requested number and title, in a whole-album match. */
+function exactTolFor(file: string, opts: { partial?: boolean; settings?: Record<string, unknown> } = {}): number | undefined {
+  const album = albumOf("al-9621", "Test Band", "Rumours", 1977, trackTitles("Disc Song", 5), {}, 295);
+  const item = trackItemFor(album, 1);
+  const h = harness(album, () => ({ candidates: [] }));
+  // The fixture's raw settings carry no default (readSettings gives 5): it is set here, as in production.
+  Object.assign((h.resolver as unknown as { settings: Record<string, unknown> }).settings, { exactMatchTolPct: 5 }, opts.settings || {});
+  h.cache.set(albumCacheKey(album.id), {
+    albumId: album.id, resolvedAt: 0, expiresAt: Date.now() + 3_600_000, exhausted: true,
+    releases: [verifiedFor(album, "x", { all: true, trackIdx: 1, file, partial: opts.partial })],
+  }, 3_600_000);
+  const r = h.play(item);
+  assert.equal(r.sources.length, 1, h.logs.join("\n"));
+  assert.equal(r.sources[0].durationSec, 295);
+  return r.sources[0].durationToleranceSec;
+}
+
+test("exactMatchTolPct F5: number and title in the file name, whole-album release: tol 15 for 295 s (default 5 %)", () => {
+  assert.equal(exactTolFor("02 Disc Song 2.flac"), 15);
+  assert.equal(exactTolFor("Rumours-16BIT-WEB-FLAC-1977/02-test_band-disc_song_2.flac"), 15);
+  assert.equal(exactTolFor("02 Disc Song 2.flac", { settings: { exactMatchTolPct: 3 } }), 9, "3 % of 295 = 9, today's tol");
+  assert.equal(exactTolFor("02 Disc Song 2.flac", { settings: { exactMatchTolPct: 2 } }), 9, "never below today's tol");
+});
+
+test("exactMatchTolPct F5: title only, wrong number, partial release or setting 0: today's tol (9)", () => {
+  assert.equal(exactTolFor("Disc Song 2.flac"), 9, "title only");
+  assert.equal(exactTolFor("07 Disc Song 2.flac"), 9, "wrong track number");
+  assert.equal(exactTolFor("02 Another Song.flac"), 9, "number only");
+  assert.equal(exactTolFor("02 Disc Song 2.flac", { partial: true }), 9, "a partial release is not the matched album");
+  assert.equal(exactTolFor("02 Disc Song 2.flac", { settings: { exactMatchTolPct: 0 } }), 9, "off");
+});
+
+test("fileNamesTrack: number leads, title words stand in the name, disc-track prefixes", () => {
+  assert.ok(fileNamesTrack("11 Gold Dust Woman.flac", 11, "Gold Dust Woman"));
+  assert.ok(fileNamesTrack("x/y/11-fleetwood_mac-gold_dust_woman.flac", 11, "Gold Dust Woman"));
+  assert.ok(fileNamesTrack("2-11 Gold Dust Woman.flac", 11, "Gold Dust Woman", 2));
+  assert.ok(!fileNamesTrack("2-11 Gold Dust Woman.flac", 11, "Gold Dust Woman", 1), "another disc");
+  assert.ok(!fileNamesTrack("111 Gold Dust Woman.flac", 11, "Gold Dust Woman"));
+  assert.ok(!fileNamesTrack("01 Gold Dust Woman.flac", 11, "Gold Dust Woman"));
+  assert.ok(!fileNamesTrack("Gold Dust Woman.flac", 11, "Gold Dust Woman"));
+  assert.ok(!fileNamesTrack("11 Gold Dust.flac", 11, "Gold Dust Woman"));
 });
 
 /** F5 step 0: after a host refusal with no other listed copy, the album's next ranked candidate is listed (pending meanwhile). */

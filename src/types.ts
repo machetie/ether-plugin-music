@@ -325,6 +325,8 @@ export interface PluginSettings {
   skipNonAlbumPosts?: boolean;
   /** false: after the host refuses a copy and no other copy is listed, the answer is empty (the album's next ranked candidate is not listed). Default on. */
   listNextAfterRefusal?: boolean;
+  /** 0 to 10, default 5: the duration tolerance of a file in the matched album release whose name carries the requested track number and title is at least this percent of the track's length. 0 turns it off. */
+  exactMatchTolPct?: number;
   /** false: no usenet_check is started beside a Usenet listing. Default on. */
   checkBesideListing?: boolean;
   /** "on": the host's album-open call (prewarm route) resolves the album in the background. Default "off". */
