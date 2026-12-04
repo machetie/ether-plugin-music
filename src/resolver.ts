@@ -356,6 +356,9 @@ function unscoredKey(albumId: string): string {
 function servedKey(itemId: string): string {
   return `${KV_KEYS.served}${itemId}`;
 }
+function refusedFallbackKey(albumId: string): string {
+  return `${KV_KEYS.refusedFallback}${albumId}`;
+}
 function rejectedKey(itemId: string): string {
   return `${KV_KEYS.trackRejected}${itemId}`;
 }
@@ -1126,6 +1129,49 @@ export function isOtherTitleForSelfTitledAlbum(
   return years.length > 0 && albumYear > 0 && !yearNamed && !/remaster|reissue|anniversary/i.test(named);
 }
 
+/** Words after a small number that make it a bit depth, a rate, a disc or track count, an age: not a sequel number. */
+const SEQUEL_NOT_NUMBER_NEXT = new Set([
+  "bit", "bits", "khz", "hz", "cd", "cds", "cdm", "cdr", "lp", "lps", "disc", "discs", "dvd", "tracks", "track",
+  "years", "year", "anniversary", "1",
+]);
+const SEQUEL_ROMAN: Record<string, number> = { i: 1, ii: 2, iii: 3, iv: 4, v: 5, vi: 6, vii: 7, viii: 8, ix: 9, x: 10 };
+
+/** The number a token names (digits 2-20 without a leading zero, or a roman numeral), else 0. */
+function sequelNumberOf(token: string): number {
+  if (/^(?:[2-9]|1\d|20)$/.test(token)) return Number(token);
+  // One letter ("V", "X") is too often something else after a title.
+  return token.length >= 2 ? SEQUEL_ROMAN[token] || 0 : 0;
+}
+
+/**
+ * A release name whose album title is followed directly by a small number ("NEU!.2", "Led
+ * Zeppelin II") names the album's sequel, another album, unless the requested album carries that
+ * number itself ("Led Zeppelin II" wants "II", not "IV"). Not a sequel number: a year, a bit depth
+ * or rate ("16BIT", "24 bit", "44 kHz"), a disc or track count, a zero-padded track number ("01") or "5.1".
+ */
+export function namesSequelOfAlbum(normRel: string, normAlbum: string, rawRel = ""): boolean {
+  if (!normAlbum) return false;
+  // A post named after a file ("Discovery - 12 - Veridis Quo.flac"): the number is a track number.
+  if (/\.(?:flac|mp3|m4a|wav|ogg|opus|ape|wv|aac|wma|aiff?)\b/i.test(rawRel)) return false;
+  let album = normAlbum.split(/\s+/);
+  const lastWord = album[album.length - 1];
+  const own = album.length > 1 ? (/^\d+$/.test(lastWord) ? Number(lastWord) : SEQUEL_ROMAN[lastWord] || 0) : 0;
+  if (own > 0) album = album.slice(0, -1);
+  else if (/^\d+$/.test(lastWord) || SEQUEL_ROMAN[lastWord]) return false;
+  const rel = normRel.split(/\s+/);
+  for (let i = 0; i + album.length < rel.length; i++) {
+    if (!album.every((w, k) => rel[i + k] === w)) continue;
+    const n = sequelNumberOf(rel[i + album.length]);
+    if (n === 0 || n === own) continue;
+    const after = rel[i + album.length + 1] || "";
+    if (SEQUEL_NOT_NUMBER_NEXT.has(after)) continue;
+    // "[2/14]", "16-44.1": another number follows (a year does not count: "NEU! 2 (1973)").
+    if (/^\d+$/.test(after) && !/^(?:19|20)\d\d$/.test(after)) continue;
+    return true;
+  }
+  return false;
+}
+
 /**
  * Whether the audio members listed inside a release's archives show it is not this album, so a
  * track picked from it by name would be the wrong file or ambiguous: a title the album has once
@@ -1235,6 +1281,10 @@ export function preScoreAlbumCandidate(
 
   if (isOtherTitleForSelfTitledAlbum(relTitle, normRel, normArtist, normAlbum, album.year)) {
     return { accepted: false, score: 0.2, reasons: ["self-titled album: release names another title"] };
+  }
+
+  if (namesSequelOfAlbum(normRel, normAlbum, relTitle)) {
+    return { accepted: false, score: 0.2, reasons: ["release names the album's sequel (a number after the title)"] };
   }
 
   // Artist match check (all significant artist tokens or strong similarity)
@@ -3336,6 +3386,16 @@ export class AlbumResolver {
       if (cached.negative) {
         return this.missOnAlbum(item, excluded, albumId, this.negativeResponseTtlSec(cached), false);
       }
+      // An archive fallback the host refused is a guess that failed: it leaves the record (see dropRefusedFallbacks).
+      const dropped = this.dropRefusedFallbacks(item, albumId, cached, excluded, hostRefused);
+      if (dropped) {
+        if (dropped.releases.length === 0) {
+          // The host's re-ask (host_refused) is answered as exclude-fast does: nothing listed or checked in the call, the search started.
+          if (hostRefused.size > 0) return this.excludeFastAnswer(item, excluded, albumId);
+          return this.missOnAlbum(item, excluded, albumId, INCOMPLETE_EMPTY_TTL_SEC, true);
+        }
+        cached = dropped;
+      }
       const sources = this.buildTrackSources(item, cached.releases, excluded, cached.usenetExtra);
       if (sources.length > 0) {
         // The host asks again with no exclusion when it refused every source it was given (it
@@ -3490,6 +3550,53 @@ export class AlbumResolver {
       );
     }
     return this.offerSources(item, sources, fresh.releases, this.repeatOf(item, excluded), albumId, excluded);
+  }
+
+  /** The refs of the archive fallbacks the host refused for this album (24 h). */
+  private refusedFallbackRefs(albumId: string): Set<string> {
+    const rec = this.cache.get<{ refs?: unknown }>(refusedFallbackKey(albumId));
+    return new Set(rec && Array.isArray(rec.refs) ? rec.refs.filter((x): x is string => typeof x === "string") : []);
+  }
+
+  /**
+   * An archive fallback (the host picks the file out of volumes with no member listing) is a guess, not a verified
+   * match. When the host refused it (its id is in client.exclude or client.host_refused) it leaves the album's record, its stage and the usenetExtra, and its
+   * ref is remembered so a search for the album does not take it back. A verified release is never dropped: its refusal
+   * may be transient, and answering it alone is deliberate. Returns the changed record (releases may be empty: the caller
+   * answers briefly and writes no negative), or null when nothing was dropped.
+   */
+  private dropRefusedFallbacks(item: KindItem, albumId: string, cached: CachedAlbumResolution, excluded: Set<string>, hostRefused: Set<string>): CachedAlbumResolution | null {
+    const guesses = [...cached.releases, ...(cached.usenetExtra ? [cached.usenetExtra] : [])].filter((r) => r.isArchiveFallback);
+    if (guesses.length === 0) return null;
+    const refused = new Set([...excluded, ...hostRefused]);
+    if (refused.size === 0) return null;
+    const gone = guesses.filter((r) => isReleaseExcluded(refused, r.releaseId, r.candidate, r === cached.usenetExtra ? cached.releases.length : cached.releases.indexOf(r)));
+    if (gone.length === 0) return null;
+    const goneIds = new Set(gone.map((r) => r.releaseId));
+    const keep = (r: VerifiedAlbumRelease) => !goneIds.has(r.releaseId);
+    const refs = [...this.refusedFallbackRefs(albumId), ...gone.map((r) => r.releaseId)].slice(-MAX_REJECTED_PER_TRACK * 2);
+    this.cache.set(refusedFallbackKey(albumId), { refs }, REJECTED_TTL_MS);
+    const releases = cached.releases.filter(keep);
+    const usenetExtra = cached.usenetExtra && keep(cached.usenetExtra) ? cached.usenetExtra : undefined;
+    const stage = this.cache.get<ResolveStage>(this.stageKeyOf(albumId));
+    if (stage) {
+      this.cache.set(
+        this.stageKeyOf(albumId),
+        { ...stage, archiveFallbacks: (stage.archiveFallbacks || []).filter(keep), earlierReleases: stage.earlierReleases?.filter(keep) },
+        STAGE_CACHE_TTL_MS
+      );
+    }
+    this.env.log("debug", `resolve: ${item.id} the host refused an archive fallback guess (${gone.map((r) => String(r.candidate?.title || r.releaseId).slice(0, 50)).join(", ")}); dropped from the album record (${releases.length} releases left)`);
+    if (releases.length === 0) {
+      // No verdict: nothing is written, a later press searches again (without the refused guess).
+      this.cache.delete(albumCacheKey(albumId));
+      this.cache.delete(this.stageKeyOf(albumId));
+      this.cache.delete(this.stageKeyOf(albumId) + "~accepted");
+      return { ...cached, releases: [], usenetExtra: undefined };
+    }
+    const next: CachedAlbumResolution = { ...cached, releases, usenetExtra };
+    this.cache.set(albumCacheKey(albumId), next, Math.max(60_000, cached.expiresAt - this.env.now()));
+    return next;
   }
 
   /**
@@ -5171,7 +5278,8 @@ export class AlbumResolver {
       this.cache.delete(this.stageKeyOf(albumId));
       return this.inconclusive(albumId);
     }
-    if (finalReleases.length === 0 && (stage.searchIncomplete || stage.hadUnscored)) {
+    if (finalReleases.length === 0 && (stage.searchIncomplete || stage.hadUnscored || this.refusedFallbackRefs(albumId).size > 0)) {
+      // (A refused archive fallback left out of the search is no "nothing exists" either: see dropRefusedFallbacks.)
       // Nothing playable among what the indexers had answered so far: no verdict yet.
       this.cache.delete(this.stageKeyOf(albumId));
       return this.inconclusive(albumId);
@@ -6196,13 +6304,18 @@ export class AlbumResolver {
     // expanded audio listing (e.g. uninspected archive or partial multi-volume RAR peek).
     // A partial listing can still show the release is something else (a single packed twice,
     // another album): a track picked from it by name would be wrong or ambiguous.
-    const expandedContradictsAlbum = archiveMembersContradictAlbum(album, expandedAudioFiles);
+    // What the listing shows of the audio: archive members and files beside the archives. A release whose visible
+    // audio names no track of the album is another album, not one that hides its audio in volumes.
+    const visibleAudioFiles = expandReleaseFiles(files).filter((f) => Boolean(audioFormatOfPath(f.path)));
+    const expandedContradictsAlbum = archiveMembersContradictAlbum(album, visibleAudioFiles);
     if (expandedContradictsAlbum && isUsenet && archiveFiles.length > 0 && !expandedCompleteListing) {
       this.env.log(
         "debug",
         `resolve-album: reject ${album.id} [usenet] "${(cand.title || "").slice(0, 60)}" files=${files.length} reason=archive members are not this album`
       );
     }
+    // A guess the host refused is not taken again (a search that finds nothing else is no verdict: see finalizeAlbumResolution).
+    const guessRefused = isUsenet && archiveFiles.length > 0 && this.refusedFallbackRefs(album.id).has(candidateRefOf(cand));
     if (
       !verified.some((v) => !stage.wantedId || v.tracks[stage.wantedId]) &&
       !expandedCompleteListing &&
@@ -6211,7 +6324,8 @@ export class AlbumResolver {
       isUsenet &&
       archiveFiles.length > 0 &&
       !volumeLast &&
-      preScore >= 60
+      preScore >= 60 &&
+      !guessRefused
     ) {
       const qual = classifyReleaseQuality(cand.title || "", undefined, this.settings.qualityPreference);
       if (qual.points >= 0) {

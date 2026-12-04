@@ -23,6 +23,8 @@ export const KV_KEYS = {
   freshSearch: "fresh_search_v1:",
   /** Copies of a track the host came back from with nothing else to play (24 h): offered last. */
   trackRejected: "trk_rej_v1:",
+  /** Archive-fallback releases the host refused for an album (24 h): a search for the album does not take them back. */
+  refusedFallback: "fb_refused_v1:",
   unscored: "unscored_v1:",
   concertRelease: "concert_rel_v3:",
   concertStage: "concert_stage_v3:",

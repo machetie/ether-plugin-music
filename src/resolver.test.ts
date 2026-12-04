@@ -7699,3 +7699,128 @@ test("cache-only detail and incomplete search results never delay another track'
     assert.equal(albumQueries(), albumQueriesBefore);
   }
 });
+
+// ---- 0.3.3-local.53: a release of another album must not be served through the archive fallback ----
+
+test("sequel number: a release name that numbers the album ('NEU!.2', 'Led Zeppelin II') names another album", () => {
+  const neu = { artistName: "Neu!", title: "NEU!", year: 1972, releaseType: "album" as const, durationSec: 2400 };
+  const accepted = (album: typeof neu, title: string) =>
+    preScoreAlbumCandidate({ title, nzbUrl: "https://x.test/1", indexer: "x" }, album, "flac_preferred").accepted;
+  assert.equal(accepted(neu, "Neu!-NEU!.2-16BIT-44-KHZ-WEB-FLAC-2008-WALKMAN"), false, "the live release: another album of the band");
+  assert.equal(accepted(neu, "Neu! - NEU! 2 (1973) [FLAC]"), false);
+  assert.equal(accepted(neu, "Neu! - NEU! (1972) [FLAC]"), true, "the album itself");
+  // Today's behaviour kept: a self-titled album's dated reissue passes (the year rule is skipped when the name repeats the album's).
+  assert.equal(accepted(neu, "Neu!-NEU!-16BIT-WEB-FLAC-2001-WALKMAN"), true);
+  // The requested album carries the number itself.
+  assert.equal(accepted({ ...neu, title: "NEU! 2", year: 1973 }, "Neu! - NEU! 2 (1973) [FLAC]"), true);
+  // A normal album: the sequel is another title; the numbered one is wanted by its own request.
+  const zep = { artistName: "Led Zeppelin", title: "Led Zeppelin", year: 1969, releaseType: "album" as const, durationSec: 2400 };
+  assert.equal(accepted(zep, "Led Zeppelin - Led Zeppelin II (1969) [FLAC]"), false);
+  assert.equal(accepted(zep, "Led Zeppelin - Led Zeppelin (1969) [FLAC]"), true);
+  assert.equal(accepted({ ...zep, title: "Led Zeppelin II" }, "Led Zeppelin - Led Zeppelin II (1969) [FLAC]"), true);
+  assert.equal(accepted({ ...zep, title: "Led Zeppelin II" }, "Led Zeppelin - Led Zeppelin IV (1971) [FLAC]"), false);
+  const dp = { artistName: "Daft Punk", title: "Discovery", year: 2001, releaseType: "album" as const, durationSec: 3600 };
+  assert.equal(accepted(dp, "Daft Punk - Discovery 2 (2005) [FLAC]"), false);
+  // Not sequel numbers: years, bit depths, sample rates, disc markers, track counts, a zero-padded track number.
+  for (const same of [
+    "Daft Punk - Discovery (2001) [FLAC 24BIT 96kHz]",
+    "Daft Punk - Discovery 24BIT 96kHz FLAC",
+    "Daft Punk - Discovery 16 bit 44 1 kHz FLAC",
+    "Daft.Punk-Discovery-16BIT-44-KHZ-WEB-FLAC-2001-WALKMAN",
+    "Daft Punk - Discovery (2001) CD2 FLAC",
+    "Daft Punk - Discovery 2CD FLAC",
+    "Daft Punk - Discovery 2 CD FLAC",
+    "Daft Punk - Discovery 14 tracks FLAC",
+    "Daft Punk - Discovery 2001 FLAC",
+    "Daft Punk - Discovery 01 One More Time.flac",
+    "Daft Punk - Discovery [2/14] - \"02-aerodynamic.flac\" yEnc",
+    "Daft Punk - Discovery (16-44.1) FLAC",
+    "Daft Punk - Discovery - 12 - Veridis Quo.flac",
+    "Daft Punk - Discovery X",
+    "Daft Punk - Discovery V FLAC",
+  ]) {
+    assert.equal(accepted(dp, same), true, `${same} is not a sequel`);
+  }
+});
+
+test("archive fallback: top-level audio files that name no track of the album are a contradiction, not a hidden archive", () => {
+  const album = sampleDiscoveryAlbum();
+  // The live Neu! case: 11 visible audio files (another album's), one archive file beside them.
+  const other = Array.from({ length: 11 }, (_, i) => ({ index: i, path: `${pad2(i + 1)}-Another Band-Some Other Song ${i + 1}.flac`, size: 30_000_000 }));
+  const cand: SourceCandidate = { title: "Daft Punk - Discovery (2001) [FLAC]", nzbUrl: "https://althub.test/api?t=get&id=11", indexer: "altHUB", size: 400_000_000 };
+  let checks = 0;
+  const resolver = resolverFor(album, (q) => {
+    if (q.kind === "indexer_search") return { candidates: [cand] };
+    if (q.kind === "release_files") {
+      return { candidates: [{ ...q.candidate!, files: [...other, { index: 11, path: "extras.part01.rar", size: 20_000_000 }, { index: 12, path: "dp.nfo", size: 2000 }] }] };
+    }
+    if (q.kind === "usenet_check") {
+      checks++;
+      return { candidates: [{ nzbUrl: q.nzbUrl, usenetCheck: { available: true, checked: 4, missing: 0 } }] };
+    }
+    return { candidates: [] };
+  });
+  let res = resolver.resolve({ item: trackItemFor(album, 0) });
+  for (let i = 0; i < 6 && res.pending; i++) res = resolver.resolve({ item: trackItemFor(album, 0) });
+  assert.equal(res.sources.length, 0, "a release whose visible audio is another album is not a fallback");
+  assert.equal(checks, 0, "no Usenet check is spent on it");
+});
+
+/** A track whose only copy is an archive fallback (volumes without a member listing: the host picks the file). */
+function refusedFallbackHarness() {
+  const album = albumOf("al-9701", "Test Band", "Greatest Hits", 2003, trackTitles("Hit Song", 4), {}, 264);
+  const item = trackItemFor(album, 0);
+  const cand: SourceCandidate = { title: "Test Band - Greatest Hits (2003) [FLAC]", indexer: "NZBgeek", nzbUrl: "https://nzb.test/fb", size: 150_000_000 };
+  const h = harness(album, (q) => {
+    if (q.kind === "indexer_search") return { candidates: [cand] };
+    if (q.kind === "release_files") return { candidates: [{ ...q.candidate!, files: filesOf(["tb-gh.part01.rar", "tb-gh.part02.rar"], 75_000_000) }] };
+    if (q.kind === "usenet_check") return usenetOk(q.candidate as SourceCandidate);
+    return { candidates: [] };
+  });
+  const fbId = "nzb:https://nzb.test/fb";
+  const press = (client?: KindResolveRequest["client"]) => {
+    const req = (): KindResolveRequest => ({ item, ...(client ? { client } : {}) });
+    let r = h.resolver.resolve(req());
+    for (let i = 0; i < 14 && r.pending; i++) r = h.resolver.resolve(req());
+    return r;
+  };
+  const record = () => h.cache.get<{ releases: Array<{ releaseId: string; isArchiveFallback?: boolean }>; negative?: boolean; expiresAt: number }>(albumCacheKey(album.id));
+  return { album, item, h, fbId, press, record };
+}
+
+test("refused archive fallback: dropped from the album record, never answered alone again, no long-lived negative; a 3 s re-ask lists and checks nothing", () => {
+  for (const deadline of ["12s", "3s"]) {
+    const { h, fbId, press, record } = refusedFallbackHarness();
+    const first = press();
+    assert.deepEqual(first.sources.map((s) => s.id), [fbId], `${deadline}: the fallback is the only copy\n${h.logs.join("\n")}`);
+    assert.equal(record()?.releases.find((r) => r.releaseId === fbId)?.isArchiveFallback, true);
+    h.env.runtime = { limits: () => ({ deadline }) } as never;
+    advance(h, 45_000);
+    const callsBefore = h.calls.length;
+    const second = press({ exclude: [fbId], host_refused: [fbId] });
+    assert.ok(!second.sources.some((s) => s.id === fbId), `${deadline}: not answered alone again\n${h.logs.join("\n")}`);
+    if (deadline === "3s") {
+      assert.equal(second.pending, undefined, "never pending");
+      assert.ok(!h.calls.slice(callsBefore).some((q) => q.kind === "release_files" || q.kind === "usenet_check"), "no listing or check in the call");
+    }
+    const rec = record();
+    assert.ok(!rec || !rec.releases.some((r) => r.releaseId === fbId), `${deadline}: the fallback is gone from the album record`);
+    assert.ok(!rec?.negative || rec.expiresAt - h.env.now() <= 60_000, `${deadline}: no long-lived negative`);
+    assert.ok((second.ttlSec ?? 0) <= 60, `${deadline}: a short answer (${second.ttlSec})`);
+    // The next presses, with nothing excluded (the host's later asks): the search runs again, finds the same release and does not take it back.
+    for (const gap of [30_000, 120_000]) {
+      advance(h, gap);
+      const later = press();
+      assert.ok(!later.sources.some((s) => s.id === fbId), `${deadline}: still not served after ${gap} ms\n${h.logs.join("\n")}`);
+      const r = record();
+      assert.ok(!r?.negative || r.expiresAt - h.env.now() <= 60_000, `${deadline}: no long-lived negative after ${gap} ms`);
+    }
+  }
+});
+
+test("refused verified release keeps today's behaviour: answered alone again", () => {
+  const { item, h, ghId } = rejectedCopyHarness(false);
+  h.play(item);
+  advance(h, 10_000);
+  assert.deepEqual(h.play(item).sources.map((s) => s.id), [ghId]);
+});
