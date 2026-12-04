@@ -4054,7 +4054,7 @@ export class AlbumResolver {
   /**
    * client.host_refused only ever names sources the host refused with ErrPluginAnswer (the content contradicts the answer), so
    * they are remembered per track for 24 h whatever kind of match they were: the ids as sent, the plugin's own ids of the
-   * sources they name in the album's record,. buildTrackSources then leaves them out.
+   * sources they name in the album's record. buildTrackSources then leaves them out.
    */
   private noteHostRefused(item: KindItem, hostRefused: Set<string>, cached: CachedAlbumResolution | null): void {
     const known = this.hostRefusedIds(item);
