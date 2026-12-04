@@ -315,3 +315,124 @@ test("beside-check: checkBesideListing=false starts no check before the listing 
   const kinds = h.calls.map((c) => c.kind).filter((k) => k === "release_files" || k === "usenet_check");
   assert.deepEqual(kinds, ["release_files", "usenet_check"]);
 });
+
+// ---- A2: the first album search waits for the first usenet answer ----
+
+function timedPlay(opts: { arriveMs: number; indexersMs?: number; settings?: Record<string, unknown> }) {
+  const kv = new Map<string, string>();
+  const calls: Array<SourceQuery & { at: number }> = [];
+  const logs: string[] = [];
+  let clock = T0;
+  const albumQ = /^Some Band Some Album$/;
+  const env: HostEnv = {
+    now: () => clock,
+    log: (...a: unknown[]) => { logs.push(a.map(String).join(" ")); },
+    kv: {
+      get: (k) => kv.get(k) ?? null,
+      put: (k, v) => { kv.set(k, v); },
+      delete: (k) => { kv.delete(k); },
+      list: (p = "") => Array.from(kv.keys()).filter((k) => k.startsWith(p)),
+    },
+    http: { fetch: () => ({ status: 404, headers: {}, body: "" }) },
+    settings: { get: () => opts.settings || {} },
+    runtime: { limits: () => ({ deadline: "12s" }) },
+    sources: {
+      resolve: (q: SourceQuery) => {
+        calls.push({ ...q, at: clock - T0 });
+        if (q.kind === "indexers") {
+          clock += opts.indexersMs || 0;
+          return { candidates: [], indexers: [{ indexerId: "nzb1", indexer: "NZBgeek", kind: "newznab" }] } as never;
+        }
+        if (q.kind === "indexer_search") {
+          const wait = q.timeoutMs ?? 0;
+          if (!albumQ.test(String(q.query))) {
+            clock += Math.min(wait, 5);
+            return { candidates: [], indexers: [{ indexerId: "nzb1", status: "pending" }] } as never;
+          }
+          if (opts.arriveMs <= wait) {
+            clock += opts.arriveMs;
+            return { candidates: [cand("Some.Band-Some.Album-2020-FLAC-A", "a")], indexers: [{ indexerId: "nzb1", status: "answered" }] } as never;
+          }
+          clock += wait;
+          return { candidates: [], indexers: [{ indexerId: "nzb1", status: "pending" }] } as never;
+        }
+        if (q.kind === "release_files") {
+          clock += 300;
+          return { candidates: [{ ...(q.candidate as object), files: GOOD }] } as never;
+        }
+        return { candidates: [] } as never;
+      },
+    },
+  } as unknown as HostEnv;
+  const cache = new KVCache(env);
+  const settings = { ...readSettings(env), enrichMusicBrainz: false };
+  const resolver = new AlbumResolver(env, cache, new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings as never), settings as never);
+  const album = albumOf("al-9");
+  cache.set("album_v2:al-9", album, 100 * DAY);
+  const item = itemOf(album);
+  const albumSearch = () => calls.find((c) => c.kind === "indexer_search" && albumQ.test(String(c.query)));
+  const otherSearches = () => calls.filter((c) => c.kind === "indexer_search" && !albumQ.test(String(c.query)) && (c.timeoutMs ?? 0) > 1);
+  return { resolver, item, calls, logs, albumSearch, otherSearches, now: () => clock - T0 };
+}
+
+test("firstSearchWaitMs: default 3000, clamped to 900..4000", () => {
+  const read = (v: unknown) => readSettings({ settings: { get: () => (v === undefined ? {} : { firstSearchWaitMs: v }) } } as unknown as HostEnv).firstSearchWaitMs;
+  assert.equal(read(undefined), 3000);
+  assert.equal(read(900), 900);
+  assert.equal(read(100), 900);
+  assert.equal(read(9000), 4000);
+  assert.equal(read("2500"), 2500);
+  assert.equal(read(""), 3000);
+});
+
+test("first album search answers at 1.4 s: the first candidate is listed in the same call, no recording query is sent", () => {
+  const h = timedPlay({ arriveMs: 1400 });
+  const res = h.resolver.resolve({ item: h.item });
+  assert.equal(h.albumSearch()?.timeoutMs, 3000);
+  assert.equal(h.albumSearch()?.firstResults, true);
+  assert.ok(h.calls.some((c) => c.kind === "release_files"), `no listing: ${h.logs.join("\n")}`);
+  assert.deepEqual(h.otherSearches(), []);
+  assert.ok(res.sources.length > 0 || res.pending, JSON.stringify(res).slice(0, 200));
+  assert.ok(h.logs.some((l) => /album search first answer after 1400ms results=1 waited=3000ms/.test(l)), h.logs.join("\n"));
+});
+
+test("no answer by 3 s: the wait ends there and the call goes on as before (song queries, pending)", () => {
+  const h = timedPlay({ arriveMs: 60_000 });
+  const res = h.resolver.resolve({ item: h.item });
+  assert.equal(h.albumSearch()?.timeoutMs, 3000);
+  assert.ok(h.logs.some((l) => /album search first answer after 3000ms results=0 waited=3000ms/.test(l)), h.logs.join("\n"));
+  assert.equal(res.pending, true);
+  assert.ok(!h.calls.some((c) => c.kind === "release_files"));
+  // The 3 s wait used the call's soft budget (2.5 s): the song queries and the recording stage start on the next call,
+  // where today's path (900 ms wait) starts them in its own first call.
+  assert.equal(h.otherSearches().length, 0);
+});
+
+test("firstSearchWaitMs=900: today's path exactly (900 ms wait, no wait log, results at 1.4 s are missed)", () => {
+  const h = timedPlay({ arriveMs: 1400, settings: { firstSearchWaitMs: 900 } });
+  const res = h.resolver.resolve({ item: h.item });
+  assert.equal(h.albumSearch()?.timeoutMs, 900);
+  assert.ok(!h.logs.some((l) => l.includes("album search first answer")));
+  assert.equal(res.pending, true);
+  assert.ok(!h.calls.some((c) => c.kind === "release_files"));
+});
+
+test("a slow first step shrinks the wait so a listing can still start, never below 900", () => {
+  const a = timedPlay({ arriveMs: 60_000, indexersMs: 1500 });
+  a.resolver.resolve({ item: a.item });
+  const t = a.albumSearch()!;
+  assert.equal(t.timeoutMs, 4000 - t.at - 500, `search sent at ${t.at}`);
+  assert.ok((t.timeoutMs ?? 0) < 3000 && (t.timeoutMs ?? 0) >= 900);
+  const b = timedPlay({ arriveMs: 60_000, indexersMs: 2900 });
+  b.resolver.resolve({ item: b.item });
+  assert.equal(b.albumSearch()?.timeoutMs, 900);
+});
+
+test("a later call of the play keeps the short read (the long wait is for the first call only)", () => {
+  const h = timedPlay({ arriveMs: 60_000 });
+  h.resolver.resolve({ item: h.item });
+  const before = h.calls.length;
+  h.resolver.resolve({ item: h.item });
+  const later = h.calls.slice(before).filter((c) => c.kind === "indexer_search" && (c.timeoutMs ?? 0) > 1);
+  for (const c of later) assert.ok((c.timeoutMs ?? 0) <= 900, JSON.stringify(c));
+});

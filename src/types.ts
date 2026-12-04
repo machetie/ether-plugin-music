@@ -323,6 +323,8 @@ export interface PluginSettings {
   resolverParallelListings?: number;
   /** false: posts named like a single file (.par2, .sfv, ...) are not ranked last, and releases found unplayable are not remembered. Default on. */
   skipNonAlbumPosts?: boolean;
+  /** 900 to 4000, default 3000: how long a play's first album search waits for the first Usenet answer (ms). 900 is the earlier behaviour. */
+  firstSearchWaitMs?: number;
   /** false: after the host refuses a copy and no other copy is listed, the answer is empty (the album's next ranked candidate is not listed). Default on. */
   listNextAfterRefusal?: boolean;
   /** 0 to 10, default 5: the duration tolerance of a file in the matched album release whose name carries the requested track number and title is at least this percent of the track's length. 0 turns it off. */

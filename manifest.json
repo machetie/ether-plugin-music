@@ -188,6 +188,14 @@
           "maximum": 10,
           "default": 5
         },
+        "firstSearchWaitMs": {
+          "type": "integer",
+          "title": "First album search wait (ms)",
+          "description": "How long a play's first album search waits for the first Usenet answer before the plugin moves on to song queries and other releases. The wait ends as soon as one indexer has results. 900 is the earlier behaviour. The wait is cut short when the call has less than that to spare.",
+          "minimum": 900,
+          "maximum": 4000,
+          "default": 3000
+        },
         "listNextAfterRefusal": {
           "type": "boolean",
           "title": "After a refusal, list the album's next candidate",

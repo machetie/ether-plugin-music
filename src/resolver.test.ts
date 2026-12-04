@@ -7123,7 +7123,8 @@ coldTest("holds PL2b plays 2/4/8/10: the accepting call is stopped by the operat
   // Album search (blocking), the song query's read (blocking) and the song copy's listing are the call's three operations
   // (budget 9000/2: 3 in all). The listing is short, so the time test would allow the check; only the count stops it.
   const run = (settings: Record<string, unknown>) => {
-    const x = realOrderHost(settings, { songMs: 500, albumAfterMs: 60_000, songAfterMs: 100 });
+    // Pinned to the earlier 900 ms first search: the album never answers here and the test counts operations.
+    const x = realOrderHost({ firstSearchWaitMs: 900, ...settings }, { songMs: 500, albumAfterMs: 60_000, songAfterMs: 100 });
     return { x, r: x.h.play() };
   };
   const strict = run({});

@@ -56,6 +56,7 @@ function setup(handler: Handler, clock?: { t: number }) {
     qualityPreference: "flac_preferred" as const, newznabCategories: "3000,3010,3040",
     videoQualityPreference: "uhd_preferred" as const, concertNewznabCategories: "2000", curatedSize: "standard" as const,
     enrichMusicBrainz: false,
+    firstSearchWaitMs: 900, // pinned to the earlier first-search wait (see firstpress.test.ts for the new default)
   };
   const resolver = new AlbumResolver(env, cache, new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings as never), settings as never);
   return { resolver, calls, item: itemOf(album), kv, logs };

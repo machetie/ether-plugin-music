@@ -167,6 +167,9 @@ export function shortDeadlineBudgetFor(deadlineMs: number): { hardMs: number; to
 }
 /** The first album search of a play waits this long at most: Usenet indexers answer in under 1 s, the rest is read again later. */
 const FAST_SEARCH_WAIT_MS = 900;
+/** A play's first call may not start a Usenet wait that ends later than this much into the call (a listing must still be able to start: canStart allows one up to 4000 ms in) minus FIRST_WAIT_LISTING_ROOM_MS. */
+const FIRST_WAIT_CALL_LIMIT_MS = 4000;
+const FIRST_WAIT_LISTING_ROOM_MS = 500;
 /**
  * Until the album stage has a verdict (its search complete and every candidate that passed ranking
  * probed), the song's own search and its other releases may not answer a play, unless the album stage
@@ -2943,6 +2946,8 @@ export class AlbumResolver {
   private longOps = 0;
   /** A metadata or MusicBrainz fetch (3.5-4 s real) has started in this call: nothing blocking starts after it. */
   private heavyStarted = false;
+  /** Until this time (ms clock) the album's first search is only late: 0 results, Usenet indexers still running, inside the firstSearchWaitMs wait. Set in a play's first call. */
+  private albumSearchLateUntil = 0;
   /** This call's limits (see callBudgetFor), set where callAt is. */
   private budget = { hardMs: CALL_HARD_BUDGET_MS, total: MAX_BLOCKING_OPS_PER_CALL, long: MAX_LONG_OPS_PER_CALL, cutoffMs: LONG_OP_CUTOFF_MS };
   private probeWorstMs = 5000;
@@ -3300,6 +3305,7 @@ export class AlbumResolver {
     this.blockingMs = 0;
     this.callStats = { sN: 0, sMs: 0, pN: 0, pMs: 0, fMs: 0, cb: 0 };
     this.heavyStarted = false;
+    this.albumSearchLateUntil = 0;
     this.playUnpersisted = false;
     this.holdSources = false;
     this.playDirty = false;
@@ -4022,6 +4028,12 @@ export class AlbumResolver {
    * listed like any release and added to the album's record. The answer is pending while any of it
    * runs; "nothing" only when every query is tried and the other releases are done.
    */
+  /** How long a play's first album search may wait for its first answer: the firstSearchWaitMs setting, never past the point a listing can still start in this call, never under FAST_SEARCH_WAIT_MS. */
+  private firstSearchWaitMs(): number {
+    const set = this.settings.firstSearchWaitMs ?? 3000;
+    return Math.max(FAST_SEARCH_WAIT_MS, Math.min(set, FIRST_WAIT_CALL_LIMIT_MS - (this.env.now() - this.callAt) - FIRST_WAIT_LISTING_ROOM_MS));
+  }
+
   private missOnAlbum(item: KindItem, excluded: Set<string>, albumId: string, emptyTtlSec: number, noMemory: boolean, ranSearchThisCall = false): KindResolveResponse {
     const pending = (retryInMs = PENDING_RETRY_MS): KindResolveResponse => ({ pending: true, retryInMs, sources: [] });
     // Measured from the start of the whole call (the album search before this may have used most of it).
@@ -4109,7 +4121,9 @@ export class AlbumResolver {
         }
         return recResult;
       };
-      if (!this.play?.recEmptyTtlSec && this.env.now() - (this.play?.first ?? this.callAt) >= RECORDING_START_AFTER_MS && budgetLeft() && !this.play?.recStarted) {
+      // The album's first search is only late (see albumSearchLateUntil): the recording stage waits for its answer.
+      const searchLate = this.env.now() < this.albumSearchLateUntil;
+      if (!searchLate && !this.play?.recEmptyTtlSec && this.env.now() - (this.play?.first ?? this.callAt) >= RECORDING_START_AFTER_MS && budgetLeft() && !this.play?.recStarted) {
         this.mutatePlay((p) => { p.recStarted = true; });
         const rec = runRecording();
         if (rec.sources.length > 0) return rec;
@@ -4157,7 +4171,7 @@ export class AlbumResolver {
       const ended = this.play?.recEmptyTtlSec;
       if (ended !== undefined) return waiting ? pending() : { sources: [], ttlSec: ended };
       const playAge = this.env.now() - (this.play?.first ?? this.env.now());
-      if (songsOver || (playAge >= RECORDING_START_AFTER_MS && budgetLeft())) {
+      if (!searchLate && (songsOver || (playAge >= RECORDING_START_AFTER_MS && budgetLeft()))) {
         const rec = runRecording();
         if (rec.sources.length > 0 || rec.pending) return rec;
         if (!waiting && !(useHold && !this.songMayAnswer())) {
@@ -4762,6 +4776,8 @@ export class AlbumResolver {
     capped?: boolean;
     /** The host refused the search (an unattended one) and nothing came back: no answer at all, nothing was kept. */
     refused?: boolean;
+    /** Nothing came back and Usenet (Newznab/Torznab) indexers were still running. */
+    usenetPending?: boolean;
   } {
     // Sources that cannot answer a category search are left out on every route (see skipIndexersFor).
     const skipIndexers = this.skipIndexersFor(category);
@@ -4917,7 +4933,13 @@ export class AlbumResolver {
         // Indexers still running (or cut off) and nothing yet: not an answer. Keep it marked in
         // flight so concurrent tracks wait, and ask again after a short while.
         this.cache.set<SearchQueryMemo>(memoKey, { status: "inflight", at: this.env.now(), since, rawCount: 0 }, SEARCH_DEDUP_WINDOW_MS);
-        return { candidates: [], rawCount: 0, fromCache: false, errored: false, deferredInFlight: false, elapsedMs, incomplete: true, ageMs };
+        const kinds = this.cache.get<Array<{ indexerId: string; kind: string }>>(INDEXER_LISTING_KEY);
+        const usenetPending = ((res as { indexers?: Array<{ indexerId?: string; status?: string }> } | null)?.indexers || []).some((x) => {
+          if (x.status !== "pending") return false;
+          const k = Array.isArray(kinds) ? kinds.find((y) => y.indexerId === x.indexerId)?.kind : "";
+          return !k || k === "newznab" || k === "torznab";
+        });
+        return { candidates: [], rawCount: 0, fromCache: false, errored: false, deferredInFlight: false, elapsedMs, incomplete: true, ageMs, ...(usenetPending ? { usenetPending } : {}) };
       }
       const rankAt = this.env.now();
       const ordered = prioritize ? prioritize(list) : list;
@@ -5765,8 +5787,9 @@ export class AlbumResolver {
       }
       // A play: no search waits more than FAST_SEARCH_WAIT_MS (Usenet answers in under 1 s; the slow
       // sources are read again on the next calls, from the running search). Not a play: as before.
+      const firstWait = this.fast && qi === 0 && !trackQuery && this.sendMode !== "short" && this.play?.first === this.callAt ? this.firstSearchWaitMs() : 0;
       const timeoutMs = this.fast
-        ? FAST_SEARCH_WAIT_MS
+        ? Math.max(FAST_SEARCH_WAIT_MS, firstWait)
         : interactive
         ? (qi === 0 ? 2500 : Math.max(800, Math.min(1500, 2400 - elapsed)))
         : 5000;
@@ -5794,6 +5817,13 @@ export class AlbumResolver {
       }
       lastAgeMs = res.ageMs;
       totalRawFromIndexer += res.rawCount;
+      if (firstWait > FAST_SEARCH_WAIT_MS && !res.deferredInFlight) {
+        const now = this.env.now();
+        const asked = now - res.elapsedMs;
+        this.env.log("debug", `album search first answer after ${res.elapsedMs}ms results=${res.rawCount} waited=${firstWait}ms`);
+        // Back with nothing, Usenet still running, before the wait was over: the answer is late, not missing.
+        if (res.rawCount === 0 && res.incomplete && res.usenetPending && !res.fromCache && now < asked + firstWait - 50) this.albumSearchLateUntil = asked + firstWait;
+      }
       this.env.log(
         "debug",
         `resolve-album: query ${album.id} "${q}" results=${res.rawCount} cached=${res.fromCache} incomplete=${res.incomplete} took=${res.elapsedMs}ms at=${this.env.now() - startMs}ms`
