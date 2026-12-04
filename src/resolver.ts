@@ -339,6 +339,8 @@ interface PlayRecord {
   gu?: boolean;
   /** The first-press rescue has started for this play (it runs once per play). */
   rr?: boolean;
+  /** This call reset rr after a refused rescue search; the merge must not restore the stored true. */
+  rrReset?: boolean;
   /** Per copy of the wanted track (by release ref): play age in ms when it passed listing and matching (a) and when its availability check passed (c). */
   cp?: Record<string, { a: number; c?: number }>;
   /** Play age in ms when the last listing of a candidate started, and when a verified song copy was last held back by the album gate. */
@@ -3043,7 +3045,8 @@ export class AlbumResolver {
         }
       }
       rec.kicked = rec.kicked || stored.kicked;
-      rec.rr = rec.rr || stored.rr;
+      rec.rr = rec.rrReset ? false : rec.rr || stored.rr;
+      delete rec.rrReset;
       rec.served = rec.served || stored.served;
       rec.via = rec.via ?? stored.via;
       rec.recEmptyTtlSec = rec.recEmptyTtlSec ?? stored.recEmptyTtlSec;
@@ -3363,7 +3366,7 @@ export class AlbumResolver {
     const rec = this.cachedAlbum(albumId);
     if (rec && !rec.negative && this.buildTrackSources(item, rec.releases, excluded, rec.usenetExtra).length > 0) return null;
     // Marked and written before any host call, so an overlapping call does not run it twice.
-    this.mutatePlay((p) => { p.rr = true; });
+    this.mutatePlay((p) => { p.rr = true; p.rrReset = false; });
     this.flushPlay();
     const startedAt = this.env.now();
     const synthId = `${albumId}~rescue`;
@@ -3414,7 +3417,7 @@ export class AlbumResolver {
     this.cache.delete(albumStageKey(synthId));
     if (served.length === 0) {
       // The host refused the search (an unattended one): nothing was asked, the rescue may run on a later call.
-      if (this.searchRefused) this.mutatePlay((p) => { p.rr = false; });
+      if (this.searchRefused) this.mutatePlay((p) => { p.rr = false; p.rrReset = true; });
       else this.env.log("info", `first-press rescue at ${at}ms: none`);
       this.searchRefused = this.searchRefused || wasRefused;
       return null;
