@@ -2576,6 +2576,21 @@ function resolverFor(album: CanonicalAlbum, onResolve: (q: SourceQuery) => { can
   return new AlbumResolver(env, cache, catalog, settings);
 }
 
+test("titles: a trailing undefined/null/NaN left by upstream metadata is dropped, real titles stay", () => {
+  assert.equal(coreReleaseTitle("Римейкер: undefined"), "Римейкер");
+  assert.equal(coreReleaseTitle("Album - null"), "Album");
+  assert.equal(coreReleaseTitle("Album (Undefined)"), "Album");
+  assert.equal(coreTrackTitle("Track NaN"), "Track");
+  assert.equal(coreTrackTitle("Song (null)"), "Song");
+  assert.equal(coreReleaseTitle("Undefined"), "Undefined");
+  assert.equal(coreTrackTitle("Null"), "Null");
+  assert.equal(coreTrackTitle("Null and Void"), "Null and Void");
+  assert.equal(coreReleaseTitle("Undefined Behaviour"), "Undefined Behaviour");
+  assert.equal(coreReleaseTitle("Abbey Road"), "Abbey Road");
+  const query = `${indexerQueryText("Квадраты Малевича")} ${indexerQueryText(coreReleaseTitle("Римейкер: undefined"))}`;
+  assert.equal(query, "Квадраты Малевича Римейкер");
+});
+
 test("search text: punctuation and accents in names, and tags a release name never carries", () => {
   assert.equal(indexerQueryText("AC/DC"), "AC DC");
   assert.equal(indexerQueryText("Beyoncé"), "Beyonce");
