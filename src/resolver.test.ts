@@ -45,6 +45,7 @@ import {
   preScoreAlbumCandidate,
   preScoreConcertCandidate,
   searchIncomplete,
+  searchRefused,
   searchMemoKey,
   setMaxBlockingOpsPerCall,
   callBudgetFor,
@@ -65,7 +66,7 @@ import { buildConcertItem, getCuratedConcertById } from "./concerts.ts";
 import { isRejectedReleaseForRequest, isWrongVersionRelease, parseTrackFilename } from "./normalize.ts";
 
 function makeFakeHost(opts: {
-  onResolve?: (q: SourceQuery) => { candidates?: SourceCandidate[] };
+  onResolve?: HostEnv["sources"]["resolve"];
   settings?: Record<string, unknown>;
 } = {}): { env: HostEnv; kvMap: Map<string, string>; calls: SourceQuery[] } {
   const kvMap = new Map<string, string>();
@@ -2083,7 +2084,14 @@ test("0.2.6: negative results are cached per album for 30m (empty) / 60m (unmatc
         if (q.kind === "indexer_search") {
           // Only the album's own query counts here: the song queries that follow are another matter.
           if (/discovery/i.test(q.query || "")) emptySearches++;
-          return { candidates: [] };
+          // One indexer answered with nothing; one cannot search by category (it must not keep the miss pending).
+          return {
+            candidates: [],
+            indexers: [
+              { status: "answered", results: 0 },
+              { status: "error", error: "category_unsupported" },
+            ],
+          };
         }
         return { candidates: [] };
       },
@@ -2104,6 +2112,7 @@ test("0.2.6: negative results are cached per album for 30m (empty) / 60m (unmatc
 
   let r1 = resolver.resolve({ item: trackItemFor(album, 0) });
   for (let i = 0; i < 6 && r1.pending; i++) r1 = resolver.resolve({ item: trackItemFor(album, 0) });
+  assert.equal(r1.pending, undefined);
   assert.equal(r1.sources.length, 0);
   assert.ok((r1.ttlSec || 0) >= 600, `expected negative ttlSec >= 600, got ${r1.ttlSec}`);
   assert.equal(emptySearches, 1);
@@ -2137,6 +2146,7 @@ test("0.2.6: negative results are cached per album for 30m (empty) / 60m (unmatc
         if (q.kind === "indexer_search") {
           if (/discovery/i.test(q.query || "")) unmatchedSearches++;
           return {
+            indexers: [{ status: "answered" }],
             candidates: [
               { title: "Daft Punk - Greatest Hits (2010) [FLAC]", nzbUrl: "https://althub.test/gh.nzb", indexer: "altHUB", size: 200_000_000 },
             ],
@@ -2235,7 +2245,7 @@ test("0.2.6: never repeats the same (album, query) within the short dedup window
     settings
   );
 
-  // 1. Initial resolve searches once; failover (exclude nzb1) reuses sq_v1 memo with ZERO new searches!
+  // 1. Initial resolve searches once; failover (exclude nzb1) reuses the search memo with ZERO new searches!
   const first = resolver.resolve({ item: trackItemFor(album, 0) });
   assert.equal(first.sources.length, 1);
   assert.equal(searchCount, 1);
@@ -2298,6 +2308,21 @@ test("0.2.6: never repeats the same (album, query) within the short dedup window
   assert.equal(inflSearches, 1, "a dead in-flight attempt is searched again after the wait window");
   resolverInfl.resolve({ item: trackItemFor(album, 1) });
   assert.equal(inflSearches, 1, "and that new answer is reused, not searched again");
+});
+
+test("an indexer that cannot search audio does not keep an answered miss pending", () => {
+  const answered = { indexerId: "audio", status: "answered", results: 0 };
+  const unsupported = { indexerId: "video", status: "error", error: "category_unsupported" };
+
+  assert.equal(searchIncomplete({ indexers: [answered, unsupported] }), false);
+  assert.equal(searchIncomplete({ indexers: [unsupported] }), true);
+  // A skipped indexer is not "pending" here: searchRefused() catches the ones the host refused (see below), and a paused one is a source that is down.
+  assert.equal(searchIncomplete({ indexers: [answered, unsupported, { status: "skipped" }] }), false);
+  assert.equal(searchRefused({ indexers: [answered, unsupported, { status: "skipped" }] }), true);
+  assert.equal(searchIncomplete({ indexers: [answered], done: false }), true);
+  assert.equal(searchIncomplete({ indexers: [] }), true);
+  assert.equal(searchIncomplete({ indexers: [answered, unsupported, { status: "timed_out" }] }), true);
+  assert.equal(searchIncomplete({ indexers: [answered, unsupported], pending: [{ indexerId: "slow" }] }), true);
 });
 
 test("W348: indexers still searching never turn an album negative; the resolver keeps answering pending", () => {
@@ -2471,9 +2496,14 @@ test("a song its album could not play is found on a single carrying the same rec
     nzbUrl: "https://api.nzbgeek.info/api?t=get&id=omt-single",
     size: 90_000_000,
   };
+  let skipAlternate = true;
   const { env, calls } = makeFakeHost({
     onResolve: (q) => {
-      if (q.kind === "indexer_search") return { candidates: /one more time/i.test(q.query || "") ? [single] : [] };
+      if (q.kind === "indexer_search") {
+        const alternate = /one more time/i.test(q.query || "");
+        if (alternate && skipAlternate) return { candidates: [], indexers: [{ status: "skipped" }] };
+        return { candidates: alternate ? [single] : [], indexers: [{ status: "answered" }] };
+      }
       if (q.kind === "release_files") {
         return { candidates: [{ ...q.candidate!, files: [
           { index: 0, path: "01 - One More Time.flac", size: 40_000_000 },
@@ -2506,6 +2536,10 @@ test("a song its album could not play is found on a single carrying the same rec
   const item = trackItemFor(album, 0);
   item.hints = { ...(item.hints || {}), isrc: "GBDUW0000053" };
 
+  assert.equal(resolver.resolve({ item }).pending, true);
+  assert.equal(cache.get(albumCacheKey("rec-GBDUW0000053")), null);
+  assert.equal(cache.get(albumCacheKey("rec-GBDUW0000053-0")), null);
+  skipAlternate = false;
   let res = resolver.resolve({ item });
   for (let i = 0; res.pending && i < 12; i++) res = resolver.resolve({ item });
   assert.equal(res.pending, undefined);
@@ -2516,7 +2550,7 @@ test("a song its album could not play is found on a single carrying the same rec
   assert.ok(!calls.some((q) => q.kind === "indexer_search" && /club hits/i.test(q.query || "")));
   // Any album's copy of the same recording now plays from the remembered answer at once.
   const other = { ...item, id: "tr-999", parentId: "al-999", hints: { ...(item.hints || {}), albumId: "al-999", albumTitle: "Club Hits 2001" } };
-  cache.set(albumCacheKey("al-999"), { albumId: "al-999", resolvedAt: 0, expiresAt: Date.now() + 60_000, releases: [], negative: true }, 60_000);
+  cache.set(albumCacheKey("al-999"), { albumId: "al-999", resolvedAt: env.now(), expiresAt: env.now() + 60_000, releases: [], negative: true, completedSearch: true }, 60_000);
   const again = resolver.resolve({ item: other });
   assert.equal(again.sources[0]?.release?.candidate?.nzbUrl, single.nzbUrl);
 });
@@ -5875,7 +5909,7 @@ function fillStoreAtQuota(store: Map<string, string>, now: number, total = 10_00
   add("alb_rel_v20:al-", 28);
   add("trk_q_v2:al-", 10);
   add("search_retry:al-", 20);
-  add("sq_v1:al-", 40);
+  add("sq_v2:al-", 40);
   add("alb_stage_v13:al-", 3);
   add("play_v1:tr-", 5);
   add("served_v1:tr-", 5);
@@ -6011,7 +6045,7 @@ coldTest("cold start: a lone Soulseek single among four candidates is not held p
 function fillStoreNoDead(store: Map<string, string>, now: number): void {
   const put = (k: string) => store.set(k, JSON.stringify({ v: { k }, exp: now + 24 * 3_600_000 }));
   for (let i = 0; i < 28; i++) put(`alb_rel_v20:al-${i}`);
-  for (let i = 0; i < 20; i++) put(`sq_v1:al-${i}`);
+  for (let i = 0; i < 20; i++) put(`sq_v2:al-${i}`);
   for (const k of ["rl:deezer:win", "kv:bloat_swept:v1"]) put(k);
   for (let i = 0; store.size < 10_000; i++) put(`album_v2:al-${100_000 + ((i * 7919) % 900_000)}`);
 }
@@ -7569,4 +7603,99 @@ test("exclude-fast (g): the user's own exclusion empties the record, host_refuse
   refusedPress([ghId], [ghId], ["nzb:https://nzb.test/remembered"]);
   assert.ok(searchCount() > before, "resolved afresh");
   assert.equal(fastLogs().length, 0);
+});
+
+test("cache-only detail and incomplete search results never delay another track's first Play", () => {
+  const album = sampleDiscoveryAlbum();
+  const answered = { indexerId: "live", status: "answered", ms: 200 };
+  const skipped = { indexerId: "cold", status: "skipped", ms: 0 };
+  const release: SourceCandidate = {
+    title: "Daft Punk - Discovery (2001) [FLAC]",
+    indexer: "Live",
+    nzbUrl: "https://live.test/discovery.nzb",
+    size: 430_000_000,
+  };
+  const settings = {
+    qualityPreference: "flac_preferred" as const,
+    newznabCategories: "3000,3010,3040",
+    videoQualityPreference: "uhd_preferred" as const,
+    concertNewznabCategories: "2000,2040,2045,3020,5000",
+    curatedSize: "standard" as const,
+    enrichMusicBrainz: false,
+  };
+  const inconclusiveAnswers: Array<ReturnType<HostEnv["sources"]["resolve"]>> = [
+    { candidates: [], indexers: [skipped] },
+    { candidates: [], indexers: [answered, { indexerId: "cold", status: "not_attempted" }] },
+    { candidates: [], indexers: [] },
+    { candidates: [], indexers: [answered], done: false },
+    {
+      candidates: [{ ...release, title: "Daft Punk - Greatest Hits (2010) [FLAC]" }],
+      indexers: [answered, skipped],
+    },
+  ];
+
+  for (const detailAnswer of inconclusiveAnswers) {
+    let detail = true;
+    const { env, calls, kvMap } = makeFakeHost({
+      onResolve: (q) => {
+        if (q.kind === "indexer_search") {
+          return detail ? detailAnswer : { candidates: [release], indexers: [answered] };
+        }
+        if (q.kind === "release_files") {
+          return { candidates: [{ ...release, files: album.tracks.map((t, index) => ({
+            index, path: `0${index + 1} - ${t.title}.flac`, size: 30_000_000,
+          })) }] };
+        }
+        if (q.kind === "usenet_check") {
+          return { candidates: [{ ...release, usenetCheck: { available: true, checked: 8, missing: 0 } }] };
+        }
+        return { candidates: [] };
+      },
+    });
+    let clock = env.now();
+    env.now = () => clock;
+    const cache = new KVCache(env);
+    cache.set(`album_v2:${album.id}`, album, 60_000);
+    const oldPoison = {
+      albumId: album.id, resolvedAt: env.now(), expiresAt: env.now() + 60_000, releases: [], negative: true,
+    };
+    cache.set(`alb_rel_v6:${album.id}`, oldPoison, 60_000);
+    cache.set(`sq_v1:${album.id}:daft punk discovery`, { status: "done", at: env.now(), rawCount: 0 }, 60_000);
+    const catalog = new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings);
+    const resolver = new AlbumResolver(env, cache, catalog, settings);
+    const detailTrack = trackItemFor(album, 0);
+    detailTrack.hints = { ...detailTrack.hints, isrc: "GBDUW0000053" };
+
+    assert.equal(resolver.resolve({ item: detailTrack }).pending, true);
+    assert.equal(cache.get(albumCacheKey(album.id)), null);
+    assert.equal(cache.get(albumCacheKey("rec-GBDUW0000053")), null);
+    // (This line keeps an incomplete answer for a moment, flagged, so polls do not repeat the host search; it never stands as an answer.)
+    const keptMemo = kvMap.get(searchMemoKey(album.id, "Daft Punk Discovery"));
+    assert.ok(!keptMemo || JSON.parse(keptMemo).v.incomplete !== undefined || JSON.parse(keptMemo).v.status === "inflight");
+
+    // Simulate a fresh negative without provenance and Play on a different runtime worker.
+    cache.set(albumCacheKey(album.id), oldPoison, 60_000);
+    detail = false;
+    clock += 2000;
+    const previousSearchCount = calls.filter((q) => q.kind === "indexer_search").length;
+    const playCache = new KVCache(env);
+    const playResolver = new AlbumResolver(env, playCache, catalog, settings);
+    const result = playResolver.resolve({ item: trackItemFor(album, 1) });
+    // (Here the Play also sends the song's own query beside the album's: what matters is that the
+    // negative without provenance did not stand in for the search, and that nothing is searched twice.)
+    const playSearches = calls.filter((q) => q.kind === "indexer_search").slice(previousSearchCount);
+    assert.ok(playSearches.length >= 1);
+    assert.equal(new Set(playSearches.map((q) => q.query)).size, playSearches.length, "no query is sent twice");
+    assert.equal(result.sources[0]?.release?.fileHint, "02 - Aerodynamic.flac");
+
+    const upgraded = cache.get(albumCacheKey(album.id), { fresh: true });
+    assert.ok(upgraded);
+    cache.set(`alb_rel_v6:${album.id}`, upgraded, 60_000);
+    cache.delete(albumCacheKey(album.id));
+    const albumQueries = () => calls.filter((q) => q.kind === "indexer_search" && /discovery/i.test(q.query || "")).length;
+    const albumQueriesBefore = albumQueries();
+    assert.equal(resolver.resolve({ item: trackItemFor(album, 2) }).sources[0]?.release?.fileHint, "03 - Digital Love.flac");
+    // The album's own search is not sent again (the third track may send its own song query).
+    assert.equal(albumQueries(), albumQueriesBefore);
+  }
 });

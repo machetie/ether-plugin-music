@@ -1,7 +1,7 @@
 {
   "id": "ether.music",
   "name": "Music",
-  "version": "0.3.1",
+  "version": "0.3.3",
   "description": "Curated music discovery, live catalogue search across artists, albums, tracks and video concerts, playback through your Ether indexers and debrid sources, and a Subsonic / OpenSubsonic server for Symfonium, Feishin, Amperfy, Substreamer and other Subsonic apps.",
   "ether": {
     "protocol": 1,
@@ -62,9 +62,18 @@
           "description": "Preferred video resolution when ranking concert film releases.",
           "kind": "select",
           "options": [
-            { "value": "uhd_preferred", "label": "Prefer 4K" },
-            { "value": "1080p_preferred", "label": "Prefer 1080p" },
-            { "value": "balanced", "label": "Balanced (smaller files)" }
+            {
+              "value": "uhd_preferred",
+              "label": "Prefer 4K"
+            },
+            {
+              "value": "1080p_preferred",
+              "label": "Prefer 1080p"
+            },
+            {
+              "value": "balanced",
+              "label": "Balanced (smaller files)"
+            }
           ],
           "enum": [
             "uhd_preferred",
@@ -189,9 +198,18 @@
           "description": "How many curated artists and their key albums to seed for Home, Charts and Genres. Live search always queries the full catalogue.",
           "kind": "select",
           "options": [
-            { "value": "compact", "label": "Compact" },
-            { "value": "standard", "label": "Standard" },
-            { "value": "large", "label": "Large" }
+            {
+              "value": "compact",
+              "label": "Compact"
+            },
+            {
+              "value": "standard",
+              "label": "Standard"
+            },
+            {
+              "value": "large",
+              "label": "Large"
+            }
           ],
           "enum": [
             "compact",
@@ -946,7 +964,9 @@
             "continuation": true
           },
           "import": {
-            "links": ["deezer"],
+            "links": [
+              "deezer"
+            ],
             "identify": true
           }
         }

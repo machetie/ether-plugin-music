@@ -778,12 +778,24 @@ export function searchRefused(
   });
 }
 
-/** Whether an indexer_search answer is final: every indexer answered or was skipped. */
-export function searchIncomplete(res: { pending?: unknown[]; indexers?: Array<{ status?: string }> } | null | undefined): boolean {
+/** Negative records written without proof of a completed search are reused only once they are this old (a host that sends no `done` and no purpose). */
+const UNCONFIRMED_NEGATIVE_GRACE_MS = 2 * 60 * 1000;
+
+/**
+ * Whether an indexer_search answer is final: every indexer answered or was skipped. The host's own
+ * `done: false` says it is not. Indexers that cannot search by category (an error answer, such as
+ * `category_unsupported`) do not keep a search open once another indexer has answered.
+ */
+export function searchIncomplete(res: { done?: boolean; pending?: unknown[]; indexers?: Array<{ status?: string }> } | null | undefined): boolean {
   if (!res) return true;
+  if (res.done === false) return true;
   if (Array.isArray(res.pending) && res.pending.length > 0) return true;
   const statuses = res.indexers || [];
+  // The host reported that it asked no indexer at all: nothing was searched.
+  if (Array.isArray(res.indexers) && statuses.length === 0) return true;
   if (statuses.some((s) => s.status === "pending" || s.status === "timed_out")) return true;
+  // A status this plugin does not know (not_attempted ...) is no answer either.
+  if (statuses.some((s) => s.status && !["answered", "error", "skipped"].includes(s.status))) return true;
   // An indexer that answers every music search with an error (one with no audio category, a
   // source that only knows films) would otherwise keep each search open for good: when the
   // others have answered, the search is as complete as it will get.
@@ -856,7 +868,7 @@ interface ConcertResolveStage {
   usenetCheckDisabled?: boolean;
   /** release_files of the candidate at nextIdx whose usenet_check was deferred to this slice. */
   listed?: ListedCandidate;
-  /** The search behind this stage had indexers still running, timed out or failed. */
+  /** The search or file verification did not run to completion. */
   searchIncomplete?: boolean;
 }
 
@@ -883,7 +895,7 @@ interface ResolveStage {
   usenetCheckDisabled?: boolean;
   /** release_files of the candidate at nextIdx whose usenet_check was deferred to this slice. */
   listed?: ListedCandidate;
-  /** The search behind this stage had indexers still running, timed out or failed. */
+  /** The search or file verification did not run to completion. */
   searchIncomplete?: boolean;
   /** The search behind this stage left some indexers out (a background job): no verdict a play trusts. */
   filtered?: boolean;
@@ -3314,7 +3326,7 @@ export class AlbumResolver {
     // that search is still running, stays unfinished or finds nothing. Looking for more never
     // costs the listener a source that plays.
     let known: { sources: PlayableSource[]; releases: VerifiedAlbumRelease[]; again: { refused: Set<string>; offered: string[] } | null } | null = null;
-    let cached = this.cache.get<CachedAlbumResolution>(albumCacheKey(albumId));
+    let cached = this.cachedAlbum(albumId);
     const cold = !cached;
     // How the play started, noted on its first call only (not written by itself: it rides along with the next write).
     if (this.play && this.play.first === this.callAt && !this.play.path) this.play.path = cold ? "cold" : "cache";
@@ -4083,7 +4095,7 @@ export class AlbumResolver {
     }
     const isrc = recording.slice("isrc:".length);
     const recId = `rec-${isrc}`;
-    const done = this.cache.get<CachedAlbumResolution>(albumCacheKey(recId));
+    const done = this.cachedAlbum(recId);
     if (done) {
       if (done.negative) {
         this.env.log("debug", `resolve-recording: ${recording} stops: remembered as having no other release with a copy`);
@@ -4213,7 +4225,7 @@ export class AlbumResolver {
   private rememberRecordingMiss(recId: string): void {
     const now = this.env.now();
     const ttlMs = this.missTtlMs(NEGATIVE_UNMATCHED_CACHE_TTL_MS);
-    const record: CachedAlbumResolution = { albumId: recId, resolvedAt: now, expiresAt: now + ttlMs, releases: [], negative: true };
+    const record: CachedAlbumResolution = { albumId: recId, resolvedAt: now, expiresAt: now + ttlMs, releases: [], negative: true, completedSearch: true };
     this.cache.set(albumCacheKey(recId), record, ttlMs);
   }
 
@@ -4297,7 +4309,7 @@ export class AlbumResolver {
       (Array.isArray(req.client?.exclude) ? req.client!.exclude : []).map((s) => String(s))
     );
 
-    const existing = this.cache.get<CachedAlbumResolution>(albumCacheKey(albumId));
+    const existing = this.cachedAlbum(albumId);
     if (existing && (existing.negative || excluded.size === 0)) {
       return { done: true, albumId, verifiedCount: existing.releases.length };
     }
@@ -4305,6 +4317,18 @@ export class AlbumResolver {
     // Never run usenet_check during background/scheduled jobs (Ether enforces on-demand only).
     const step = this.stepResolveAlbum(albumId, item, excluded, 60_000, false);
     return { done: step.done, albumId, verifiedCount: step.verifiedCount };
+  }
+
+  private cachedAlbum(albumId: string): CachedAlbumResolution | null {
+    const current = this.cache.get<CachedAlbumResolution>(albumCacheKey(albumId));
+    return current && this.canReuseResolution(current) ? current : null;
+  }
+
+  private canReuseResolution(cached: { negative?: boolean; completedSearch?: boolean; resolvedAt: number }): boolean {
+    // Released hosts do not include the caller's purpose in the resolve payload.
+    // Treat a fresh negative without search provenance as an advisory miss.
+    return !cached.negative || Boolean(cached.completedSearch) ||
+      this.env.now() - cached.resolvedAt >= UNCONFIRMED_NEGATIVE_GRACE_MS;
   }
 
   private negativeResponseTtlSec(cached: { expiresAt: number }): number {
@@ -4738,7 +4762,7 @@ export class AlbumResolver {
       }
       if (!album) {
         this.env.log("warn", `resolve-album: could not load metadata for ${albumId}`);
-        return { done: true, verifiedCount: 0 };
+        return { done: true, verifiedCount: 0, inconclusive: true };
       }
       // The played track is not in the album's list: no album copy can ever be judged to serve it, so the song's
       // own query goes first (the caller runs it and comes back with songFirstArmed off if it found nothing).
@@ -4834,7 +4858,7 @@ export class AlbumResolver {
         debridFallbacks: [],
         excludedSig,
         rawCandidateCount: searched.rawCount,
-        searchIncomplete: searched.incomplete || undefined,
+        searchIncomplete: searched.incomplete || !allowUsenetCheck || undefined,
         ...(this.filteredSearch ? { filtered: true } : {}),
         ...(searched.unscored ? { hadUnscored: true } : {}),
         ...(earlier ? { earlierReleases: earlier.releases.map((r) => ({ ...r })) } : {}),
@@ -5183,6 +5207,8 @@ export class AlbumResolver {
       ...(lossyOnly ? { upgradeAt: now + LOSSY_UPGRADE_AFTER_MS } : {}),
       releases: finalReleases,
       negative: finalReleases.length === 0,
+      // A negative reaches here only past the incomplete and filtered guards above: the search ran to its end.
+      completedSearch: finalReleases.length === 0 || undefined,
       exhausted,
       probedRefs,
       resumes: stage.resumes || 0,
@@ -5445,7 +5471,10 @@ export class AlbumResolver {
       if (qi > 0 && interactive) {
         // A /resolve call is killed at 5 s and nothing it found is kept: a second search starts
         // only while there is clearly room for it and for ranking what it returns.
-        if (elapsed >= 900) break;
+        if (elapsed >= 900) {
+          incomplete = true;
+          break;
+        }
       }
       // A play: no search waits more than FAST_SEARCH_WAIT_MS (Usenet answers in under 1 s; the slow
       // sources are read again on the next calls, from the running search). Not a play: as before.
@@ -5467,6 +5496,7 @@ export class AlbumResolver {
         if (rawCandidates.length === 0) {
           return { ordered: [], rawCount: 0, deferredInFlight: true };
         }
+        incomplete = true;
         break;
       }
       if (res.capped || res.refused) {
@@ -5988,6 +6018,7 @@ export class AlbumResolver {
       if (polls > MAX_PENDING_LISTING_POLLS || waited >= PENDING_LISTING_GIVE_UP_MS) {
         this.env.log("info", `resolve-album: listing still running on host "${(cand.title || "").slice(0, 60)}" after ${polls} polls waited=${waited}ms; given up`);
         stage.pendingListing = undefined;
+        stage.searchIncomplete = true;
         return false;
       }
       this.env.log("info", `resolve-album: listing still running on host "${(cand.title || "").slice(0, 60)}" polls=${polls} waited=${waited}ms`);
@@ -5997,7 +6028,10 @@ export class AlbumResolver {
     }
     // Listed or failed: either way this candidate is no longer pending on the host.
     if (stage.pendingListing?.ref === candidateRefOf(cand)) stage.pendingListing = undefined;
-    if (!listed) return false;
+    if (!listed) {
+      stage.searchIncomplete = true;
+      return false;
+    }
     const files = listed.files;
     const isCached = listed.cached;
     const listedMs = this.env.now() - listAt;
@@ -6345,7 +6379,12 @@ export class AlbumResolver {
       (Array.isArray(req.client?.exclude) ? req.client!.exclude : []).map((s) => String(s))
     );
 
-    const cached = this.cache.get<CachedConcertResolution>(concertCacheKey(concertId));
+    const current = this.cache.get<CachedConcertResolution>(concertCacheKey(concertId));
+    let cached = current && this.canReuseResolution(current) ? current : null;
+    if (!cached) {
+      const legacy = this.cache.get<CachedConcertResolution>(`concert_rel_v2:${concertId}`);
+      if (legacy && !legacy.negative && legacy.releases.length > 0) cached = legacy;
+    }
     if (cached) {
       if (cached.negative) {
         return { sources: [], ttlSec: this.negativeResponseTtlSec(cached) };
@@ -6356,6 +6395,7 @@ export class AlbumResolver {
       }
       if (excluded.size > 0) {
         this.cache.delete(concertCacheKey(concertId));
+        this.cache.delete(`concert_rel_v2:${concertId}`);
         this.cache.delete(concertStageKey(concertId));
       } else {
         return { sources: [], ttlSec: NEGATIVE_RESPONSE_EMPTY_TTL_SEC };
@@ -6485,7 +6525,10 @@ export class AlbumResolver {
       }
       const elapsed = this.env.now() - startMs;
       if (qi > 0 && interactive) {
-        if (elapsed >= 1400) break;
+        if (elapsed >= 1400) {
+          incomplete = true;
+          break;
+        }
       }
       const timeoutMs = interactive
         ? (qi === 0 ? 2500 : Math.max(800, Math.min(1800, 3200 - elapsed)))
@@ -6502,6 +6545,7 @@ export class AlbumResolver {
         if (rawCandidates.length === 0) {
           return { ordered: [], rawCount: 0, deferredInFlight: true };
         }
+        incomplete = true;
         break;
       }
       if (res.refused) {
@@ -6645,7 +6689,7 @@ export class AlbumResolver {
       const concert = this.loadConcertTarget(concertId, item);
       if (!concert) {
         this.env.log("warn", `resolve-concert: could not load metadata for ${concertId}`);
-        return { done: true, verifiedCount: 0 };
+        return { done: true, verifiedCount: 0, inconclusive: true };
       }
 
       this.env.log(
@@ -6740,7 +6784,10 @@ export class AlbumResolver {
   ): boolean {
     // Concerts keep today's behaviour: no timeoutMs, so the host waits for the listing as before.
     const listed = this.listReleaseFiles(stage, cand, false);
-    if (!listed || listed === "pending") return false;
+    if (!listed || listed === "pending") {
+      stage.searchIncomplete = true;
+      return false;
+    }
     const files = listed.files;
     const isCached = listed.cached;
 
@@ -6873,6 +6920,8 @@ export class AlbumResolver {
       expiresAt: now + ttlMs,
       releases: finalReleases,
       negative: finalReleases.length === 0,
+      // A negative reaches here only past the incomplete guard above.
+      completedSearch: finalReleases.length === 0 || undefined,
     };
     this.cache.set(concertCacheKey(concertId), record, ttlMs);
     this.cache.delete(concertStageKey(concertId));

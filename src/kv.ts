@@ -200,6 +200,9 @@ const LEGACY_BLOAT_PREFIXES = [
   "alb_rel_v5:",
   "alb_stage:",
   "alb_stage_v4:",
+  "alb_stage_v6:",
+  "concert_stage_v2:",
+  "sq_v1:",
   "concert_rel_v1:",
 ];
 
@@ -254,8 +257,8 @@ const WRITE_FAIL_LOG_INTERVAL_MS = 60_000;
  *    1 ephemeral caches (exp:artist:keys:, imdb_concert_v1:, dz:search:, playlists_bucket, playlists_cursor)
  *    2 rebuildable provider data (dz:*, mb:, caa:, lrc:, artist_art_v1:, curated:)
  *    3 catalogue data (album_v2:, concert_meta_v1:, backfill:, exp:alb_parent:) and unknown prefixes
- *    4 the resolver's current records: plays in progress (alb_stage_, sq_v1:, play_v1:, trk_q_, search_retry*,
- *      rec_plan_, served_v1:, ...) and verified results (alb_rel_v<current>:, concert_rel_v2:); last resort only
+ *    4 the resolver's current records: plays in progress (alb_stage_, sq_v2:, play_v1:, trk_q_, search_retry*,
+ *      rec_plan_, served_v1:, ...) and verified results (alb_rel_v<current>:, concert_rel_v3:); last resort only
  */
 export function kvKeyClass(key: string): number {
   if (key.startsWith("rl:") || key.startsWith("ss:") || key.startsWith("kv:")) return -1;
@@ -703,7 +706,7 @@ export class KVCache {
     }
 
     // 1b. Short-lived search dedup memos (rebuilt safely after 5 min window).
-    for (const k of listSafe("sq_v1:")) {
+    for (const k of listSafe("sq_v2:")) {
       if (deleted >= maxDeletes) return deleted;
       tryDelete(k);
     }

@@ -273,6 +273,8 @@ export interface HostEnv {
   sources: {
     resolve: (q: SourceQuery) => {
       candidates?: SourceCandidate[];
+      /** The host's verdict: every indexer it asked has answered or been skipped. */
+      done?: boolean;
       /** release_files with detach: the host started (or joined) the listing and answered at once. */
       started?: boolean;
       /** release_files with skipProbe: the probe was skipped (file sizes are approximate). */
@@ -280,7 +282,7 @@ export interface HostEnv {
       /** Indexers still searching in the background (early-returning indexer_search). */
       pending?: Array<{ indexerId?: string; indexer?: string }>;
       /** Per-indexer outcome: answered, pending, timed_out, skipped or error. */
-      indexers?: Array<{ indexerId?: string; indexer?: string; status?: string; results?: number; kind?: string; reason?: string; error?: string }>;
+      indexers?: Array<{ indexerId?: string; indexer?: string; status?: string; results?: number; ms?: number; kind?: string; reason?: string; error?: string }>;
     };
   };
 }
@@ -434,6 +436,8 @@ export interface CachedAlbumResolution {
   /** The shortlist an upgrade press left unprobed (compact candidates, ranked): the next press probes the next one without searching. */
   upgradeQueue?: Array<{ cand: SourceCandidate; score: number; volume?: boolean }>;
   upgradeListed?: { ref: string; files: ReleaseFile[]; cached: boolean; match?: unknown };
+  /** The search behind a negative record ran to completion (host `done`, every searchable indexer answered): only then is the miss a verdict. */
+  completedSearch?: boolean;
 }
 
 export interface VerifiedConcertRelease {
@@ -460,6 +464,7 @@ export interface CachedConcertResolution {
   expiresAt: number;
   releases: VerifiedConcertRelease[];
   negative?: boolean;
+  completedSearch?: boolean;
 }
 
 export interface LyricsResult {

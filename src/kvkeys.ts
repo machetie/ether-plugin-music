@@ -13,7 +13,7 @@ export const KV_KEYS = {
   /** The other releases of a recording being searched. */
   recordingPlan: "rec_plan_v2:",
   /** One host search's answer, shared by the calls of a play. */
-  searchMemo: "sq_v1:",
+  searchMemo: "sq_v2:",
   /** One play of a track: the searches it made, where it stands. */
   play: "play_v1:",
   /** Unfinished-search retry state: the play cadence, and the earlier one the job and concerts keep. */
@@ -24,8 +24,8 @@ export const KV_KEYS = {
   /** Copies of a track the host came back from with nothing else to play (24 h): offered last. */
   trackRejected: "trk_rej_v1:",
   unscored: "unscored_v1:",
-  concertRelease: "concert_rel_v2:",
-  concertStage: "concert_stage_v2:",
+  concertRelease: "concert_rel_v3:",
+  concertStage: "concert_stage_v3:",
 } as const;
 
 const familyOf = (prefix: string): string => prefix.replace(/(?:_v\d+)?:$/, "");

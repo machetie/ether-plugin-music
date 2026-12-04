@@ -15,7 +15,7 @@ import { MusicCatalog } from "./catalog.ts";
 import { AlbumResolver } from "./resolver.ts";
 import { SUBSONIC_PREFIX, SubsonicAdapter, hostedSubsonicHost, setServerVersion } from "./subsonic.ts";
 
-export const PLUGIN_VERSION = "0.3.1";
+export const PLUGIN_VERSION = "0.3.3";
 setServerVersion(PLUGIN_VERSION);
 setMusicBrainzClientVersion(PLUGIN_VERSION);
 

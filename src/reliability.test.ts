@@ -307,7 +307,7 @@ function liveHost(state: { attended: boolean; listing: boolean; empty?: boolean 
 }
 
 /** Keys of records that would make a later call trust a verdict or skip work. */
-const VERDICT_PREFIXES = ["alb_rel_v20:", "alb_stage_v13:", "trk_q_v2:", "rec_plan_v2:", "sq_v1:", "play_v1:", "search_retry", "served_v1:", "fresh_search_v1:"];
+const VERDICT_PREFIXES = ["alb_rel_v20:", "alb_stage_v13:", "trk_q_v2:", "rec_plan_v2:", "sq_v2:", "play_v1:", "search_retry", "served_v1:", "fresh_search_v1:"];
 const verdictKeys = (kv: Map<string, string>) => [...kv.keys()].filter((k) => VERDICT_PREFIXES.some((p) => k.startsWith(p)));
 
 test("refused: the live log (skipped:6,error:3,answered:1, 0 results) answers preparing on every poll and stores nothing", () => {
