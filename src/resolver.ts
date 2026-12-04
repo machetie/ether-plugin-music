@@ -3680,7 +3680,7 @@ export class AlbumResolver {
 
   /**
    * secondCopyFromOtherSource: an answer from the album's record is the best copy and, when the record holds a verified copy
-   * of the track from another source, the best of those second (never more than two, never two of one source). A single
+   * of the track from another source, the best of those moves up to second place; the other copies follow in order (up to MAX_SOURCES_PER_TRACK). A single
    * source answers as before. Archive and unconfirmed Debrid guesses are not verified copies and never fill the second place.
    */
   private withSecondSource(sources: PlayableSource[], releases: VerifiedAlbumRelease[]): PlayableSource[] {
@@ -3695,7 +3695,8 @@ export class AlbumResolver {
     });
     if (!second) return sources;
     this.env.log("debug", `resolve: second copy from another source: ${sources[0].id} then ${second.id}`);
-    return [sources[0], second];
+    // Move the other-source copy up to second place; every other copy keeps its place after it (no fallback is dropped).
+    return [sources[0], second, ...sources.slice(1).filter((s) => s !== second)].slice(0, MAX_SOURCES_PER_TRACK);
   }
 
   /**

@@ -459,7 +459,7 @@ test("F6: a record with an Easynews Music copy and a usenet copy answers both, t
   const h = setup([], () => ({ candidates: [] }));
   seedRecord(h, [recordRelease("plugin", "easy", 100), recordRelease("plugin", "easy2", 98), recordRelease("usenet", "news", 90)]);
   const r = h.resolver.resolve({ item: h.items["al-9"] });
-  assert.deepEqual(r.sources.map((s) => s.id), [EASY, NZB], h.logs.join("\n"));
+  assert.deepEqual(r.sources.map((s) => s.id), [EASY, NZB, "plg:community.easynews-music:easy2"], h.logs.join("\n"));
 });
 
 test("F6: a record whose copies all come from one source answers as before", () => {
