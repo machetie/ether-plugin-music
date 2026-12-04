@@ -27,6 +27,8 @@ export const KV_KEYS = {
   refusedFallback: "fb_refused_v1:",
   /** Releases (ids and files) the host refused for contradicting the answer, per track (24 h): never served to that track again. */
   trackHostRefused: "trk_hostref_v1:",
+  /** Usenet releases found unplayable for good (dead articles, no audio in a complete listing), one record of hashed ids (7 days). */
+  unplayable: "unplayable_v1:",
   unscored: "unscored_v1:",
   concertRelease: "concert_rel_v3:",
   concertStage: "concert_stage_v3:",

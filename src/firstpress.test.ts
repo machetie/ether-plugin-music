@@ -1,0 +1,186 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import type { CanonicalAlbum, HostEnv, KindItem, SourceQuery } from "./types.ts";
+import { KVCache, readSettings } from "./kv.ts";
+import { DeezerClient } from "./deezer.ts";
+import { MusicBrainzClient } from "./musicbrainz.ts";
+import { MusicCatalog } from "./catalog.ts";
+import { AlbumResolver, nonAlbumPostName, setMaxBlockingOpsPerCall } from "./resolver.ts";
+
+setMaxBlockingOpsPerCall(1000);
+
+const T0 = 1_760_000_000_000;
+const DAY = 24 * 60 * 60 * 1000;
+
+function albumOf(id: string): CanonicalAlbum {
+  return {
+    id, deezerAlbumId: 9, artistId: "ar-9", deezerArtistId: 9,
+    artistName: "Some Band", title: "Some Album", releaseDate: "2020-01-01", year: 2020, releaseType: "album",
+    genres: [], label: "", fans: 1, durationSec: 360, trackCount: 2, discCount: 1, coverXL: "", coverBig: "", curation: [],
+    tracks: [1, 2].map((n) => ({
+      id: `${id}-tr-${n}`, deezerTrackId: n, title: n === 1 ? "First Song" : "Second Song", disc: 1, trackNumber: n,
+      durationSec: 180, explicit: false, artistName: "Some Band",
+    })),
+  };
+}
+
+function itemOf(album: CanonicalAlbum): KindItem {
+  const tr = album.tracks[0];
+  return {
+    id: tr.id, level: "track", parentId: album.id, index: 1, title: tr.title, playable: true, year: album.year,
+    fields: { artistName: album.artistName, albumTitle: album.title, duration: tr.durationSec, disc: 1 },
+    hints: { albumId: album.id, deezerAlbumId: album.deezerAlbumId, artistName: album.artistName, albumTitle: album.title, year: album.year, releaseType: "album", disc: 1, trackNumber: 1, durationSec: 180 },
+  } as KindItem;
+}
+
+const cand = (title: string, x: string) => ({ title, nzbUrl: `https://indexer.example/nzb/${x}`, indexer: "NZBgeek", size: 60_000_000 });
+const GOOD = ["01 - First Song.flac", "02 - Second Song.flac"].map((path, index) => ({ index, path, size: 25_000_000 }));
+
+function setup(cands: unknown[], listingOf: (q: SourceQuery) => unknown, userSettings: Record<string, unknown> = {}, check?: (q: SourceQuery) => unknown) {
+  const kv = new Map<string, string>();
+  const calls: SourceQuery[] = [];
+  const logs: string[] = [];
+  let clock = T0;
+  const env: HostEnv = {
+    now: () => clock,
+    log: (...a: unknown[]) => { logs.push(a.map(String).join(" ")); },
+    kv: {
+      get: (k) => kv.get(k) ?? null,
+      put: (k, v) => { kv.set(k, v); },
+      delete: (k) => { kv.delete(k); },
+      list: (p = "") => Array.from(kv.keys()).filter((k) => k.startsWith(p)),
+    },
+    http: { fetch: () => ({ status: 404, headers: {}, body: "" }) },
+    settings: { get: () => userSettings },
+    sources: {
+      resolve: (q: SourceQuery) => {
+        calls.push(q);
+        if (q.kind === "indexers") return { candidates: [], indexers: [{ indexerId: "nzb1", indexer: "NZBgeek", kind: "newznab" }] } as never;
+        if (q.kind === "indexer_search") return { candidates: cands, indexers: [{ indexerId: "nzb1", status: "answered" }] } as never;
+        if (q.kind === "release_files") return listingOf(q) as never;
+        if (q.kind === "usenet_check" && check) return check(q) as never;
+        return { candidates: [] } as never;
+      },
+    },
+  } as unknown as HostEnv;
+  const cache = new KVCache(env);
+  const settings = { ...readSettings(env), enrichMusicBrainz: false };
+  const resolver = new AlbumResolver(env, cache, new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings as never), settings as never);
+  const items: Record<string, KindItem> = {};
+  for (const id of ["al-9", "al-10"]) {
+    const album = albumOf(id);
+    cache.set(`album_v2:${id}`, album, 100 * DAY);
+    items[id] = itemOf(album);
+  }
+  const play = (albumId: string) => {
+    let res = resolver.resolve({ item: items[albumId] });
+    for (let i = 0; i < 10 && res.pending; i++) res = resolver.resolve({ item: items[albumId] });
+    return res;
+  };
+  const press = (albumId: string) => {
+    let job = resolver.runAlbumResolveJob({ item: items[albumId] });
+    for (let i = 0; i < 12 && !job.done; i++) job = resolver.runAlbumResolveJob({ item: items[albumId] });
+    return job;
+  };
+  const listed = (nzb: string) => calls.filter((c) => c.kind === "release_files" && c.candidate?.nzbUrl === nzb).length;
+  return { press, play, calls, logs, kv, listed, advance: (ms: number) => { clock += ms; } };
+}
+
+const asListing = (q: SourceQuery, files: unknown[]) => ({ candidates: [{ ...(q.candidate as object), files }] });
+const NO_AUDIO = ["release.par2", "release.nfo", "release.sfv"].map((path, index) => ({ index, path, size: 1000 }));
+
+test("nonAlbumPostName: file-name posts match, a word containing par2 does not", () => {
+  assert.equal(nonAlbumPostName('"Iron Maiden - Fear of the dark [Flac].par2"'), ".par2");
+  assert.equal(nonAlbumPostName('"Iron Maiden - Fear of the dark [Flac].par2" Iron Maiden - Fear yEnc (1/9)'), ".par2");
+  assert.equal(nonAlbumPostName('[01/29] "The_Clash-Hits_Back.par2"'), ".par2");
+  assert.equal(nonAlbumPostName("Neu! - Neu! '75.vol00+01.PAR2"), ".par2");
+  assert.equal(nonAlbumPostName("Band - Album.vol03+04"), ".vol+");
+  for (const e of ["sfv", "nfo", "nzb", "jpg", "m3u"]) assert.equal(nonAlbumPostName(`Band - Album.${e}`), `.${e}`);
+  assert.equal(nonAlbumPostName("Spar2 Band - Album FLAC"), null);
+  assert.equal(nonAlbumPostName("Band - Par2 (2020) FLAC"), null);
+  assert.equal(nonAlbumPostName("Band-Album-WEB-FLAC-2020"), null);
+});
+
+const mixed = [cand("Some.Band-Some.Album-2020-FLAC.par2", "p"), cand("Some.Band-Some.Album-2020-FLAC-A", "a"), cand("Some.Band-Some.Album-2020-FLAC-B", "b")];
+const order = (h: ReturnType<typeof setup>) => h.calls.filter((c) => c.kind === "release_files").map((c) => String(c.candidate?.nzbUrl).split("/").pop());
+
+test("par2-named post is listed after the normal ones and the ranking line says so", () => {
+  const h = setup(mixed, (q) => asListing(q, NO_AUDIO));
+  h.press("al-9");
+  const o = order(h);
+  assert.ok(o.length >= 3, o.join(","));
+  assert.equal(o[o.length - 1], "p");
+  assert.ok(h.logs.some((l) => l.includes("candidates ranked") && l.includes("non-album name, demoted")), h.logs.join("\n"));
+  assert.ok(h.logs.some((l) => l.includes("nonAlbumDemoted=1")));
+});
+
+test("skipNonAlbumPosts=false: the post keeps its place (today's order), nothing is remembered", () => {
+  const h = setup(mixed, (q) => asListing(q, NO_AUDIO), { skipNonAlbumPosts: false });
+  h.press("al-9");
+  assert.equal(order(h)[0], "p");
+  assert.ok(!h.logs.some((l) => l.includes("demoted") || l.includes("nonAlbumDemoted")));
+  assert.ok(!Array.from(h.kv.keys()).some((k) => k.startsWith("unplayable_v1:")));
+  const before = h.listed("https://indexer.example/nzb/a");
+  h.advance(60_000);
+  h.press("al-10");
+  assert.ok(h.listed("https://indexer.example/nzb/a") > before, "listed again for the other album");
+});
+
+test("no audio in a complete plain listing: not listed again for album X or Y within 7 days, listed again after", () => {
+  const url = "https://indexer.example/nzb/a";
+  const h = setup([cand("Some.Band-Some.Album-2020-FLAC-A", "a")], (q) => asListing(q, NO_AUDIO));
+  h.press("al-9");
+  assert.equal(h.listed(url), 1);
+  assert.ok(Array.from(h.kv.keys()).some((k) => k.startsWith("unplayable_v1:")));
+  h.advance(60_000);
+  h.press("al-10");
+  assert.equal(h.listed(url), 1, "album Y");
+  h.advance(DAY);
+  h.press("al-9");
+  assert.equal(h.listed(url), 1, "album X, a day later");
+  h.advance(7 * DAY);
+  h.press("al-9");
+  assert.equal(h.listed(url), 2, "after 7 days");
+});
+
+test("multi-volume archive listing with 0 audio members is not remembered", () => {
+  const url = "https://indexer.example/nzb/a";
+  const vols = [1, 2, 3].map((n, index) => ({
+    index, path: `rel.part0${n}.rar`, size: 20_000_000,
+    ...(n === 1 ? { members: [{ path: "rel.nfo", size: 100 }, { path: "rel.sfv", size: 100 }] } : {}),
+  }));
+  const h = setup([cand("Some.Band-Some.Album-2020-FLAC-A", "a")], (q) => asListing(q, vols));
+  h.press("al-9");
+  assert.equal(h.listed(url), 1);
+  assert.ok(h.logs.some((l) => l.includes("has no audio members") && l.includes('"rel.nfo"')), h.logs.join("\n"));
+  assert.ok(!Array.from(h.kv.keys()).some((k) => k.startsWith("unplayable_v1:")));
+  h.advance(60_000);
+  h.press("al-10");
+  assert.equal(h.listed(url), 2, "listed again for the other album");
+});
+
+test("usenet_check archive_compressed is remembered; a transient answer is not", () => {
+  const url = "https://indexer.example/nzb/a";
+  const dead = (reason: string) => (_q: SourceQuery) => ({ candidates: [{ usenetCheck: { available: false, reason, checked: 10, missing: 10 } }] });
+  const h = setup([cand("Some.Band-Some.Album-2020-FLAC-A", "a")], (q) => asListing(q, GOOD), {}, dead("archive_compressed"));
+  h.play("al-9");
+  assert.equal(h.listed(url), 1);
+  h.advance(60_000);
+  h.play("al-10");
+  assert.equal(h.listed(url), 1);
+  const t = setup([cand("Some.Band-Some.Album-2020-FLAC-A", "a")], (q) => asListing(q, GOOD), {}, dead("timeout"));
+  t.play("al-9");
+  t.advance(60_000);
+  t.play("al-10");
+  assert.equal(t.listed(url), 2);
+});
+
+test("the unplayable store is capped, oldest out", () => {
+  const h = setup([cand("Some.Band-Some.Album-2020-FLAC-A", "a")], (q) => asListing(q, NO_AUDIO));
+  const old = Array.from({ length: 2005 }, (_, i) => [`id${i}`.padEnd(16, "0"), T0 - 1000 + i]);
+  h.kv.set("unplayable_v1:all", JSON.stringify({ v: { e: old }, exp: T0 + 7 * DAY }));
+  h.press("al-9");
+  const rec = JSON.parse(h.kv.get("unplayable_v1:all")!).v.e as Array<[string, number]>;
+  assert.equal(rec.length, 2000);
+  assert.equal(rec[0][0], old[6][0]);
+});

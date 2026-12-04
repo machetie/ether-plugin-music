@@ -321,6 +321,8 @@ export interface PluginSettings {
   listingProbe?: "auto" | "skip";
   /** 1 to 3: with more than 1, the next candidates' listings are started detached beside the one being listed. Default 1 (off). */
   resolverParallelListings?: number;
+  /** false: posts named like a single file (.par2, .sfv, ...) are not ranked last, and releases found unplayable are not remembered. Default on. */
+  skipNonAlbumPosts?: boolean;
   /** "on": the host's album-open call (prewarm route) resolves the album in the background. Default "off". */
   prewarmOnOpen?: "off" | "on";
 }

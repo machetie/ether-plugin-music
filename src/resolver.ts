@@ -356,6 +356,42 @@ function unscoredKey(albumId: string): string {
 function servedKey(itemId: string): string {
   return `${KV_KEYS.served}${itemId}`;
 }
+/** Days a release found unplayable for good is remembered, and the most entries kept (oldest out). */
+const UNPLAYABLE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_UNPLAYABLE_ENTRIES = 2000;
+const UNPLAYABLE_KEY = `${KV_KEYS.unplayable}all`;
+/** usenet_check reasons that say the release's articles are gone for good (not a busy host or a timeout). */
+const CONCLUSIVE_DEAD_REASON_RE = /archive_compressed|segment_absent_from_nzb|articles_missing/;
+
+/**
+ * Why a Usenet post's name says it is not an album, or null: the title is one file's name (`... [Flac].par2`,
+ * `.sfv`, `.nfo`, `.nzb`, `.jpg`, `.m3u`), bare or quoted as in a Usenet subject (`[01/29] "Name.par2" yEnc`),
+ * or it carries a par2 volume name (`.vol01+02`). The extension must end the name, so "par2" inside a word
+ * is not matched.
+ */
+export function nonAlbumPostName(title: string | undefined): string | null {
+  const t = String(title || "").trim();
+  if (!t) return null;
+  const EXT = "(par2|sfv|nfo|nzb|jpg|m3u)";
+  // The bare file name, or the file name in quotes as a Usenet subject carries it: `[01/29] "Name.par2" yEnc (1/9)`.
+  const ext = new RegExp(`\\.${EXT}["']?(?:\\s*(?:yEnc)?\\s*(?:\\(\\d+/\\d+\\))?)?$`, "i").exec(t) || new RegExp(`"[^"]*\\.${EXT}"`, "i").exec(t);
+  if (ext) return `.${ext[1].toLowerCase()}`;
+  if (/\.vol\d+\+\d+(?![a-z0-9])/i.test(t)) return ".vol+";
+  return null;
+}
+
+/** A short stable id of a candidate ref (the store keeps no NZB URLs): two 32-bit FNV-1a hashes. */
+function unplayableIdOf(ref: string): string {
+  let a = 0x811c9dc5;
+  let b = 0x01000193 ^ 0x9e3779b9;
+  for (let i = 0; i < ref.length; i++) {
+    const c = ref.charCodeAt(i);
+    a = Math.imul(a ^ c, 0x01000193) >>> 0;
+    b = Math.imul(b ^ c, 0x85ebca6b) >>> 0;
+  }
+  return a.toString(16).padStart(8, "0") + b.toString(16).padStart(8, "0");
+}
+
 function refusedFallbackKey(albumId: string): string {
   return `${KV_KEYS.refusedFallback}${albumId}`;
 }
@@ -428,6 +464,8 @@ export interface RankedCandidateLog {
   indexer?: string;
   size?: number;
   score: number;
+  /** Ranked last for a name that is one file (par2, sfv, ...). */
+  demoted?: boolean;
 }
 
 /**
@@ -439,7 +477,7 @@ export function formatRankedCandidates(albumId: string, query: "album" | "song",
   const rows = ranked.slice(0, 8).map((r, i) => {
     const name = String(r.title || "").replace(/\s+/g, " ").slice(0, 40);
     const mb = r.size && r.size > 0 ? Math.round(r.size / 1048576) : 0;
-    return `${i + 1}. "${name}"|${r.indexer || "?"}|${mb}MB|${Math.round(r.score)}`;
+    return `${i + 1}. "${name}"|${r.indexer || "?"}|${mb}MB|${Math.round(r.score)}${r.demoted ? "|non-album name, demoted" : ""}`;
   });
   const more = ranked.length > 8 ? ` (+${ranked.length - 8} more)` : "";
   return `resolve-album: ${albumId} ${query} candidates ranked: ${rows.join("; ")}${more}`;
@@ -3557,6 +3595,36 @@ export class AlbumResolver {
     return this.offerSources(item, sources, fresh.releases, this.repeatOf(item, excluded), albumId, excluded);
   }
 
+  /** The hashed ids of the Usenet releases remembered unplayable (7 days; one record, oldest out). */
+  private unplayableIds(): Set<string> {
+    const rec = this.cache.get<{ e?: unknown }>(UNPLAYABLE_KEY);
+    const now = this.env.now();
+    const out = new Set<string>();
+    if (rec && Array.isArray(rec.e)) {
+      for (const x of rec.e) {
+        if (Array.isArray(x) && typeof x[0] === "string" && typeof x[1] === "number" && now - x[1] < UNPLAYABLE_TTL_MS) out.add(x[0]);
+      }
+    }
+    return out;
+  }
+
+  /** Remembers a Usenet release as unplayable for 7 days, for every track and album. Only conclusive verdicts come here. */
+  private rememberUnplayable(cand: SourceCandidate, why: string): void {
+    if (this.settings.skipNonAlbumPosts === false || !isUsenetCandidate(cand)) return;
+    const id = unplayableIdOf(candidateRefOf(cand));
+    const now = this.env.now();
+    const rec = this.cache.get<{ e?: unknown }>(UNPLAYABLE_KEY);
+    const kept: Array<[string, number]> = [];
+    if (rec && Array.isArray(rec.e)) {
+      for (const x of rec.e) {
+        if (Array.isArray(x) && typeof x[0] === "string" && typeof x[1] === "number" && x[0] !== id && now - x[1] < UNPLAYABLE_TTL_MS) kept.push([x[0], x[1]]);
+      }
+    }
+    kept.push([id, now]);
+    this.cache.set(UNPLAYABLE_KEY, { e: kept.slice(-MAX_UNPLAYABLE_ENTRIES) }, UNPLAYABLE_TTL_MS);
+    this.env.log("info", `resolve-album: remembered unplayable usenet "${(cand.title || "").slice(0, 60)}" (${why}) for 7 days`);
+  }
+
   /** The refs of the archive fallbacks the host refused for this album (24 h). */
   private refusedFallbackRefs(albumId: string): Set<string> {
     const rec = this.cache.get<{ refs?: unknown }>(refusedFallbackKey(albumId));
@@ -5759,9 +5827,15 @@ export class AlbumResolver {
     const volumeRanked: Array<{ cand: SourceCandidate; score: number; volume: true }> = [];
     const droppedAtNames: DroppedCandidate[] = [];
     const leftover: SourceCandidate[] = [];
+    const skipNonAlbum = this.settings.skipNonAlbumPosts !== false;
+    const unplayableSet = skipNonAlbum ? this.unplayableIds() : new Set<string>();
     for (const cand of rawCandidates) {
       if (skipRefs.size > 0 && skipRefs.has(candidateRefOf(cand))) continue;
       const isUsenet = isUsenetCandidate(cand);
+      if (isUsenet && unplayableSet.size > 0 && unplayableSet.has(unplayableIdOf(candidateRefOf(cand)))) {
+        droppedAtNames.push({ name: cand.title || "", indexer: cand.indexer, reason: "remembered unplayable (7 days)" });
+        continue;
+      }
       if (!isUsenet && !cand.cached && !isPluginCandidate(cand)) {
         droppedAtNames.push({ name: cand.title || "", indexer: cand.indexer, reason: "uncached torrent" });
         continue;
@@ -5873,6 +5947,15 @@ export class AlbumResolver {
       });
     }
 
+    // Posts named like one file (.par2, .sfv, .vol01+02 ...) go after every other candidate: kept, not dropped,
+    // because an indexer sometimes names a whole release after its first file.
+    const nonAlbumNamed: Array<{ cand: SourceCandidate; score: number }> = [];
+    if (skipNonAlbum) {
+      for (let i = usenetDedup.length - 1; i >= 0; i--) {
+        if (nonAlbumPostName(usenetDedup[i].cand.title)) nonAlbumNamed.unshift(...usenetDedup.splice(i, 1));
+      }
+    }
+    const demotedSet = new Set(nonAlbumNamed);
     const ordered = [
       ...debridRanked.slice(0, 6),
       ...usenetDedup.slice(0, MAX_USENET_PROBES),
@@ -5880,16 +5963,17 @@ export class AlbumResolver {
       ...pluginRanked.slice(0, MAX_PLUGIN_PROBES),
       ...maybeRanked,
       ...volumeRanked.slice(0, MAX_VOLUME_PROBES),
+      ...nonAlbumNamed,
     ];
     this.env.log(
       "info",
-      `resolve-album: ${album.id} raw=${rawCandidates.length} debridChecked=${hashesToCheck.length} preRanked=${preRanked.length} debrid=${debridRanked.length} usenet=${usenetDedup.length} unconfirmedDebrid=${Math.min(4, unconfirmedDebrid.length)} plugin=${pluginRanked.length} maybe=${maybeRanked.length}/${maybes.length} volume=${Math.min(volumeRanked.length, MAX_VOLUME_PROBES)}${unscored > 0 ? ` unscored=${unscored}` : ""} took=${this.env.now() - startMs}ms`
+      `resolve-album: ${album.id} raw=${rawCandidates.length} debridChecked=${hashesToCheck.length} preRanked=${preRanked.length} debrid=${debridRanked.length} usenet=${usenetDedup.length} unconfirmedDebrid=${Math.min(4, unconfirmedDebrid.length)} plugin=${pluginRanked.length} maybe=${maybeRanked.length}/${maybes.length} volume=${Math.min(volumeRanked.length, MAX_VOLUME_PROBES)}${nonAlbumNamed.length > 0 ? ` nonAlbumDemoted=${nonAlbumNamed.length}` : ""}${unscored > 0 ? ` unscored=${unscored}` : ""} took=${this.env.now() - startMs}ms`
     );
     {
       const rankedLine = formatRankedCandidates(
         album.id,
         trackQuery ? "song" : "album",
-        ordered.map((r) => ({ title: r.cand.title, indexer: r.cand.indexer, size: r.cand.size, score: r.score }))
+        ordered.map((r) => ({ title: r.cand.title, indexer: r.cand.indexer, size: r.cand.size, score: r.score, ...(demotedSet.has(r) ? { demoted: true } : {}) }))
       );
       if (rankedLine) this.env.log("debug", rankedLine);
     }
@@ -5989,6 +6073,7 @@ export class AlbumResolver {
           "info",
           `resolve-album: drop dead usenet ${albumId} "${(cand.title || "").slice(0, 60)}" reason=${verdict.reason || "unavailable"} missing=${verdict.missing}/${verdict.checked} cached=${Boolean(verdict.cached)} playbackFailed=${Boolean(verdict.playbackFailed)} in ${this.env.now() - checkStartedAt}ms`
         );
+        if (CONCLUSIVE_DEAD_REASON_RE.test(String(verdict.reason || ""))) this.rememberUnplayable(cand, String(verdict.reason));
         return "dead";
       }
       this.env.log(
@@ -6262,6 +6347,10 @@ export class AlbumResolver {
         "debug",
         `resolve-album: archive ${album.id} "${(cand.title || "").slice(0, 60)}" exts=${archExts} vols=${archiveFiles.length} members=${totalMembers} audioMembers=${expandedAudioFiles.length} matched=${match.matched} reason=${match.reason || "ok"}`
       );
+      if (totalMembers > 0 && expandedAudioFiles.length === 0) {
+        const names = files.flatMap((f) => (Array.isArray(f.members) ? f.members.map((m) => String(m?.path || "")) : [])).filter(Boolean).slice(0, 10);
+        this.env.log("debug", `resolve-album: archive ${album.id} "${(cand.title || "").slice(0, 60)}" has no audio members; first ${names.length} of ${totalMembers}: ${names.map((n) => `"${n.slice(0, 80)}"`).join(", ")}`);
+      }
     }
 
     // Complete expanded member listing (single-volume archive — including inspected archives
@@ -6330,6 +6419,15 @@ export class AlbumResolver {
       if (!(match.partial && isUsenet && archiveFiles.length > 0 && !expandedCompleteListing)) return false;
     }
 
+    if (
+      !match.matched && isUsenet && files.length > 0 && (archiveFiles.length === 0 || expandedCompleteListing) &&
+      String(match.reason || "").includes("release contains no audio files") &&
+      !expandReleaseFiles(files).some((f) => audioFormatOfPath(f.path))
+    ) {
+      // A plain-file listing or a complete archive listing with no audio: nothing in this release can play, for any track.
+      // (A multi-volume archive listing is never complete here: the host may return only a prefix of its members.)
+      this.rememberUnplayable(cand, "no audio files in a complete listing");
+    }
     if (!match.matched && (!isUsenet || archiveFiles.length === 0 || expandedCompleteListing)) {
       this.env.log(
         "debug",
