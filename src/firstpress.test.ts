@@ -192,57 +192,120 @@ const nzbOf = (c: SourceQuery) => String(c.candidate?.nzbUrl).split("/").pop();
 const verdict = (available: boolean, reason?: string) => ({ candidates: [{ usenetCheck: { available, reason, checked: 10, missing: available ? 0 : 10 } }] });
 const flacA = "Some.Band-Some.Album-2020-FLAC-A";
 
-test("beside-check: a check that answers dead drops the candidate before its listing; the next one is listed in the same call", () => {
-  const h = setup(
-    [cand(flacA, "a"), cand("Some.Band-Some.Album-2020-FLAC-B", "b")],
-    (q) => asListing(q, GOOD),
-    {},
-    (q) => (nzbOf(q) === "a" ? verdict(false, "segment_absent_from_nzb") : verdict(true))
-  );
-  const res = h.play("al-9");
-  assert.equal(h.listed("https://indexer.example/nzb/a"), 0);
-  assert.ok(h.listed("https://indexer.example/nzb/b") >= 1);
-  assert.ok(res.sources.length > 0);
-  assert.ok(h.logs.some((l) => l.includes("drop dead usenet") && l.includes("beside the listing")), h.logs.join("\n"));
-  assert.ok(Array.from(h.kv.keys()).some((k) => k.startsWith("unplayable_v1:")), "conclusive reason remembered");
-  assert.ok(checks(h).every((c) => typeof c.timeoutMs === "number" && c.timeoutMs <= 500), "short wait: the host keeps the check running");
-});
+const PENDING = { started: true, candidates: [] };
+/** A listing the host answers "still running" until `after` listing asks have been made, then with GOOD. */
+const slowListing = (after: number) => {
+  let n = 0;
+  return (q: SourceQuery) => (++n < after ? PENDING : asListing(q, GOOD));
+};
+const order3 = (h: ReturnType<typeof setup>) => h.calls.map((c) => c.kind).filter((k) => k === "release_files" || k === "usenet_check");
 
-test("beside-check: a check still running when the listing is pending is polled; dead on the poll drops the candidate without re-asking the listing", () => {
+test("beside-check: no check starts with the listing; it starts on the poll after the listing went pending, and dead drops the candidate", () => {
   let asks = 0;
-  const h = setup(
-    [cand(flacA, "a")],
-    () => ({ started: true, candidates: [] }),
-    {},
-    () => (++asks === 1 ? { started: true, candidates: [] } : verdict(false, "articles_missing"))
-  );
+  const h = setup([cand(flacA, "a")], () => PENDING, {}, () => (++asks === 1 ? { started: true, candidates: [] } : verdict(false, "segment_absent_from_nzb")));
   const url = "https://indexer.example/nzb/a";
   const first = h.play("al-9");
   assert.equal(first.sources.length, 0);
   assert.equal(h.listed(url), 1);
-  assert.equal(asks, 1);
+  assert.equal(asks, 0, "no check before or with the listing");
+  assert.deepEqual(order3(h), ["release_files"]);
   h.advance(2500);
   h.play("al-9");
-  assert.equal(asks, 2, "polled once on the next call");
-  assert.equal(h.listed(url), 1, "the listing is not asked again after the check said dead");
-  assert.ok(h.logs.some((l) => l.includes("drop dead usenet") && l.includes("reason=articles_missing")), h.logs.join("\n"));
+  assert.equal(asks, 1, "started on the next poll");
+  assert.ok(checks(h).every((c) => typeof c.timeoutMs === "number" && c.timeoutMs <= 500));
+  h.advance(2500);
+  const listedBefore = h.listed(url);
+  h.play("al-9");
+  assert.equal(asks, 2, "re-asked once on the poll after");
+  assert.equal(h.listed(url), listedBefore, "the listing is not asked again after the check said dead");
+  assert.ok(h.logs.some((l) => l.includes("drop dead usenet") && l.includes("beside the listing")), h.logs.join("\n"));
+  assert.ok(Array.from(h.kv.keys()).some((k) => k.startsWith("unplayable_v1:")), "conclusive reason remembered");
+});
+
+test("beside-check: a dead answer on the first ask drops the candidate and the next one is listed", () => {
+  const h = setup(
+    [cand(flacA, "a"), cand("Some.Band-Some.Album-2020-FLAC-B", "b")],
+    (q) => (nzbOf(q) === "a" ? PENDING : asListing(q, GOOD)),
+    {},
+    (q) => (nzbOf(q) === "a" ? verdict(false, "segment_absent_from_nzb") : verdict(true))
+  );
+  h.play("al-9");
+  h.advance(2500);
+  const res = h.play("al-9");
+  assert.equal(h.listed("https://indexer.example/nzb/a"), 1, "listed once, never again");
+  assert.ok(h.listed("https://indexer.example/nzb/b") >= 1);
+  assert.ok(res.sources.length > 0);
 });
 
 test("beside-check: an ok check is reused after the match, no second check runs", () => {
-  const h = setup([cand(flacA, "a")], (q) => asListing(q, GOOD), {}, () => verdict(true));
+  const h = setup([cand(flacA, "a")], slowListing(3), {}, () => verdict(true));
+  h.play("al-9");
+  h.advance(2500);
+  h.play("al-9");
+  h.advance(2500);
   const res = h.play("al-9");
   assert.ok(res.sources.length > 0);
   assert.equal(checks(h).length, 1);
   assert.ok(h.logs.some((l) => l.includes("reused from the one started beside the listing")), h.logs.join("\n"));
 });
 
+test("beside-check: NinjaCentral candidates get no check beside the listing; the check after the match runs", () => {
+  const nc = { ...cand(flacA, "a"), indexer: "NinjaCentral" };
+  const h = setup([nc], slowListing(3), {}, () => verdict(true));
+  for (let i = 0; i < 4; i++) {
+    h.play("al-9");
+    h.advance(2500);
+  }
+  assert.deepEqual(order3(h).filter((k) => k === "usenet_check"), ["usenet_check"], "one check, after the files are known");
+  const firstCheck = order3(h).indexOf("usenet_check");
+  assert.ok(order3(h).slice(0, firstCheck).every((k) => k === "release_files"));
+  assert.ok(!h.logs.some((l) => l.includes("beside the listing")), h.logs.join("\n"));
+});
+
+test("beside-check: a check still running when the listing finishes; the match goes on and the after-match check is one more ask", () => {
+  let asks = 0;
+  const h = setup([cand(flacA, "a")], slowListing(2), {}, () => (++asks === 1 ? { started: true, candidates: [] } : verdict(true)));
+  h.play("al-9");
+  h.advance(2500);
+  const res = h.play("al-9"); // check started (still running) and the listing answers in the same call
+  assert.ok(res.sources.length > 0);
+  assert.equal(asks, 2, "one beside start, one after the match, no further beside re-ask");
+  assert.equal(checks(h).length, 2);
+  assert.ok(!h.logs.some((l) => l.includes("reused from the one started beside")), "not an ok yet, so not reused");
+});
+
+test("beside-check: after 3 beside-checks the reserved 4th check still runs after the match", () => {
+  const cs = ["a", "b", "c", "d"].map((x) => cand(`Some.Band-Some.Album-2020-FLAC-${x.toUpperCase()}`, x));
+  const seen = new Map<string, number>();
+  const h = setup(
+    cs,
+    (q) => {
+      const k = nzbOf(q)!;
+      const n = (seen.get(k) || 0) + 1;
+      seen.set(k, n);
+      // a, b, c: pending first then no audio; d: pending first then the good listing
+      return n < 2 ? PENDING : k === "d" ? asListing(q, GOOD) : asListing(q, NO_AUDIO);
+    },
+    {},
+    (q) => (nzbOf(q) === "d" ? verdict(true) : { started: true, candidates: [] })
+  );
+  for (let i = 0; i < 12; i++) {
+    h.play("al-9");
+    h.advance(2500);
+  }
+  const byCand = (k: string) => checks(h).filter((c) => nzbOf(c) === k).length;
+  const beside = ["a", "b", "c"].reduce((n, k) => n + Math.min(1, byCand(k)), 0);
+  assert.equal(beside, 3, "three beside-checks");
+  assert.ok(byCand("d") >= 1, "the reserved check ran after the match for d");
+  assert.ok(h.listed("https://indexer.example/nzb/d") >= 1);
+});
+
 test("beside-check: at most 3 of the album's 4 checks are spent beside listings, one stays for the final check", () => {
-  const many = ["a", "b", "c", "d", "e", "f"].map((x) => cand(`Some.Band-Some.Album-2020-FLAC-${x.toUpperCase()}`, x));
-  const h = setup(many, (q) => asListing(q, NO_AUDIO), {}, () => verdict(true));
-  h.play("al-9");
-  h.advance(60_000);
-  h.play("al-9");
-  assert.ok(h.calls.filter((c) => c.kind === "release_files").length >= 4, "more candidates listed than checked");
+  const many = ["a", "b", "c", "d"].map((x) => cand(`Some.Band-Some.Album-2020-FLAC-${x.toUpperCase()}`, x));
+  const seen = new Map<string, number>();
+  const h = setup(many, (q) => { const k = nzbOf(q)!; const n = (seen.get(k) || 0) + 1; seen.set(k, n); return n < 2 ? PENDING : asListing(q, NO_AUDIO); }, {}, () => verdict(true));
+  for (let i = 0; i < 6; i++) { h.play("al-9"); h.advance(2500); }
+  assert.ok(h.calls.filter((c) => c.kind === "release_files").length >= 4, "the 4th candidate listed without a beside-check");
   assert.equal(checks(h).length, 3);
 });
 

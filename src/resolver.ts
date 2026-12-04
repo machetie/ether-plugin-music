@@ -6171,7 +6171,8 @@ export class AlbumResolver {
   }
 
   /**
-   * checkBesideListing: a usenet_check for the candidate whose listing starts now. The host keeps a check that
+   * checkBesideListing: a usenet_check for the candidate whose listing the host is still running (asked on the poll after the
+   * listing started, never with it, so the NZB is fetched once). The host keeps a check that
    * outlasts the short wait running (it answers "started"); the next poll of the candidate asks again. "dead" when
    * the check says so: the candidate is dropped without waiting for its listing. An "ok" is kept for after the match.
    * At least one of the album's checks is left for that final check.
@@ -6179,7 +6180,14 @@ export class AlbumResolver {
   private checkBeside(stage: ResolveStage, cand: SourceCandidate, allowUsenetCheck: boolean): "dead" | "none" {
     if ((this.settings.checkBesideListing ?? checkBesideDefault) === false || !allowUsenetCheck || stage.usenetCheckDisabled || stage.besideOff) return "none";
     if (!cand.nzbUrl || !isUsenetCandidate(cand)) return "none";
+    // A metered indexer (NinjaCentral: 300 grabs a day): no check beside the listing. Its files are not known here, and a check that
+    // starts before the listing's NZB is in the vault fetches it a second time. The check after the match covers it.
+    if (/ninjacentral/i.test(`${cand.indexer || ""} ${cand.indexerId || ""}`)) return "none";
     const ref = candidateRefOf(cand);
+    // Only once the host's listing of this candidate is running ("listing still running on host"): its NZB fetch is then done or
+    // under way and the check finds the NZB in the vault. Never before or together with the listing's start.
+    const held = stage.pendingListing;
+    if (held?.ref !== ref || (held.last !== undefined && this.env.now() - held.last > PENDING_STALE_GAP_MS)) return "none";
     const map = stage.beside || (stage.beside = {});
     const rec = map[ref];
     if (rec?.s === "dead") return "dead";
