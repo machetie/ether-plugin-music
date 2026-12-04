@@ -627,7 +627,8 @@ test("AlbumResolver deduplicates scene Usenet reposts and prefers unpacked P2P F
 });
 
 test("AlbumResolver uses usenet_check to drop dead and playbackFailed NZBs before offering", () => {
-  const album = sampleDiscoveryAlbum();
+  // Discovery runs about an hour; the shared fixture's 1200 s would make these 1.1 and 1.2 GB packs "oversized".
+  const album = { ...sampleDiscoveryAlbum(), durationSec: 3660 };
   const deadFlac: SourceCandidate = {
     title: "Daft Punk - Discovery 2001 [24Bit-96kHz] FLAC [PMEDIA]",
     indexer: "NinjaCentral",
@@ -7946,4 +7947,40 @@ test("archive fallback: files with no title words and a format duplicate set do 
   ]) assert.equal(served(names), 1, `untitled files ${names[0]} say nothing against the album`);
   // The album twice, a FLAC folder and an MP3 folder with the same names: one set.
   assert.equal(served([...t.map((x, i) => `flac/${pad2(i + 1)} - ${x}.flac`), ...t.map((x, i) => `mp3/${pad2(i + 1)} - ${x}.mp3`)]), 1);
+});
+
+test("an oversized hi-res pack ranks below a normal-size copy, and is still accepted", () => {
+  // System of a Down shape: 24-bit LP rip of 2.1 GB (ratio ~6.8) against a 323 MB CD FLAC.
+  const album = { artistName: "System of a Down", title: "Toxicity", year: 2001, releaseType: "album" as const, durationSec: 2800 };
+  const expected = (album.durationSec * 950 * 1000) / 8;
+  const score = (title: string, size: number, a: Record<string, unknown> = {}) =>
+    preScoreAlbumCandidate({ title, nzbUrl: "https://x.test/1", indexer: "x", size }, { ...album, ...a }, "flac_preferred");
+  const lp = score("System of a Down - Toxicity (2001) [24-96 FLAC]", Math.round(expected * 6.8));
+  const cd = score("System of a Down - Toxicity (2001) FLAC", 323_000_000);
+  assert.equal(lp.accepted, true, lp.reasons.join(", "));
+  assert.equal(cd.accepted, true, cd.reasons.join(", "));
+  // 24-bit bonus: 105 vs 100 points at 0.45 = 2.25 before the penalty; penalty round((6.8-3)*4) = 15.
+  const bonus = (105 - 100) * 0.45;
+  assert.ok(Math.abs(lp.score - (cd.score + bonus - 15)) < 1e-9, `lp ${lp.score} cd ${cd.score}`);
+  assert.ok(cd.score > lp.score, `cd ${cd.score} lp ${lp.score}`);
+  assert.ok(lp.reasons.includes("oversized for the album (slow to list)"));
+  assert.ok(!cd.reasons.includes("oversized for the album (slow to list)"));
+  // The penalty is capped at 20: ratio 8.9 gives 20, not 24.
+  const big = score("System of a Down - Toxicity (2001) [24-96 FLAC]", Math.round(expected * 8.9));
+  const sameSize = score("System of a Down - Toxicity (2001) [24-96 FLAC]", Math.round(expected * 3));
+  assert.ok(Math.abs(sameSize.score - big.score - 20) < 1e-9);
+  // 24/96 at ratio 2.8: no penalty.
+  const normal = score("System of a Down - Toxicity (2001) [24-96 FLAC]", Math.round(expected * 2.8));
+  assert.ok(!normal.reasons.includes("oversized for the album (slow to list)"));
+  // One-track request and a box edition: no penalty.
+  const one = score("System of a Down - Toxicity (2001) [24-96 FLAC]", Math.round(expected * 6.8), { recording: true });
+  assert.ok(!one.reasons.includes("oversized for the album (slow to list)"));
+  const box = score("System of a Down - Toxicity (2001) [24-96 FLAC] Box Set", Math.round(expected * 6.8));
+  assert.ok(!box.reasons.includes("oversized for the album (slow to list)"), box.reasons.join(", "));
+  // The ranked debug line lists the penalised pack below the CD.
+  const line = formatRankedCandidates("al-1", "album", [
+    { title: "CD", indexer: "x", size: 323_000_000, score: cd.score },
+    { title: "LP", indexer: "x", size: Math.round(expected * 6.8), score: lp.score },
+  ])!;
+  assert.match(line, /1\. "CD".*; 2\. "LP"/);
 });

@@ -1481,6 +1481,13 @@ export function preScoreAlbumCandidate(
     if (ratio < 0.03 || (!fewTracks && !boxEdition && ratio > 9.0)) {
       return { accepted: false, score: 0.1, reasons: ["size outside plausible album range"] };
     }
+    // Accepted but far larger than a normal copy of the album (a 24-bit LP rip in 99 RAR volumes): its
+    // listing is slow and it is usually refused afterwards, so a normal-size copy goes first.
+    // No hi-res preference exists in QualityPreference, so there is no halved penalty.
+    if (!fewTracks && !boxEdition && ratio > 3) {
+      score -= Math.min(20, Math.round((ratio - 3) * 4));
+      reasons.push("oversized for the album (slow to list)");
+    }
   }
 
   return { accepted: true, score, reasons, ...(maybe ? { maybe: true } : {}), artistRatio };
