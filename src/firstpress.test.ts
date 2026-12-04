@@ -514,11 +514,12 @@ const SLSK = (title: string) => ({ title, indexer: "SlskSource", size: 25_000_00
  * A play whose album path is busy (its only candidate's listing never finishes) and whose song query is answered by
  * SlskSource from `songAt` ms on. The play is polled every 500 ms until it answers or `maxMs` pass.
  */
-function rescueHarness(o: { songAt: number; files?: Array<{ index: number; path: string; size: number }>; tracks?: number; settings?: Record<string, unknown>; maxMs?: number; listMs?: number }) {
+function rescueHarness(o: { songAt: number; files?: Array<{ index: number; path: string; size: number }>; tracks?: number; settings?: Record<string, unknown>; maxMs?: number; listMs?: number; refuseAfter?: [number, number] }) {
   const kv = new Map<string, string>();
   const calls: SourceQuery[] = [];
   const logs: string[] = [];
   let clock = T0;
+  let refusedN = 0;
   const files = o.files ?? [{ index: 0, path: "First Song.flac", size: 25_000_000 }];
   const env: HostEnv = {
     now: () => clock,
@@ -537,6 +538,8 @@ function rescueHarness(o: { songAt: number; files?: Array<{ index: number; path:
         if (q.kind === "indexers") return { candidates: [], indexers: [{ indexerId: "nzb1", indexer: "NZBgeek", kind: "newznab" }, { indexerId: "slsk", indexer: "SlskSource", kind: "plugin" }] } as never;
         if (q.kind === "indexer_search") {
           if (String(q.query).includes("First Song")) {
+            const age = clock - T0;
+            if (o.refuseAfter && age >= o.refuseAfter[0] && refusedN < o.refuseAfter[1] && ++refusedN) return { candidates: [], indexers: [{ indexerId: "nzb1", status: "answered" }, { indexerId: "slsk", indexer: "SlskSource", status: "skipped", reason: "background check cannot decide this source" }] } as never;
             if (clock - T0 < o.songAt) return { candidates: [], indexers: [{ indexerId: "nzb1", status: "answered" }, { indexerId: "slsk", status: "pending" }] } as never;
             return { candidates: [SLSK("Some Band - First Song [FLAC]")], indexers: [{ indexerId: "nzb1", status: "answered" }, { indexerId: "slsk", status: "answered" }] } as never;
           }
@@ -569,7 +572,7 @@ function rescueHarness(o: { songAt: number; files?: Array<{ index: number; path:
     res = resolver.resolve({ item });
   }
   const rescueLogs = () => logs.filter((l) => l.includes("first-press rescue at"));
-  return { res, logs, calls, cache, resolver, item, rescueLogs, age: () => clock - T0, step: () => { clock += 500; return resolver.resolve({ item }); } };
+  return { res, logs, calls, cache, refused: () => refusedN, resolver, item, rescueLogs, age: () => clock - T0, step: () => { clock += 500; return resolver.resolve({ item }); } };
 }
 
 test("F1b: album path busy at 15 s and SlskSource answers the song query: served by the rescue, the album's stage is kept", () => {
@@ -616,4 +619,21 @@ test("F1b: the rescue runs once per play: none found, later calls do not run it 
   for (let i = 0; i < 6; i++) h.step();
   assert.equal(h.rescueLogs().length, 1, "still one");
   assert.ok(h.calls.length >= before);
+});
+
+test("F1b: a rescue whose search the host refused runs again on a later call, serves once, and does not fire again", () => {
+  // The first song search at or after 15 s is refused (an unattended search); SlskSource answers the next one.
+  const h = rescueHarness({ songAt: 0, refuseAfter: [15_000, 1], maxMs: 14_000 });
+  assert.equal(h.res.sources.length, 0);
+  let served = h.res;
+  for (let i = 0; i < 40 && served.sources.length === 0; i++) served = h.step();
+  assert.equal(served.sources.length, 1, h.logs.filter((l) => /rescue|refus/.test(l)).join("\n"));
+  assert.equal(served.sources[0].release?.candidate?.indexer, "SlskSource");
+  assert.equal(h.refused(), 1, "the host refused the first rescue search");
+  // The retry comes on the next calls of the same play (here 3.5 s later), not once the play record has aged out.
+  assert.ok(h.age() < 30_000, `retried at ${h.age()}`);
+  const late = h.calls.filter((c) => c.kind === "indexer_search" && String(c.query).includes("First Song")).length;
+  assert.equal(late, 3, "song searches: the album path's first, the refused rescue's, the retry's: no call in between asked again");
+  assert.equal(h.rescueLogs().length, 1, "one served line");
+  assert.match(h.rescueLogs()[0], /served SlskSource/);
 });
