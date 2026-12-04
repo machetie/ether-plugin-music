@@ -359,6 +359,9 @@ function servedKey(itemId: string): string {
 function refusedFallbackKey(albumId: string): string {
   return `${KV_KEYS.refusedFallback}${albumId}`;
 }
+function hostRefusedKey(itemId: string): string {
+  return `${KV_KEYS.trackHostRefused}${itemId}`;
+}
 function rejectedKey(itemId: string): string {
   return `${KV_KEYS.trackRejected}${itemId}`;
 }
@@ -3380,6 +3383,8 @@ export class AlbumResolver {
     // costs the listener a source that plays.
     let known: { sources: PlayableSource[]; releases: VerifiedAlbumRelease[]; again: { refused: Set<string>; offered: string[] } | null } | null = null;
     let cached = this.cachedAlbum(albumId);
+    // A release the host refused for contradicting the answer is never served to this track again (any match type).
+    if (hostRefused.size > 0) this.noteHostRefused(item, hostRefused, cached && !cached.negative ? cached : null);
     const cold = !cached;
     // How the play started, noted on its first call only (not written by itself: it rides along with the next write).
     if (this.play && this.play.first === this.callAt && !this.play.path) this.play.path = cold ? "cold" : "cache";
@@ -3450,13 +3455,9 @@ export class AlbumResolver {
       } else {
         // The album was found but not this song on it: look for the song on its other releases.
         // A search that never finished is no verdict: a short answer, and nothing remembered.
-        return this.missOnAlbum(
-          item,
-          excluded,
-          albumId,
-          cached.searchIncomplete ? INCOMPLETE_EMPTY_TTL_SEC : NEGATIVE_RESPONSE_EMPTY_TTL_SEC,
-          Boolean(cached.searchIncomplete)
-        );
+        // The same where the host's refusals took the track's copies: a later press searches again.
+        const noVerdict = Boolean(cached.searchIncomplete) || this.hostRefusedIds(item).ids.size > 0;
+        return this.missOnAlbum(item, excluded, albumId, noVerdict ? INCOMPLETE_EMPTY_TTL_SEC : NEGATIVE_RESPONSE_EMPTY_TTL_SEC, noVerdict);
       }
     }
 
@@ -3543,14 +3544,8 @@ export class AlbumResolver {
       if (known) return this.offerSources(item, known.sources, known.releases, known.again, albumId, excluded);
       // A fresh album search ran in this call (and a resumed one has more to list): the song's
       // own search follows on the next call.
-      return this.missOnAlbum(
-        item,
-        excluded,
-        albumId,
-        fresh.searchIncomplete ? INCOMPLETE_EMPTY_TTL_SEC : NEGATIVE_RESPONSE_EMPTY_TTL_SEC,
-        Boolean(fresh.searchIncomplete),
-        true
-      );
+      const noVerdict = Boolean(fresh.searchIncomplete) || this.hostRefusedIds(item).ids.size > 0;
+      return this.missOnAlbum(item, excluded, albumId, noVerdict ? INCOMPLETE_EMPTY_TTL_SEC : NEGATIVE_RESPONSE_EMPTY_TTL_SEC, noVerdict, true);
     }
     return this.offerSources(item, sources, fresh.releases, this.repeatOf(item, excluded), albumId, excluded);
   }
@@ -4049,6 +4044,38 @@ export class AlbumResolver {
     return { refused: new Set([...rec.refused, ...rec.offered]), offered: rec.offered };
   }
 
+  /** What the host refused for this track as contradicting the answer (24 h): release ids as the host names them and as the plugin forms them. */
+  private hostRefusedIds(item: KindItem): { ids: Set<string> } {
+    const rec = this.cache.get<RejectedRecord>(hostRefusedKey(item.id));
+    if (!rec || typeof rec.at !== "number" || !Array.isArray(rec.ids) || this.env.now() - rec.at > REJECTED_TTL_MS) return { ids: new Set() };
+    return { ids: new Set(rec.ids.filter((x) => typeof x === "string")) };
+  }
+
+  /**
+   * client.host_refused only ever names sources the host refused with ErrPluginAnswer (the content contradicts the answer), so
+   * they are remembered per track for 24 h whatever kind of match they were: the ids as sent, the plugin's own ids of the
+   * sources they name in the album's record,. buildTrackSources then leaves them out.
+   */
+  private noteHostRefused(item: KindItem, hostRefused: Set<string>, cached: CachedAlbumResolution | null): void {
+    const known = this.hostRefusedIds(item);
+    const ids = new Set(known.ids);
+    for (const id of hostRefused) ids.add(id);
+    if (cached) {
+      const all = this.buildTrackSources(item, cached.releases, new Set(), cached.usenetExtra, true);
+      const kept = new Set(this.buildTrackSources(item, cached.releases, hostRefused, cached.usenetExtra, true).map((s) => s.id));
+      for (const s of all) {
+        if (kept.has(s.id)) continue;
+        ids.add(s.id);
+      }
+    }
+    if (ids.size === known.ids.size) return;
+    this.cache.set<RejectedRecord>(
+      hostRefusedKey(item.id),
+      { ids: [...ids].slice(-MAX_REJECTED_PER_TRACK * 4), at: this.env.now() },
+      REJECTED_TTL_MS
+    );
+  }
+
   /** The copies of this track the host refused (24 h), as source ids. */
   private rejectedIds(item: KindItem): Set<string> {
     const rec = this.cache.get<RejectedRecord>(rejectedKey(item.id));
@@ -4124,7 +4151,7 @@ export class AlbumResolver {
     // No verdict (MusicBrainz gave no answer, the play's searches used up, a search refused): asked again on a later press.
     if (this.searchRefused || this.searchCapped || (res.ttlSec ?? 0) <= INCOMPLETE_EMPTY_TTL_SEC) return { sources: [] };
     this.cache.set(guard, 1, FRESH_SEARCH_TTL_MS);
-    this.env.log("debug", `rejected-copy ${item.id} "${item.title}": no other copy found; the refused one is answered alone`);
+    this.env.log("debug", `rejected-copy ${item.id} "${item.title}": no other copy found; ${this.hostRefusedIds(item).ids.size > 0 ? "the host refused it for contradicting the answer, so nothing is answered" : "the refused one is answered alone"}`);
     return { sources: [] };
   }
 
@@ -6418,11 +6445,14 @@ export class AlbumResolver {
     releases: VerifiedAlbumRelease[],
     excluded: Set<string>,
     /** The record's extra Usenet fallback: added last, only when plugin sources are offered and no Usenet one is. */
-    usenetExtra?: VerifiedAlbumRelease
+    usenetExtra?: VerifiedAlbumRelease,
+    /** Without the track's host refusals (only noteHostRefused reads it so). */
+    ignoreHostRefused = false
   ): PlayableSource[] {
     const hints = (item.hints || {}) as Record<string, unknown>;
     const durationSec = Number(hints.durationSec || item.fields?.duration || 0) || undefined;
     const sources: PlayableSource[] = [];
+    const hostRef = ignoreHostRefused ? null : this.hostRefusedIds(item);
 
     // Whole albums first; then partial releases, a plain file before a member of an archive (a
     // box set's member is the likeliest to be another mix, and the host cannot always measure it).
@@ -6439,6 +6469,8 @@ export class AlbumResolver {
       // The extra fallback comes after every release, and only when it adds the Usenet source that is missing.
       if (extra && (!offeredPlugin || offeredUsenet)) continue;
       if (isReleaseExcluded(excluded, rel.releaseId, rel.candidate, i)) continue;
+      // The host refused this release for this track as contradicting the answer: removed, not demoted.
+      if (hostRef && hostRef.ids.size > 0 && isReleaseExcluded(hostRef.ids, rel.releaseId, rel.candidate, i)) continue;
       const trackMap = rel.tracks[item.id];
       if (!trackMap) continue;
 

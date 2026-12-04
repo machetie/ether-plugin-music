@@ -25,6 +25,8 @@ export const KV_KEYS = {
   trackRejected: "trk_rej_v1:",
   /** Archive-fallback releases the host refused for an album (24 h): a search for the album does not take them back. */
   refusedFallback: "fb_refused_v1:",
+  /** Releases (ids and files) the host refused for contradicting the answer, per track (24 h): never served to that track again. */
+  trackHostRefused: "trk_hostref_v1:",
   unscored: "unscored_v1:",
   concertRelease: "concert_rel_v3:",
   concertStage: "concert_stage_v3:",

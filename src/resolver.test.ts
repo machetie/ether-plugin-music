@@ -7825,6 +7825,83 @@ test("refused verified release keeps today's behaviour: answered alone again", (
   assert.deepEqual(h.play(item).sources.map((s) => s.id), [ghId]);
 });
 
+// ---- 0.3.3-local.54: a release the host refused for contradicting content is never served to that track again (any match type) ----
+
+const hostRefKey = (itemId: string): string => `${KV_KEYS.trackHostRefused}${itemId}`;
+
+test("host-refused verified release: not served to that track again, no other copy: empty and short, never answered alone", () => {
+  const { item, h, ghId, album, refusedPress } = excludeFastHarness(false, "12s");
+  assert.deepEqual(h.play(item).sources.map((s) => s.id), [ghId]);
+  for (const ms of [0, 20_000, 120_000]) {
+    advance(h, ms);
+    const r = refusedPress([ghId]);
+    assert.ok(!r.sources.some((s) => s.id === ghId), `host_refused press +${ms}\n${h.logs.join("\n")}`);
+    assert.ok((r.ttlSec ?? 0) <= 60, `short answer (${r.ttlSec})`);
+  }
+  assert.ok(h.cache.get(hostRefKey(item.id)), "the refusal is remembered per track");
+  // The host's later asks carry no exclusion at all.
+  for (const ms of [30_000, 120_000, 400_000]) {
+    advance(h, ms);
+    let r = h.play(item);
+    for (let i = 0; i < 14 && r.pending; i++) r = h.play(item);
+    assert.ok(!r.sources.some((s) => s.id === ghId), `plain press +${ms} serves the refused release\n${h.logs.join("\n")}`);
+    if (!r.pending) assert.ok((r.ttlSec ?? 0) <= 60, `short answer after +${ms} (${r.ttlSec})`);
+    const rec = h.cache.get<{ negative?: boolean; expiresAt: number }>(albumCacheKey(album.id));
+    assert.ok(!rec?.negative || rec.expiresAt - h.env.now() <= 60_000, "no long-lived negative for the album");
+  }
+  assert.ok(h.logs.every((l) => !/answered alone/.test(l)), h.logs.join("\n"));
+});
+
+test("host-refused partial release: same, a partial release is not served to that track again", () => {
+  const { item, h, put, album, ghId, refusedPress } = excludeFastHarness(false, "12s");
+  put([verifiedFor(album, "gh", { partial: true, trackIdx: 0 })]);
+  assert.deepEqual(h.play(item).sources.map((s) => s.id), [ghId]);
+  advance(h, 10_000);
+  assert.ok(!refusedPress([ghId]).sources.some((s) => s.id === ghId));
+  advance(h, 60_000);
+  let r = h.play(item);
+  for (let i = 0; i < 14 && r.pending; i++) r = h.play(item);
+  assert.ok(!r.sources.some((s) => s.id === ghId), h.logs.join("\n"));
+  assert.ok(h.logs.every((l) => !/answered alone/.test(l)), h.logs.join("\n"));
+});
+
+test("host-refused release: another release of the album that has the track is served", () => {
+  const { item, h, put, album, ghId, refusedPress } = excludeFastHarness(false, "12s");
+  put([verifiedFor(album, "gh", { all: true }), verifiedFor(album, "other", { all: true, score: 50 })]);
+  assert.equal(h.play(item).sources[0].id, ghId);
+  advance(h, 10_000);
+  assert.deepEqual(refusedPress([ghId]).sources.map((s) => s.id), ["nzb:https://nzb.test/other"]);
+  advance(h, 60_000);
+  assert.deepEqual(h.play(item).sources.map((s) => s.id), ["nzb:https://nzb.test/other"], "a later press without exclusion keeps it out");
+});
+
+test("host-refused release: another track of the same album still gets it (the memory is per track)", () => {
+  const { item, h, album, ghId, refusedPress } = excludeFastHarness(false, "12s");
+  const u = trackItemFor(album, 1);
+  assert.deepEqual(h.play(item).sources.map((s) => s.id), [ghId]);
+  refusedPress([ghId]);
+  assert.ok(!h.cache.get(hostRefKey(u.id)));
+  assert.deepEqual(h.play(u).sources.map((s) => s.id), [ghId], h.logs.join("\n"));
+});
+
+test("an exclude without host_refused (the user's own skip) records no refusal; the old behaviour stays", () => {
+  const { item, h, ghId, refusedPress } = excludeFastHarness(false, "12s");
+  h.play(item);
+  refusedPress([ghId], [ghId], []);
+  assert.equal(h.cache.get(hostRefKey(item.id)), null);
+});
+
+test("host-refused memory expires after 24 h", () => {
+  const { item, h, put, album, ghId, refusedPress } = excludeFastHarness(false, "12s");
+  h.play(item);
+  refusedPress([ghId]);
+  advance(h, 24 * 3_600_000 + 60_000);
+  put([verifiedFor(album, "gh", { all: true })]);
+  let r = h.play(item);
+  for (let i = 0; i < 14 && r.pending; i++) r = h.play(item);
+  assert.deepEqual(r.sources.map((s) => s.id), [ghId], h.logs.join("\n"));
+});
+
 // ---- review follow-up for 5b3fff4 ----
 
 test("sequel number: a dotted scene name is not a file name; count words after a number are not a sequel", () => {
