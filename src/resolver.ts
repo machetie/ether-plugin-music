@@ -1023,6 +1023,8 @@ interface ResolveStage {
   excludedSig: string;
   rawCandidateCount?: number;
   usenetChecksUsed?: number;
+  /** U6: the second listing was considered for this stage (once). */
+  secondListingDone?: boolean;
   /** U3.2: early checks (earlyCheckMs) this stage started; not part of usenetChecksUsed. */
   earlyChecksUsed?: number;
   usenetCheckDisabled?: boolean;
@@ -2976,6 +2978,8 @@ export class AlbumResolver {
   private earlyListings = new Map<string, ListedCandidate>();
   /** When a candidate's detached listing was started (ref -> ms). */
   private detachedAt = new Map<string, number>();
+  /** U6: album id -> time of its last second-listing start (one extra per album within DETACH_MEMORY_MS, across the album and song stages). */
+  private secondListingAt = new Map<string, number>();
   /** The host answered a detached ask with the full listing: not asked again by this resolver. */
   private detachOff = false;
   /** A listing of this call came back with probeSkipped (the host really skipped the probe). */
@@ -6969,6 +6973,9 @@ export class AlbumResolver {
         if (verdict === "dead") return "dead";
         // pluginCopyFirstCall: the Usenet listing is still running and a fast plugin copy is waiting to be listed: stop waiting here.
         if ((verdict === "none" || verdict === "running") && this.pluginCopyYield(earlyCtx.stage)) return "pending";
+        // U6 (secondListingAfterMs > 0): the leading listing is still running, so the next ranked Usenet candidate starts detached now.
+        // Any verdict but "dead" (a dead release returned above): the listing is still running either way.
+        if ((this.settings.secondListingAfterMs ?? 0) > 0) this.startSecondListing(earlyCtx.stage, this.env.now() - listAt);
         // U3.3: the check had no verdict because it was still running (a slow NZB fetch): join the listing until EARLY_RECHECK_AT_MS after its
         // start, then check once more. Only a "dead" answer drops the release, as with the first check.
         let rejoined = false;
@@ -7047,13 +7054,15 @@ export class AlbumResolver {
    * is a full listing (a cached one, or an old host that waited): it is kept and the feature is off for this process.
    * A rate-limit or any error: serial from then on for a minute.
    */
-  private startDetachedListings(stage: ResolveStage, fromIdx: number): void {
-    const n = Math.min(3, Math.max(1, Math.round(Number(this.settings.resolverParallelListings) || 1)));
-    if (n <= 1 || this.detachOff || this.env.now() < this.detachBlockedUntil) return;
+  private startDetachedListings(stage: ResolveStage, fromIdx: number, second = false): boolean {
+    const n = second ? 3 : Math.min(3, Math.max(1, Math.round(Number(this.settings.resolverParallelListings) || 1)));
+    if (n <= 1 || this.detachOff || this.env.now() < this.detachBlockedUntil) return false;
     for (let i = fromIdx + 1; i < stage.preRanked.length && i < fromIdx + n; i++) {
       const cand = stage.preRanked[i].cand;
       const ref = candidateRefOf(cand);
       if (!isUsenetCandidate(cand) || !cand.nzbUrl) continue;
+      // U6: a metered indexer (NinjaCentral, 300 grabs a day) is never started ahead of its turn.
+      if (second && /ninjacentral/i.test(`${cand.indexer || ""} ${cand.indexerId || ""}`)) return false;
       if (stage.listed?.ref === ref || this.earlyListings.has(ref)) continue;
       const at = this.detachedAt.get(ref);
       if (at !== undefined && this.env.now() - at < DETACH_MEMORY_MS) continue;
@@ -7065,6 +7074,7 @@ export class AlbumResolver {
         const res = this.env.sources.resolve(this.releaseFilesQuery(cand, true));
         if (res?.started === true) {
           this.env.log("debug", `resolve-album: listing of "${(cand.title || "").slice(0, 60)}" started detached`);
+          if (second) return true;
           continue;
         }
         const first = res?.candidates?.[0];
@@ -7076,17 +7086,39 @@ export class AlbumResolver {
         if (this.env.now() - askedAt >= DETACH_OLD_HOST_MS) {
           this.detachOff = true;
           this.env.log("debug", "resolve-album: the host answered a detached listing slowly with the listing itself; started listings are off");
-          return;
+          return false;
         }
+        if (second) return true;
         continue;
       } catch (err) {
         rethrowHostFault(err);
         this.detachedAt.delete(ref);
         this.detachBlockedUntil = this.env.now() + DETACH_BACKOFF_MS;
         this.env.log("debug", `resolve-album: detached listing refused (${String(err).slice(0, 100)}); listing one at a time`);
-        return;
+        return false;
       }
     }
+    return false;
+  }
+
+  /**
+   * U6 secondListingAfterMs: once per stage, after the leading Usenet listing was still running at its early check (and has run at least
+   * secondListingAfterMs), the next ranked Usenet candidate (within the next 3 shortlist places, never NinjaCentral) starts detached.
+   * At most one extra listing is in flight: inert when resolverParallelListings > 1 (that setting already starts them at t0) and when the
+   * stage holds a pending listing other than the leading one. The normal rank-order loop joins the started flight when it reaches it.
+   */
+  private startSecondListing(stage: ResolveStage, listedForMs: number): void {
+    if (stage.secondListingDone || listedForMs < (this.settings.secondListingAfterMs ?? 0)) return;
+    if ((Number(this.settings.resolverParallelListings) || 1) > 1) return;
+    if (!this.fast || !this.deadlineMode || this.backgroundJob || this.askActive || this.pcfYield) return;
+    stage.secondListingDone = true;
+    const albumKey = String(stage.album.id);
+    const prev = this.secondListingAt.get(albumKey);
+    if (prev !== undefined && this.env.now() - prev < DETACH_MEMORY_MS) return;
+    if (this.secondListingAt.size > 100) this.secondListingAt.clear();
+    if (!this.startDetachedListings(stage, stage.nextIdx - 1, true)) return;
+    this.secondListingAt.set(albumKey, this.env.now());
+    this.env.log("info", `resolve-album: second listing started after the first ran ${listedForMs}ms (secondListingAfterMs=${this.settings.secondListingAfterMs})`);
   }
 
   /** Keeps a candidate's listing and rewinds to it: its usenet_check runs first next slice. */

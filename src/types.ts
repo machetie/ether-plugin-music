@@ -346,6 +346,8 @@ export interface PluginSettings {
   checkBesideListing?: boolean;
   /** 0 or 500 to 5000, default 2500: a Usenet listing still running after this many ms gets a usenet_check in the same call; a dead release is dropped and the next one listed. 0 = no early check (the listing is waited for as before). */
   earlyCheckMs?: number;
+  /** U6: 0 (default) = off; else the next ranked Usenet candidate starts detached once the leading listing was still running after this many ms (500 to 10000). */
+  secondListingAfterMs?: number;
   /** "on": the host's album-open call (prewarm route) resolves the album in the background. Default "off". */
   prewarmOnOpen?: "off" | "on";
   /** "on" (default): in the first call of a play, a plugin copy of a fast-opening source is listed and may answer while a slow Usenet listing is still running. "off" = the Usenet listing is waited for as before. */

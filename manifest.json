@@ -242,6 +242,14 @@
           "minimum": 0,
           "maximum": 5000
         },
+        "secondListingAfterMs": {
+          "type": "integer",
+          "title": "Second listing when the first is slow (ms)",
+          "description": "0 (default) = off. 500 to 10000: when a Usenet listing is still running at its early check and has run at least this many ms, the next ranked Usenet candidate starts listing too (at most one extra at a time, never NinjaCentral). Does nothing when resolverParallelListings is above 1.",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 10000
+        },
         "prewarmOnOpen": {
           "type": "string",
           "title": "Resolve an album when it is opened",

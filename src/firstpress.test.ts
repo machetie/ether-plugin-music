@@ -1196,3 +1196,73 @@ test("U4: unknown size is not judged too small; settings read: on by default", (
   assert.equal(read({ demoteTrackPosts: "off" }).demoteTrackPosts, "off");
   assert.equal(read({ demoteTrackPosts: "junk" }).demoteTrackPosts, "on");
 });
+
+const readSettingsU6 = (v: Record<string, unknown>) => readSettings({ settings: { get: () => v } } as unknown as HostEnv);
+// ---- U6 secondListingAfterMs: the next ranked Usenet candidate starts detached when the first is still running ----
+
+/** The slow-first-listing scenario: A never answers inside its wait; every other listing is quick. Detached asks answer "started". */
+function slowFirst(settings: Record<string, unknown>, cands = [cand(flacA, "a"), cand(flacB, "b"), cand(flacC, "c")]) {
+  let h: ReturnType<typeof setup>;
+  h = setup(
+    cands,
+    (q) => {
+      if (q.detach) return PENDING;
+      if (nzbOf(q) === "a") { h.advance(q.timeoutMs ?? 0); return PENDING; }
+      return asListing(q, GOOD);
+    },
+    settings,
+    () => verdict(true),
+    "12s"
+  );
+  return h;
+}
+const detachedAsks = (h: ReturnType<typeof setup>) => h.calls.filter((c) => c.kind === "release_files" && c.detach).map((c) => nzbOf(c));
+
+test("U6: secondListingAfterMs is 0 (off) when absent, and kept inside 500..10000 otherwise", () => {
+  assert.equal(readSettingsU6({}).secondListingAfterMs, 0);
+  assert.equal(readSettingsU6({ secondListingAfterMs: "x" }).secondListingAfterMs, 0);
+  assert.equal(readSettingsU6({ secondListingAfterMs: 100 }).secondListingAfterMs, 500);
+  assert.equal(readSettingsU6({ secondListingAfterMs: 99999 }).secondListingAfterMs, 10000);
+  assert.equal(readSettingsU6({ secondListingAfterMs: 2500 }).secondListingAfterMs, 2500);
+});
+
+test("U6 off (setting absent): the slow-first scenario starts no detached listing and logs no second listing", () => withRealLimits(() => {
+  const h = slowFirst({});
+  h.resolver.resolve({ item: h.items["al-9"] });
+  assert.deepEqual(detachedAsks(h), [], "no detached ask");
+  assert.ok(!h.logs.some((l) => l.includes("second listing")), h.logs.join("\n"));
+  const off = slowFirst({ secondListingAfterMs: 0 });
+  off.resolver.resolve({ item: off.items["al-9"] });
+  assert.deepEqual(ORDER(off), ORDER(h), "the same host asks, in the same order, as with the setting absent");
+}));
+
+test("U6 on: after the early check says 'still running' the next ranked candidate starts detached; never a third", () => withRealLimits(() => {
+  const h = slowFirst({ secondListingAfterMs: 2000 });
+  h.resolver.resolve({ item: h.items["al-9"] });
+  assert.deepEqual(detachedAsks(h), ["b"], "exactly one extra listing, the next in rank order\n" + h.logs.join("\n"));
+  const order = ORDER(h);
+  assert.ok(order.indexOf("chk:a") >= 0 && h.calls.findIndex((c) => c.detach) > h.calls.findIndex((c) => c.kind === "usenet_check"), "started after the early check");
+  assert.ok(h.logs.some((l) => l.includes("second listing started")), h.logs.join("\n"));
+  for (let i = 0; i < 4; i++) h.resolver.resolve({ item: h.items["al-9"] });
+  assert.deepEqual(detachedAsks(h), ["b"], "later calls of the same stage do not start a third");
+}));
+
+test("U6 on: the listing is shorter than secondListingAfterMs: nothing starts", () => withRealLimits(() => {
+  const h = slowFirst({ secondListingAfterMs: 4000 });
+  h.resolver.resolve({ item: h.items["al-9"] });
+  assert.deepEqual(detachedAsks(h), []);
+}));
+
+test("U6 on: a NinjaCentral candidate next in rank stays serial (no detached start)", () => withRealLimits(() => {
+  const nc = { ...cand(flacB, "b"), indexer: "NinjaCentral" };
+  const h = slowFirst({ secondListingAfterMs: 2000 }, [cand(flacA, "a"), nc, cand(flacC, "c")]);
+  h.resolver.resolve({ item: h.items["al-9"] });
+  assert.ok(!detachedAsks(h).includes("b"), "NinjaCentral never starts ahead of its turn");
+}));
+
+test("U6 on with resolverParallelListings=2: the extra start is not added on top of that setting", () => withRealLimits(() => {
+  const h = slowFirst({ secondListingAfterMs: 2000, resolverParallelListings: 2 });
+  h.resolver.resolve({ item: h.items["al-9"] });
+  assert.ok(detachedAsks(h).length <= 1, detachedAsks(h).join(","));
+  assert.ok(!h.logs.some((l) => l.includes("second listing started")));
+}));
