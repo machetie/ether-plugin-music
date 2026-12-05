@@ -245,6 +245,9 @@ const MORE_PROBING_MAX_MS = 20_000;
 const REPEAT_MIN_GAP_MS = 5000;
 const REPEAT_WINDOW_MS = 60_000;
 const SERVED_TTL_MS = 5 * 60 * 1000;
+/** lossyUpgrade: an album's upgrade tries (KV key `upg:<albumId>`), kept this long. */
+const UPGRADE_TRIES_PREFIX = "upg:";
+const UPGRADE_TRIES_TTL_MS = 2 * 60 * 60 * 1000;
 /** A copy the host came back from with nothing else to play is offered last for this long (short, so a copy lost to a transient error returns soon). */
 const REJECTED_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_REJECTED_PER_TRACK = 8;
@@ -4485,9 +4488,9 @@ export class AlbumResolver {
   private offerSources(
     item: KindItem,
     sources: PlayableSource[],
-    _releases: VerifiedAlbumRelease[],
+    releases: VerifiedAlbumRelease[],
     again: { refused: Set<string>; offered: string[] } | null,
-    _albumId: string,
+    albumId: string,
     /** The exclusions of the request; given only where the answer may go looking for another copy (see otherCopiesFor). */
     excluded?: Set<string>
   ): KindResolveResponse {
@@ -4512,6 +4515,9 @@ export class AlbumResolver {
     }
     // The same cut on every call: what was not offered before first, then the earlier answer in its order.
     out = out.slice(0, MAX_SOURCES_PER_TRACK);
+    // lossyUpgrade on: each lossy source says so (copies, so a record's own objects stay as they were). Off: not one key is added.
+    const mark = this.provisionalMarks(item, out, releases, albumId);
+    if (mark) out = out.map((s, i) => (mark.flags[i] ? { ...s, provisional: true } : s));
     this.cache.set<ServedRecord>(servedKey(item.id), {
       at: this.env.now(),
       offered: out.map((s) => s.id),
@@ -4530,7 +4536,40 @@ export class AlbumResolver {
         `serve ${item.id} #${i + 1} (${tag}) "${String(rel?.candidate?.title || s.id).slice(0, 50)}" file="${String(rel?.fileHint || rel?.file || rel?.track?.title || "").slice(-50)}" dur=${s.durationSec ?? "?"}s tol=${s.durationToleranceSec ?? "none"}`
       );
     });
+    if (mark && mark.flags.some(Boolean)) this.env.log("debug", `provisional ${item.id} lead=${mark.leadTier} tries=${mark.tries}/${this.settings.lossyUpgradeTries ?? 4}`);
     return { sources: out, ttlSec: 3600 };
+  }
+
+  /** The album's upgrade tries (KV `upg:<albumId>`): how many upgrade tries it has had and when the last one was noted. */
+  upgradeState(albumId: string): { tries: number; at: number } {
+    const st = this.cache.get<{ tries: number; at: number }>(UPGRADE_TRIES_PREFIX + albumId);
+    const tries = Number(st?.tries);
+    return { tries: Number.isFinite(tries) && tries > 0 ? Math.floor(tries) : 0, at: Number(st?.at) || 0 };
+  }
+
+  /** One more upgrade try for the album, kept for 2 hours from now. Returns the count. */
+  noteUpgradeTry(albumId: string): number {
+    const tries = this.upgradeState(albumId).tries + 1;
+    this.cache.set(UPGRADE_TRIES_PREFIX + albumId, { tries, at: this.env.now() }, UPGRADE_TRIES_TTL_MS);
+    return tries;
+  }
+
+  /**
+   * lossyUpgrade: which of the answer's sources are provisional. A source is when its own tier (the release it came from;
+   * its mime when no release is known) is not flac/flac24 and all of these hold: the setting is on, qualityPreference is not
+   * lossless_only, the album has tries left, and its record is not exhausted without a queue left. A lossless source never is.
+   * Null with the setting off: nothing is read or written.
+   */
+  private provisionalMarks(item: KindItem, out: PlayableSource[], releases: VerifiedAlbumRelease[], albumId: string): { flags: boolean[]; leadTier: string; tries: number } | null {
+    if (this.settings.lossyUpgrade !== "on" || out.length === 0) return null;
+    const tierOf = (s: PlayableSource): string => releases.find((r) => r.releaseId === s.id)?.qualityTier ?? (/flac/i.test(s.mime || "") ? "flac" : "lossy");
+    const lossless = (t: string) => t === "flac" || t === "flac24";
+    const tiers = out.map(tierOf);
+    const tries = this.upgradeState(albumId).tries;
+    const rec = this.cache.get<CachedAlbumResolution>(albumCacheKey(albumId));
+    const done = !!rec?.exhausted && !(rec.upgradeQueue && rec.upgradeQueue.length > 0);
+    const on = this.settings.qualityPreference !== "lossless_only" && tries < (this.settings.lossyUpgradeTries ?? 4) && !done;
+    return { flags: tiers.map((t) => on && !lossless(t)), leadTier: tiers[0], tries };
   }
 
   /**

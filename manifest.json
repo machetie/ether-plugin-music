@@ -234,6 +234,26 @@
           "enum": ["off", "on"],
           "default": "off"
         },
+        "lossyUpgrade": {
+          "type": "string",
+          "title": "Keep looking for lossless after a lossy copy",
+          "description": "On: a lossy copy in an answer is marked provisional while a lossless copy may still be found, so an Ether that supports it can ask again later. Off (default) changes nothing. Needs an Ether that supports it; others ignore the mark.",
+          "kind": "select",
+          "options": [
+            { "value": "off", "label": "Off (today)" },
+            { "value": "on", "label": "On" }
+          ],
+          "enum": ["off", "on"],
+          "default": "off"
+        },
+        "lossyUpgradeTries": {
+          "type": "integer",
+          "title": "Lossless tries per album",
+          "description": "How many upgrade tries an album gets before its lossy copies stop being marked provisional. Counted per album, not per track.",
+          "minimum": 1,
+          "maximum": 6,
+          "default": 4
+        },
         "concertNewznabCategories": {
           "type": "string",
           "title": "Concert video indexer categories",

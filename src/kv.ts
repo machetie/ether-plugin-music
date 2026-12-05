@@ -179,6 +179,8 @@ export function readSettings(env: HostEnv, reqSettings?: Record<string, unknown>
     listNextAfterRefusal: base?.listNextAfterRefusal !== false,
     checkBesideListing: base?.checkBesideListing !== false,
     prewarmOnOpen: base?.prewarmOnOpen === "on" ? "on" : "off",
+    lossyUpgrade: base?.lossyUpgrade === "on" ? "on" : "off",
+    lossyUpgradeTries: Number.isFinite(Number(base?.lossyUpgradeTries)) && base?.lossyUpgradeTries !== null && base?.lossyUpgradeTries !== "" ? Math.min(6, Math.max(1, Math.round(Number(base?.lossyUpgradeTries)))) : 4,
     resolverBudget,
     resolverProbesPerCall,
     resolverProbeWorstMs,

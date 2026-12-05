@@ -194,6 +194,11 @@ export interface PlayableSource {
   url?: string;
   headers?: Record<string, string>;
   release?: ReleaseHint;
+  /**
+   * Set (true) only on a source whose own quality tier is lossy while `lossyUpgrade` is on and a lossless copy
+   * may still be found: the host may ask again later. Absent otherwise (never sent as false).
+   */
+  provisional?: boolean;
 }
 
 export interface KindResolveRequest {
@@ -202,6 +207,8 @@ export interface KindResolveRequest {
   partIndex?: number;
   client?: {
     exclude?: string[];
+    /** true: the call is an upgrade ask (the host looking for a lossless copy after a provisional answer). */
+    upgrade?: boolean;
     [key: string]: unknown;
   };
 }
@@ -337,6 +344,10 @@ export interface PluginSettings {
   checkBesideListing?: boolean;
   /** "on": the host's album-open call (prewarm route) resolves the album in the background. Default "off". */
   prewarmOnOpen?: "off" | "on";
+  /** "on": a lossy source is marked `provisional` in the answer while a lossless copy may still be found. Default "off" (nothing changes). */
+  lossyUpgrade?: "off" | "on";
+  /** 1 to 6, default 4: how many upgrade tries an album gets before its lossy sources stop being marked provisional. */
+  lossyUpgradeTries?: number;
 }
 
 export interface CanonicalTrack {
