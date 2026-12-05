@@ -2587,8 +2587,41 @@ test("titles: a trailing undefined/null/NaN left by upstream metadata is dropped
   assert.equal(coreTrackTitle("Null and Void"), "Null and Void");
   assert.equal(coreReleaseTitle("Undefined Behaviour"), "Undefined Behaviour");
   assert.equal(coreReleaseTitle("Abbey Road"), "Abbey Road");
-  const query = `${indexerQueryText("Квадраты Малевича")} ${indexerQueryText(coreReleaseTitle("Римейкер: undefined"))}`;
-  assert.equal(query, "Квадраты Малевича Римейкер");
+});
+
+test("titles: real titles ending in the word Null/Undefined/NaN keep it", () => {
+  for (const t of ["Not Null", "Return to Null", "Dividing by Null", "Hello Null", "Song - Null", "Song - Undefined", "Song: Null Island", "Song NaN Nation"]) {
+    assert.equal(coreReleaseTitle(t), t);
+    assert.equal(coreTrackTitle(t), t);
+  }
+  // The exact lowercase literals are junk after a plain space or a dash too.
+  assert.equal(coreReleaseTitle("Song undefined"), "Song");
+  assert.equal(coreReleaseTitle("Song - null"), "Song");
+  assert.equal(coreTrackTitle("Track NaN"), "Track");
+});
+
+test("a catalog title ending in ': undefined' is searched without the word (real query builder)", () => {
+  const album: CanonicalAlbum = { ...sampleDiscoveryAlbum(), id: "al-758425451", artistName: "Квадраты Малевича", title: "Римейкер: undefined", year: 2025 };
+  const queries: string[] = [];
+  const resolver = resolverFor(album, (q) => {
+    if (q.kind === "indexer_search") queries.push(q.query || "");
+    return { candidates: [] };
+  });
+  resolver.resolve({ item: trackItemFor(album, 0) });
+  assert.ok(queries.length > 0);
+  assert.ok(queries.includes("Квадраты Малевича Римейкер"), queries.join(" | "));
+  assert.ok(!queries.some((q) => /undefined/i.test(q) && !/one more time/i.test(q)), queries.join(" | "));
+});
+
+test("a real title ending in Null keeps the word in the album query (real query builder)", () => {
+  const album: CanonicalAlbum = { ...sampleDiscoveryAlbum(), id: "al-9999001", artistName: "Some Band", title: "Not Null", year: 2020 };
+  const queries: string[] = [];
+  const resolver = resolverFor(album, (q) => {
+    if (q.kind === "indexer_search") queries.push(q.query || "");
+    return { candidates: [] };
+  });
+  resolver.resolve({ item: trackItemFor(album, 0) });
+  assert.ok(queries.includes("Some Band Not Null"), queries.join(" | "));
 });
 
 test("search text: punctuation and accents in names, and tags a release name never carries", () => {
