@@ -248,6 +248,16 @@ const SERVED_TTL_MS = 5 * 60 * 1000;
 /** lossyUpgrade: an album's upgrade tries (KV key `upg:<albumId>`), kept this long. */
 const UPGRADE_TRIES_PREFIX = "upg:";
 const UPGRADE_TRIES_TTL_MS = 2 * 60 * 60 * 1000;
+/** An upgrade ask (client.upgrade on a track /resolve, lossyUpgrade on) ends its work inside this (the host caps the call at 9 s). */
+export const UPGRADE_ASK_BUDGET_MS = 7000;
+/** An upgrade ask starts another step only when this much time is left for it: one listing and (half of) a check. */
+const UPGRADE_ASK_NEXT_STEP_MS = 5000;
+/** The most steps (one host operation each) one ask runs. */
+const UPGRADE_ASK_MAX_STEPS = 6;
+/** The most usenet_check calls one ask makes. */
+const UPGRADE_ASK_MAX_CHECKS = 4;
+/** A play's stage written this recently is live: an ask yields to it. */
+const UPGRADE_YIELD_MS = 10_000;
 /** A copy the host came back from with nothing else to play is offered last for this long (short, so a copy lost to a transient error returns soon). */
 const REJECTED_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_REJECTED_PER_TRACK = 8;
@@ -997,6 +1007,8 @@ interface ResolveStage {
   trackPhase?: boolean;
   /** A resume of a record holding no lossless release: the stage goes on (the known copy answers meanwhile) until a lossless one is verified or MORE_PROBING_MAX_MS has passed. */
   upgrading?: boolean;
+  /** lossyUpgrade on: when a play (not an upgrade ask) last wrote this stage; an ask yields to a young one. */
+  touchedAt?: number;
   /** The plugin copy was promoted ahead of the queued candidates once: not again for this stage. */
   promoted?: boolean;
   /** The "listing more plugin copies as fallbacks" line was logged for this stage. */
@@ -2979,6 +2991,10 @@ export class AlbumResolver {
    * to the album's record when the play may answer from them (see missOnAlbum).
    */
   private holdKey = "";
+  /** An upgrade ask is running: its stage writes are not a play's. */
+  private askActive = false;
+  /** usenet_check calls the running ask may still make; null outside an ask. */
+  private askChecksLeft: number | null = null;
   /** The first-press rescue is running: its candidates are listed plugin copies first (cheap). */
   private rescueActive = false;
   /** The key of the held song record of the missOnAlbum call in progress (holdSongCopy=fast reads it). */
@@ -3332,6 +3348,12 @@ export class AlbumResolver {
     }
     const hints = (item.hints || {}) as Record<string, unknown>;
     if (!String(item.parentId || hints.albumId || "")) return this.resolveAlbumItem(req);
+
+    // lossyUpgrade on and the host's upgrade ask: not a play (no play record, no holds). Off: the flag is never read.
+    if (this.settings.lossyUpgrade === "on" && req.client?.upgrade === true) {
+      const answered = this.resolveUpgradeAsk(req);
+      if (answered) return answered;
+    }
 
     this.fast = true;
     this.beginPlay(item.id);
@@ -4809,12 +4831,113 @@ export class AlbumResolver {
 
     const existing = this.cachedAlbum(albumId);
     if (existing && (existing.negative || excluded.size === 0)) {
+      // lossyUpgrade on: a record that still holds no lossless copy and can go on gets one list-only step (below), so the next upgrade ask starts with listings done.
+      if (!(this.settings.lossyUpgrade === "on" && excluded.size === 0 && !existing.negative && this.upgradeCanGoOn(albumId, existing))) {
+        return { done: true, albumId, verifiedCount: existing.releases.length };
+      }
+      this.stepResolveAlbum(albumId, item, excluded, UPGRADE_STEP_BUDGET_MS, false, undefined, true);
+      this.persistUpgradeProgress(albumId);
       return { done: true, albumId, verifiedCount: existing.releases.length };
     }
 
     // Never run usenet_check during background/scheduled jobs (Ether enforces on-demand only).
     const step = this.stepResolveAlbum(albumId, item, excluded, 60_000, false);
     return { done: step.done, albumId, verifiedCount: step.verifiedCount };
+  }
+
+  /** Whether the album's record is one the upgrade work can still go on with: no lossless copy, search not at its end (or a queue left), tries left. */
+  private upgradeCanGoOn(albumId: string, rec: CachedAlbumResolution): boolean {
+    if (rec.negative || rec.releases.length === 0) return false;
+    if (rec.releases.some((r) => (r.qualityTier === "flac" || r.qualityTier === "flac24") && !r.isArchiveFallback && !r.isUnconfirmedDebridFallback)) return false;
+    if (rec.exhausted && !(rec.upgradeQueue && rec.upgradeQueue.length > 0)) return false;
+    return this.upgradeState(albumId).tries < (this.settings.lossyUpgradeTries ?? 4);
+  }
+
+  /** One usenet_check of an upgrade ask: false when the ask has used its allowance. Always true outside an ask. */
+  private takeAskCheck(): boolean {
+    if (this.askChecksLeft === null) return true;
+    if (this.askChecksLeft <= 0) return false;
+    this.askChecksLeft--;
+    return true;
+  }
+
+  /** A play of this track or a young stage of the album is live: the upgrade ask must not touch the album now. */
+  private playLiveFor(item: KindItem, albumId: string): boolean {
+    const now = this.env.now();
+    const rec = this.cache.get<PlayRecord>(playKey(item.id), { fresh: true });
+    if (rec && !rec.served && now - rec.last <= PLAY_GAP_MS) return true;
+    for (const key of [albumStageKey(albumId), albumStageKey(albumId) + `~held:${item.id}`]) {
+      const st = this.cache.get<ResolveStage>(key);
+      if (st && typeof st.touchedAt === "number" && now - st.touchedAt < UPGRADE_YIELD_MS) return true;
+    }
+    return false;
+  }
+
+  /** The record's answer for the track with nothing looked up; nothing known: an empty answer (never pending). The served memo is left as it was. */
+  private askAnswer(item: KindItem, albumId: string): KindResolveResponse {
+    const rec = this.cachedAlbum(albumId);
+    const sources = rec && !rec.negative ? this.buildTrackSources(item, rec.releases, new Set(), rec.usenetExtra) : [];
+    if (!rec || sources.length === 0) return { sources: [], ttlSec: INCOMPLETE_EMPTY_TTL_SEC };
+    const prior = this.cache.get<ServedRecord>(servedKey(item.id));
+    const res = this.offerSources(item, this.withSecondSource(sources, rec.releases), rec.releases, null, albumId);
+    if (prior) this.cache.set<ServedRecord>(servedKey(item.id), prior, Math.max(1000, SERVED_TTL_MS - Math.max(0, this.env.now() - prior.at)));
+    else this.cache.delete(servedKey(item.id));
+    return res.pending ? { sources: [], ttlSec: INCOMPLETE_EMPTY_TTL_SEC } : res;
+  }
+
+  /**
+   * lossyUpgrade on, client.upgrade true: the host's background ask for a better copy of a track whose answer was provisional.
+   * Answers at once from the record (no host call, no try counted) while a play is live, the tries are used up or the record
+   * cannot go on or already holds a lossless copy. Otherwise runs steps of the upgrade machinery (one host operation each,
+   * forced upgrade mode whether or not upgradeAt is due, no holds) while UPGRADE_ASK_BUDGET_MS allows, makes at most
+   * UPGRADE_ASK_MAX_CHECKS usenet_check calls, counts one try when it did host work, and answers the record: never pending.
+   * Null: the request carries exclusions, so it is an ordinary resolve.
+   */
+  private resolveUpgradeAsk(req: KindResolveRequest): KindResolveResponse | null {
+    const item = req.item;
+    const hints = (item.hints || {}) as Record<string, unknown>;
+    const albumId = String(item.parentId || hints.albumId || "");
+    const exclude = Array.isArray(req.client?.exclude) ? req.client!.exclude : [];
+    const refused = Array.isArray(req.client?.host_refused) ? req.client!.host_refused : [];
+    if (!albumId || exclude.length > 0 || refused.length > 0) return null;
+    if (this.playLiveFor(item, albumId)) {
+      this.env.log("debug", `upgrade-ask ${item.id}: a play is live; answering the record, nothing looked up`);
+      return this.askAnswer(item, albumId);
+    }
+    const rec = this.cachedAlbum(albumId);
+    if (rec && rec.negative) return this.askAnswer(item, albumId);
+    const hasRecord = !!rec && rec.releases.length > 0;
+    if (hasRecord ? !this.upgradeCanGoOn(albumId, rec!) : this.upgradeState(albumId).tries >= (this.settings.lossyUpgradeTries ?? 4)) {
+      return this.askAnswer(item, albumId);
+    }
+    const none = new Set<string>();
+    this.askActive = true;
+    this.askChecksLeft = UPGRADE_ASK_MAX_CHECKS;
+    // "Did host work" is read off the calls themselves (a listing started detached is not a blocking operation).
+    const realSources = this.env.sources;
+    let hostCalls = 0;
+    (this.env as { sources: HostEnv["sources"] }).sources = { ...realSources, resolve: (q: SourceQuery) => { hostCalls++; return realSources.resolve(q); } };
+    let step: { done: boolean; deferred?: boolean; inconclusive?: boolean; retryInMs?: number } | null = null;
+    let checksUsed = 0;
+    try {
+      for (let i = 0; i < UPGRADE_ASK_MAX_STEPS; i++) {
+        if (i > 0 && this.env.now() - this.callAt + UPGRADE_ASK_NEXT_STEP_MS > UPGRADE_ASK_BUDGET_MS) break;
+        step = this.stepResolveAlbum(albumId, item, none, UPGRADE_ASK_BUDGET_MS, true, undefined, hasRecord);
+        if (step.done || step.deferred || step.inconclusive || step.retryInMs !== undefined) break;
+      }
+      if (hasRecord && step && !step.done) this.persistUpgradeProgress(albumId);
+    } finally {
+      (this.env as { sources: HostEnv["sources"] }).sources = realSources;
+      checksUsed = UPGRADE_ASK_MAX_CHECKS - (this.askChecksLeft ?? UPGRADE_ASK_MAX_CHECKS);
+      this.askActive = false;
+      this.askChecksLeft = null;
+    }
+    // A refused search is no verdict and this answer is not a "preparing": the record's answer stands.
+    this.searchRefused = false;
+    const worked = hostCalls > 0;
+    const tries = worked ? this.noteUpgradeTry(albumId) : this.upgradeState(albumId).tries;
+    this.env.log("debug", `upgrade-ask ${item.id}: ${worked ? "worked" : "no host work"} tries=${tries}/${this.settings.lossyUpgradeTries ?? 4} checks=${checksUsed} took=${this.env.now() - this.callAt}ms`);
+    return this.askAnswer(item, albumId);
   }
 
   private cachedAlbum(albumId: string): CachedAlbumResolution | null {
@@ -5541,6 +5664,7 @@ export class AlbumResolver {
    * copy, what was listed and when the stage began beside it for ACCEPTED_KEEP_MS (restoreAccepted).
    */
   private saveStage(albumId: string, stage: ResolveStage): void {
+    if (this.settings.lossyUpgrade === "on" && !this.askActive) stage.touchedAt = this.env.now();
     this.cache.set(this.stageKeyOf(albumId), stage, STAGE_CACHE_TTL_MS);
     if (this.backgroundJob || !stage.wantedId || !stage.verified.some((v) => v.tracks[stage.wantedId!])) return;
     const kept: AcceptedCopies = {
@@ -6332,6 +6456,7 @@ export class AlbumResolver {
       deferrals[ref] = (deferrals[ref] || 0) + 1;
       return "defer";
     }
+    if (!this.takeAskCheck()) return "unknown";
     const checkAt = this.beginBlocking("long", `usenet_check "${cand.title}"`);
     const checkStartedAt = this.env.now();
 
@@ -6424,6 +6549,7 @@ export class AlbumResolver {
     if (rec?.s === "dead") return "dead";
     if (rec?.s === "ok") return "none";
     const startedAt = this.env.now();
+    if (!this.takeAskCheck()) return "none";
     if (rec) {
       if (rec.n >= MAX_BESIDE_ASKS || startedAt - rec.last < PENDING_REASK_MIN_MS) return "none";
     } else {

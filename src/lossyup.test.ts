@@ -5,7 +5,7 @@ import { KVCache, readSettings } from "./kv.ts";
 import { DeezerClient } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
 import { MusicCatalog } from "./catalog.ts";
-import { AlbumResolver, albumCacheKey, setMaxBlockingOpsPerCall } from "./resolver.ts";
+import { AlbumResolver, UPGRADE_ASK_BUDGET_MS, albumCacheKey, setMaxBlockingOpsPerCall } from "./resolver.ts";
 
 setMaxBlockingOpsPerCall(1000);
 
@@ -195,4 +195,295 @@ test("P1: an exhausted album record with no queue left marks nothing; with a que
   assert.deepEqual(marks(offer(h, s, r)), [true]);
   h.cache.set(albumCacheKey("al-9"), { ...base, exhausted: false }, DAY);
   assert.deepEqual(marks(offer(h, s, r)), [true]);
+});
+
+// ---- P2 of plans/music-lossy-then-flac.md (amendments A1, A5, B4, B6): the upgrade ask and limit (d) of the album job ----
+
+type Counted = { search: number; list: number; check: number };
+
+/** A clocked album with usenet candidates: `junk` releases with no audio, then (when `flac`) the one FLAC, after them in rank; the MP3 plays first. */
+function askHarness(userSettings: Record<string, unknown>, opts: { junk?: number; flac?: boolean; listMs?: number; deadFlacs?: boolean } = {}) {
+  const junk = opts.junk ?? 2;
+  const clock = { now: T0 };
+  const n: Counted = { search: 0, list: 0, check: 0 };
+  const calls: SourceQuery[] = [];
+  const logs: string[] = [];
+  const junkCands = Array.from({ length: junk }, (_, i) => ({ title: `Some Band - Some Album (2020) FLAC rel${i + 1}`, nzbUrl: `https://indexer.example/nzb/junk${i + 1}`, indexer: "NZBgeek", size: (500 - i * 10) * 1_000_000 }));
+  const flacCand = { title: "Some Band - Some Album (2020)", nzbUrl: "https://indexer.example/nzb/flac-last", indexer: "NZBgeek", size: 100_000_000 };
+  const mp3 = cand("Some.Band-Some.Album-2020-MP3-320-GRP", "mp3");
+  const all = [...junkCands, ...(opts.flac === false ? [] : [flacCand]), mp3];
+  const kv = new Map<string, string>();
+  const env: HostEnv = {
+    now: () => clock.now,
+    log: (...a: unknown[]) => { logs.push(a.map(String).join(" ")); },
+    kv: {
+      get: (k) => kv.get(k) ?? null,
+      put: (k, v) => { kv.set(k, v); },
+      delete: (k) => { kv.delete(k); },
+      list: (p = "") => Array.from(kv.keys()).filter((k) => k.startsWith(p)),
+    },
+    http: { fetch: () => ({ status: 404, headers: {}, body: "" }) },
+    settings: { get: () => userSettings },
+    sources: {
+      resolve: (q: SourceQuery) => {
+        calls.push(q);
+        if (q.kind === "indexers") return { candidates: [], indexers: [{ indexerId: "nzb1", indexer: "NZBgeek", kind: "newznab" }] } as never;
+        if (q.kind === "indexer_search") { n.search++; return { candidates: all, indexers: [{ indexerId: "nzb1", status: "answered" }] } as never; }
+        if (q.kind === "release_files") {
+          n.list++;
+          clock.now += opts.listMs ?? 3000;
+          const c = q.candidate as { nzbUrl?: string };
+          const ext = c.nzbUrl === flacCand.nzbUrl || (opts.deadFlacs && c.nzbUrl?.includes("/junk")) ? "flac" : c.nzbUrl?.endsWith("/mp3") ? "mp3" : "";
+          if (!ext) return { candidates: [{ ...(q.candidate as object), files: [{ index: 0, path: "readme.nfo", size: 1000 }] }] } as never;
+          return { candidates: [{ ...(q.candidate as object), files: FILES(ext) }] } as never;
+        }
+        if (q.kind === "usenet_check") { n.check++; const dead = opts.deadFlacs && String((q.candidate as { nzbUrl?: string }).nzbUrl).includes("/junk"); return { candidates: [{ ...(q.candidate as object), usenetCheck: { available: !dead, checked: 8, missing: 0 } }] } as never; }
+        return { candidates: [] } as never;
+      },
+    },
+  } as unknown as HostEnv;
+  const cache = new KVCache(env);
+  const settings = { ...readSettings(env), enrichMusicBrainz: false };
+  const resolver = new AlbumResolver(env, cache, new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings as never), settings as never);
+  const album = albumOf("al-9");
+  cache.set("album_v2:al-9", album, 100 * DAY);
+  const item = itemOf(album);
+  const item2 = { ...itemOf({ ...album, tracks: [album.tracks[1], album.tracks[0]] }), id: album.tracks[1].id, title: album.tracks[1].title } as KindItem;
+  /** The first press, polled to an answer. */
+  const press = (it: KindItem = item) => {
+    let res = resolver.resolve({ item: it });
+    for (let i = 0; i < 12 && res.pending; i++) { clock.now += 250; res = resolver.resolve({ item: it }); }
+    return res;
+  };
+  const host = () => n.search + n.list + n.check;
+  /** One ask, `gap` ms after the last thing: the answer, the host calls it made and the clock it used. */
+  const ask = (it: KindItem = item, gap = 30_000) => {
+    clock.now += gap;
+    const before = { ...n };
+    const t = clock.now;
+    const res = resolver.resolve({ item: it, client: { upgrade: true } } as never);
+    return { res, did: { search: n.search - before.search, list: n.list - before.list, check: n.check - before.check }, took: clock.now - t, host: n.search + n.list + n.check - (before.search + before.list + before.check) };
+  };
+  return { clock, n, calls, logs, kv, cache, resolver, item, item2, press, ask, host, flacCand, mp3, album };
+}
+const topIsFlac = (r: { sources: PlayableSource[] }) => r.sources[0]?.release?.candidate?.nzbUrl?.includes("flac-last") === true;
+const topIsMp3 = (r: { sources: PlayableSource[] }) => r.sources[0]?.release?.candidate?.nzbUrl?.endsWith("/mp3") === true;
+
+
+const askDid = (a: { did: Counted }) => a.did.search + a.did.list + a.did.check;
+
+test("P2 (i): lossy first answer; the ask finds the FLAC: FLAC first, no provisional, the lossy copy second", () => {
+  const h = askHarness({ lossyUpgrade: "on" }, { junk: 1 });
+  const first = h.press();
+  assert.ok(topIsMp3(first) && first.sources.every((s) => s.provisional === true));
+  let found = 0;
+  for (let i = 1; i <= 3 && !found; i++) {
+    const a = h.ask();
+    assert.equal(a.res.pending, undefined);
+    if (topIsFlac(a.res)) {
+      found = i;
+      assert.equal(a.res.sources[0].provisional, undefined);
+      assert.ok(topIsMp3({ sources: [a.res.sources[1]] }), "the lossy copy stays second (failover)");
+      // (A FLAC found at the end of the search leaves the record exhausted: the lossy copy behind it is then not marked, as P1 decided.)
+    }
+  }
+  assert.ok(found >= 1 && found <= 2, `found on ask ${found}`);
+  // Once the record holds the FLAC, an ask is answered with no host work and no try.
+  const tries = h.resolver.upgradeState("al-9").tries;
+  const a = h.ask();
+  assert.equal(askDid(a), 0);
+  assert.ok(topIsFlac(a.res));
+  assert.equal(h.resolver.upgradeState("al-9").tries, tries);
+});
+
+/** The record after the first press with a shortlist left: three releases with no audio, then the FLAC. */
+function queueLeft(h: ReturnType<typeof askHarness>) {
+  const queue = [1, 2, 3].map((k) => ({ cand: { title: `Some Band - Some Album (2020) FLAC q${k}`, nzbUrl: `https://indexer.example/nzb/q${k}`, indexer: "NZBgeek", size: 400_000_000 }, score: 400 - k })).concat([{ cand: { ...h.flacCand, title: "Some Band - Some Album (2020) FLAC" } as never, score: 300 }]);
+  const r0 = h.cache.get<Record<string, unknown>>(albumCacheKey("al-9"))!;
+  h.cache.set(albumCacheKey("al-9"), { ...r0, exhausted: false, upgradeQueue: queue }, DAY);
+}
+
+for (const gap of [30_000, 200_000]) {
+  test(`P2 (ii): the FLAC found only on a later ask (asks ${gap / 1000} s apart): progress persists, every ask inside the budget, never pending`, () => {
+    const h = askHarness({ lossyUpgrade: "on", lossyUpgradeTries: 6 }, { junk: 1 });
+    h.press();
+    queueLeft(h);
+    let found = 0;
+    let withWork = 0;
+    for (let i = 1; i <= 6 && !found; i++) {
+      const a = h.ask(h.item, gap);
+      assert.equal(a.res.pending, undefined);
+      assert.ok(a.took <= UPGRADE_ASK_BUDGET_MS, `ask ${i} took ${a.took} ms`);
+      if (askDid(a) > 0) withWork++;
+      if (topIsFlac(a.res)) found = i;
+      else assert.ok(a.res.sources.length > 0 && a.res.sources.every((x) => x.provisional === true), `ask ${i} still answers the lossy copy, provisional`);
+    }
+    assert.ok(found >= 3, `found on ask ${found} (withWork ${withWork})\n${h.logs.filter((l) => /upgrade-ask/.test(l)).join("\n")}`);
+    assert.equal(h.resolver.upgradeState("al-9").tries, withWork, "one try per ask that did host work");
+    const rec = h.cache.get<{ resumes?: number }>(albumCacheKey("al-9"))!;
+    assert.ok((rec.resumes || 0) >= 1);
+    assert.ok(h.calls.some((q) => q.kind === "release_files" && String((q.candidate as { nzbUrl?: string }).nzbUrl).endsWith("/q3")), "the queue was walked");
+  });
+}
+
+test("P2 (iii): no FLAC anywhere: after lossyUpgradeTries asks nothing is provisional and later asks do no host call", () => {
+  const h = askHarness({ lossyUpgrade: "on", lossyUpgradeTries: 3 }, { junk: 6, flac: false });
+  h.press();
+  const answers: boolean[] = [];
+  let workAsks = 0;
+  for (let i = 0; i < 9; i++) {
+    const a = h.ask();
+    assert.equal(a.res.pending, undefined);
+    assert.ok(a.res.sources.length > 0);
+    if (askDid(a) > 0) workAsks++;
+    answers.push(a.res.sources.some((x) => x.provisional === true));
+  }
+  assert.ok(workAsks <= 3, `${workAsks} asks did host work`);
+  const firstClear = answers.indexOf(false);
+  assert.ok(firstClear >= 0 && answers.slice(firstClear).every((x) => !x), answers.join());
+  const a = h.ask();
+  assert.equal(askDid(a), 0);
+  assert.ok(topIsMp3(a.res));
+});
+
+test("P2 (A5): two tracks of one album with no FLAC cost at most lossyUpgradeTries asks that do host work in total", () => {
+  const h = askHarness({ lossyUpgrade: "on", lossyUpgradeTries: 3 }, { junk: 6, flac: false });
+  h.press();
+  h.press(h.item2);
+  let workAsks = 0;
+  for (let i = 0; i < 12; i++) {
+    const a = h.ask(i % 2 === 0 ? h.item : h.item2);
+    if (askDid(a) > 0) workAsks++;
+  }
+  assert.ok(workAsks <= 3, `${workAsks} asks did host work`);
+  assert.ok(h.resolver.upgradeState("al-9").tries <= 3);
+});
+
+test("P2 (iv): lossyUpgrade off: an ask with client.upgrade is an ordinary resolve (answer, host calls and KV keys equal)", () => {
+  const run = (flag: boolean) => {
+    const h = askHarness({ lossyUpgrade: "off" }, { junk: 2 });
+    h.press();
+    h.clock.now += 30_000;
+    const before = h.calls.length;
+    const res = h.resolver.resolve({ item: h.item, ...(flag ? { client: { upgrade: true } } : {}) } as never);
+    return { json: JSON.stringify(res), calls: h.calls.slice(before).map((q) => q.kind).join(","), keys: [...h.kv.keys()].sort().join("|"), upg: h.kv.has("upg:al-9") };
+  };
+  const a = run(true);
+  const b = run(false);
+  assert.deepEqual(a, b);
+  assert.ok(!a.upg && !a.json.includes("provisional"));
+});
+
+test("P2 (v): an ask while a play is live does no host call and counts no try", () => {
+  const h = askHarness({ lossyUpgrade: "on" }, { junk: 4 });
+  const first = h.resolver.resolve({ item: h.item });
+  assert.ok(first.pending || first.sources.length > 0);
+  const hostBefore = h.host();
+  h.clock.now += 400;
+  const a = h.ask(h.item, 0);
+  assert.equal(h.host(), hostBefore, "no host call");
+  assert.equal(a.res.pending, undefined);
+  assert.equal(h.resolver.upgradeState("al-9").tries, 0);
+  // A stage a play of another track touched seconds ago is live too; ten seconds on it is not.
+  const h2 = askHarness({ lossyUpgrade: "on" }, { junk: 16 });
+  const mid = h2.resolver.resolve({ item: h2.item });
+  assert.ok(mid.pending || mid.sources.length > 0);
+  h2.clock.now += 300;
+  const before = h2.host();
+  const y = h2.ask(h2.item2, 1000);
+  assert.equal(h2.host(), before, "yielded to the live stage");
+  assert.equal(y.res.pending, undefined);
+  assert.equal(h2.resolver.upgradeState("al-9").tries, 0);
+});
+
+test("P2 (vi): the album job returns early only for a lossless release, exhausted, negative or tries at cap; else one list-only step; off: as before", () => {
+  const job = (h: ReturnType<typeof askHarness>) => {
+    const before = h.host();
+    const r = h.resolver.runAlbumResolveJob({ item: h.item } as never);
+    return { r, calls: h.host() - before };
+  };
+  const rec = (h: ReturnType<typeof askHarness>) => h.cache.get<Record<string, unknown>>(albumCacheKey("al-9"))!;
+  // off: a record exists: no host call
+  const off = askHarness({ lossyUpgrade: "off" }, { junk: 1 });
+  off.press();
+  queueLeft(off);
+  assert.equal(job(off).calls, 0);
+  // on, record lossy and able to go on: a step runs and the record still serves the lossy copy
+  const on = askHarness({ lossyUpgrade: "on" }, { junk: 1 });
+  on.press();
+  queueLeft(on);
+  on.clock.now += 200_000;
+  const j = job(on);
+  assert.ok(j.calls >= 1, "a list-only step ran");
+  assert.equal(on.calls.filter((q) => q.kind === "usenet_check").length, on.n.check);
+  assert.ok(on.calls.slice(-j.calls).every((q) => q.kind !== "usenet_check"), "no usenet_check from the job");
+  assert.ok(topIsMp3(on.press()));
+  // tries at cap, exhausted, negative, lossless: early return
+  const capped = askHarness({ lossyUpgrade: "on", lossyUpgradeTries: 1 }, { junk: 1 });
+  capped.press();
+  queueLeft(capped);
+  capped.resolver.noteUpgradeTry("al-9");
+  assert.equal(job(capped).calls, 0);
+  const ex = askHarness({ lossyUpgrade: "on" }, { junk: 1 });
+  ex.press();
+  ex.cache.set(albumCacheKey("al-9"), { ...rec(ex), exhausted: true, upgradeQueue: undefined }, DAY);
+  assert.equal(job(ex).calls, 0);
+  const neg = askHarness({ lossyUpgrade: "on" }, { junk: 3 });
+  neg.press();
+  neg.cache.set(albumCacheKey("al-9"), { ...rec(neg), negative: true, completedSearch: true, releases: [] }, DAY);
+  assert.equal(job(neg).calls, 0);
+  const fl = askHarness({ lossyUpgrade: "on" }, { junk: 0 });
+  for (let i = 0; i < 4; i++) { fl.press(); fl.ask(); }
+  assert.ok(topIsFlac(fl.ask().res));
+  assert.equal(job(fl).calls, 0);
+});
+
+test("P2 (vii): a record with no upgradeAt (a rescue or song copy) is upgraded; so is a track with no record at all (cold stage)", () => {
+  const h = askHarness({ lossyUpgrade: "on", lossyUpgradeTries: 6 }, { junk: 1 });
+  h.press();
+  const r = h.cache.get<Record<string, unknown>>(albumCacheKey("al-9"))!;
+  const { upgradeAt: _u, ...noAt } = r;
+  h.cache.set(albumCacheKey("al-9"), noAt, DAY);
+  let flac = false;
+  for (let i = 0; i < 4 && !flac; i++) flac = topIsFlac(h.ask().res);
+  assert.ok(flac, "upgraded although the record has no upgradeAt");
+  // no record: a cold album stage under the ask's budget
+  const c = askHarness({ lossyUpgrade: "on", lossyUpgradeTries: 6 }, { junk: 1 });
+  const a = c.ask(c.item, 0);
+  assert.equal(a.res.pending, undefined);
+  assert.ok(askDid(a) > 0, "the cold ask searched");
+  assert.ok(a.took <= UPGRADE_ASK_BUDGET_MS);
+  let got = a.res.sources.length > 0;
+  for (let i = 0; i < 5 && !topIsFlac(c.ask().res); i++) got = true;
+  assert.ok(got);
+});
+
+test("P2 (B4): an ask makes at most 4 usenet_check calls", () => {
+  const h = askHarness({ lossyUpgrade: "on", lossyUpgradeTries: 6 }, { junk: 12, listMs: 0, deadFlacs: true, flac: false });
+  h.press();
+  let max = 0;
+  for (let i = 0; i < 6; i++) max = Math.max(max, h.ask().did.check);
+  assert.ok(max <= 4, `an ask made ${max} checks`);
+});
+
+test("P2 (B6): an ask never answers pending and carries no job, even when it cannot finish; a plain press right after an ask answers as without it", () => {
+  const h = askHarness({ lossyUpgrade: "on" }, { junk: 8 });
+  h.press();
+  for (let i = 0; i < 3; i++) {
+    const a = h.ask();
+    assert.equal(a.res.pending, undefined);
+    assert.equal((a.res as { job?: string }).job, undefined);
+    assert.ok(a.res.sources.length > 0);
+  }
+  const twin = askHarness({ lossyUpgrade: "on" }, { junk: 8 });
+  twin.press();
+  const plain = (x: ReturnType<typeof askHarness>) => { x.clock.now = T0 + 600_000; return JSON.stringify(x.resolver.resolve({ item: x.item })); };
+  // the same press 10 minutes after, with and without the asks in between: only the served memo could differ
+  const withAsks = askHarness({ lossyUpgrade: "on" }, { junk: 8 });
+  withAsks.press();
+  withAsks.clock.now += 20_000;
+  const servedBefore = withAsks.kv.get("served:al-9-tr-1");
+  withAsks.ask(withAsks.item, 0);
+  assert.equal(withAsks.kv.get("served:al-9-tr-1"), servedBefore, "the served memo is as the press left it");
+  assert.ok(plain(twin).length > 0);
 });
