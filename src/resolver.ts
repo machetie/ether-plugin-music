@@ -239,6 +239,14 @@ const BESIDE_CHECK_WORST_MS = 400;
 /** earlyCheckMs: how long the early usenet_check asks the host to wait, and the least call time that must remain for it. */
 const EARLY_CHECK_WAIT_MS = 1000;
 const EARLY_CHECK_MIN_LEFT_MS = 300;
+/**
+ * U3.2: early checks are counted apart from the album's MAX_USENET_CHECKS_PER_ALBUM (the after-match and beside checks keep their allowance).
+ * The host limits a plugin's usenet_check to 20 a minute on a play call (host_kinds.go DefaultUsenetCheckPerMin, one token per ask whatever the
+ * answer): at most this many early checks go out in one call and in one stage (a press), so a press with an album and a song stage stays well under it.
+ * See orchestration/artifacts/flawless/rerunfix-u3-u4.md.
+ */
+const MAX_EARLY_CHECKS_PER_CALL = 4;
+const MAX_EARLY_CHECKS_PER_STAGE = 6;
 /** What an unset checkBesideListing means (on). Only tests that pin the earlier behaviour change it. */
 let checkBesideDefault = true;
 export function setCheckBesideDefault(on: boolean): void {
@@ -1003,6 +1011,8 @@ interface ResolveStage {
   excludedSig: string;
   rawCandidateCount?: number;
   usenetChecksUsed?: number;
+  /** U3.2: early checks (earlyCheckMs) this stage started; not part of usenetChecksUsed. */
+  earlyChecksUsed?: number;
   usenetCheckDisabled?: boolean;
   /** release_files of the candidate at nextIdx whose usenet_check was deferred to this slice. */
   listed?: ListedCandidate;
@@ -6829,7 +6839,8 @@ export class AlbumResolver {
     // listing has run earlyCheckMs, and the host joins a running NZB fetch or reads the vault (orchestration/artifacts/check-first/vault.md).
     const ref = candidateRefOf(cand);
     if (stage.beside?.[ref] || stage.pendingListing?.ref === ref) return 0;
-    if ((stage.usenetChecksUsed || 0) > MAX_USENET_CHECKS_PER_ALBUM - 2) return 0;
+    // U3.2: own caps (per call, per stage) instead of the album's check allowance, so the third and later listing of a press are checked too.
+    if ((this.callStats.ce ?? 0) >= MAX_EARLY_CHECKS_PER_CALL || (stage.earlyChecksUsed || 0) >= MAX_EARLY_CHECKS_PER_STAGE) return 0;
     // Inside an upgrade ask the last check stays for the check after the match.
     if (this.askChecksLeft !== null && this.askChecksLeft <= 1) return 0;
     const lim = this.limits();
@@ -6853,7 +6864,7 @@ export class AlbumResolver {
     const wait = Math.min(EARLY_CHECK_WAIT_MS, left);
     if (wait < EARLY_CHECK_MIN_LEFT_MS || !this.canStart("short", wait)) return "none";
     if (!this.takeAskCheck()) return "none";
-    stage.usenetChecksUsed = (stage.usenetChecksUsed || 0) + 1;
+    stage.earlyChecksUsed = (stage.earlyChecksUsed || 0) + 1;
     this.callStats.cb++;
     this.callStats.ce++;
     const map = stage.beside || (stage.beside = {});

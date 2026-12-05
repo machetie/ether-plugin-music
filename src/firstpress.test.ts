@@ -740,20 +740,41 @@ test("earlyCheckMs: checkBesideListing=false keeps today's order (no early check
   assert.equal(releaseAsks(h)[0].timeoutMs, 9000);
 }));
 
-test("earlyCheckMs: at most 3 of the album's 4 checks go to early checks; the 4th candidate gets the whole wait", () => withRealLimits(() => {
+test("U3.2: early checks are counted apart from the album's checks; the call's operation quota still bounds them (3 of 4 candidates at 4 probes)", () => withRealLimits(() => {
   let h: ReturnType<typeof setup>;
   h = setup(
     ["a", "b", "c", "d"].map((x) => cand(`Some.Band-Some.Album-2020-FLAC-${x.toUpperCase()}`, x)),
-    (q) => { h.advance(q.timeoutMs ?? 0); return PENDING; },
+    (q) => { if (nzbOf(q) !== "d") { h.advance(q.timeoutMs ?? 0); return PENDING; } return asListing(q, GOOD); },
     { resolverProbesPerCall: 4 },
-    () => verdict(false, "segment_absent_from_nzb"),
-    "30s"
+    (q) => (nzbOf(q) === "d" ? verdict(true) : verdict(false, "segment_absent_from_nzb")),
+    "40s"
   );
+  const res = h.play("al-9");
+  assert.ok(res.sources.length > 0, h.logs.join("\n"));
+  assert.deepEqual(checks(h).map((c) => nzbOf(c)), ["a", "b", "c", "d"], "three early checks, then the check after the match");
+  assert.ok(!h.logs.some((l) => /verified unchecked/.test(l)));
+  const stage = h.cache.get<{ usenetChecksUsed?: number; earlyChecksUsed?: number }>(albumStageKey("al-9"));
+  if (stage) {
+    assert.equal(stage.earlyChecksUsed, 3);
+    assert.equal(stage.usenetChecksUsed, 1, "the album's own count holds only the check after the match");
+  }
+}));
+
+test("U3.2: the early check no longer waits on the album's 4 checks, only on its own caps (4 per call, 6 per stage)", () => withRealLimits(() => {
+  const h = setup([cand(flacA, "a")], () => PENDING, {}, () => verdict(true), "12s");
   h.resolver.resolve({ item: h.items["al-9"] });
-  assert.equal(checks(h).length, 3);
-  const d = releaseAsks(h).find((c) => nzbOf(c) === "d");
-  assert.ok(d, "the fourth candidate was listed");
-  assert.ok(d!.timeoutMs! > 2500, `d waits for the budget: ${d!.timeoutMs}`);
+  const r = h.resolver as unknown as { earlyCheckWait: (stage: unknown, c: unknown, allow: boolean) => number; blockingOps: number; callAt: number; callStats: { ce: number } };
+  const fresh = (extra: Record<string, unknown> = {}) => ({ usenetChecksUsed: 4, earlyChecksUsed: 0, ...extra });
+  const z = cand(flacC, "z");
+  r.blockingOps = 1; r.callAt = h.now(); r.callStats.ce = 0;
+  assert.equal(r.earlyCheckWait(fresh(), z, true), 2500, "album checks all used: the early check is still allowed");
+  assert.equal(r.earlyCheckWait(fresh({ earlyChecksUsed: 5 }), z, true), 2500);
+  assert.equal(r.earlyCheckWait(fresh({ earlyChecksUsed: 6 }), z, true), 0, "stage cap");
+  r.callStats.ce = 3;
+  assert.equal(r.earlyCheckWait(fresh(), z, true), 2500);
+  r.callStats.ce = 4;
+  assert.equal(r.earlyCheckWait(fresh(), z, true), 0, "call cap");
+  r.callStats.ce = 0;
 }));
 
 test("earlyCheckMs: a check that answers 'started' falls to the pending path; the check is not asked again in the call", () => withRealLimits(() => {
