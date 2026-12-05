@@ -999,3 +999,22 @@ test("stalled: a plugin copy accepted earlier in the play goes ahead of the Usen
   const usenetCp = firstListed({ "nzb:https://indexer.example/nzb/zz": { a: 1000 } });
   assert.ok(usenetCp.candidate?.nzbUrl, "a Usenet accepted copy does not change the order");
 }));
+
+// ---- U5: a copy accepted for a play is not held for a second one past 30 s of play age ----
+
+test("U5: an archive fallback accepted at +38 s of the play answers in that call; at play start the second candidate is still listed", () => {
+  const vols = [1, 2, 3].map((n, index) => ({ index, path: `rel.part0${n}.rar`, size: 20_000_000 }));
+  const run = (ageMs: number) => {
+    const h = setup([cand(flacA, "a"), cand("Some.Band-Some.Album-2020-FLAC-B", "b")], (q) => asListing(q, vols), {}, () => verdict(true), "12s");
+    if (ageMs > 0) h.cache.set(`${KV_KEYS.play}al-9-tr-1`, { first: h.now() - ageMs, last: h.now() - 1000, queries: {} }, DAY);
+    const res = h.resolver.resolve({ item: h.items["al-9"] });
+    return { h, res, listings: releaseAsks(h).length };
+  };
+  const late = run(38_000);
+  assert.ok(late.res.sources.length > 0 && !late.res.pending, JSON.stringify(late.res).slice(0, 300) + "\n" + late.h.logs.join("\n"));
+  assert.equal(late.listings, 1, "no second listing past 30 s\n" + late.h.logs.join("\n"));
+  assert.ok(late.h.logs.some((l) => l.includes("holding for a second copy stops at play age")), late.h.logs.join("\n"));
+  const early = run(0);
+  assert.equal(early.listings, 2, "a fresh play still looks at the second candidate\n" + early.h.logs.join("\n"));
+  assert.ok(!early.h.logs.some((l) => l.includes("holding for a second copy stops")));
+});

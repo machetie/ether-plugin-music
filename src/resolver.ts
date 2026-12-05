@@ -244,6 +244,8 @@ export function setCheckBesideDefault(on: boolean): void {
 }
 /** Probing for a second source beside a lone partial or archive-member one stops after this long. */
 const MORE_PROBING_MAX_MS = 20_000;
+/** A copy accepted for a play (a verified one, or an archive/debrid fallback) is not held for a second one past this play age: Ether gives up on the press at 45 s (rerun 2026-12-06, press 3). */
+const PLAY_HOLD_MAX_MS = 30_000;
 /** A request for a track this soon after the last answer for it is the host asking again (not at once, not much later). */
 const REPEAT_MIN_GAP_MS = 5000;
 const REPEAT_WINDOW_MS = 60_000;
@@ -5657,6 +5659,11 @@ export class AlbumResolver {
         this.pcfLog(stage, serving);
         break;
       }
+      // U5: past PLAY_HOLD_MAX_MS of the play, what is accepted (a verified copy, else an archive or debrid fallback) goes out now instead of waiting for a second one.
+      if (this.playHoldExpired() && (serving.length > 0 || (stage.archiveFallbacks?.length ?? 0) > 0 || (stage.debridFallbacks?.length ?? 0) > 0)) {
+        this.env.log("debug", `resolve-album: ${albumId} holding for a second copy stops at play age ${this.env.now() - (this.play?.first ?? this.callAt)}ms (verified=${serving.length} fallbacks=${(stage.archiveFallbacks?.length ?? 0) + (stage.debridFallbacks?.length ?? 0)})`);
+        break;
+      }
       if (pluginFallbacks === 0 && this.fast && this.settings.holdWeakCopy === "fast" && serving.length > 0 && stage.nextIdx > 0 && this.enoughServing(stage, serving)) break;
       // The song's query, the play may answer from it now: what is verified goes out, no further listing.
       if (pluginFallbacks === 0 && stage.trackPhase && serving.length > 0 && (this.songMayAnswer() || this.fastSongCopy(stage, serving.length))) {
@@ -6756,6 +6763,12 @@ export class AlbumResolver {
     const v = serving[0];
     this.pcfLogged = true;
     this.env.log("info", `plugin-copy-first-call ${stage.wantedTitle || stage.wantedId || stage.album.id} source=${v.candidate?.pluginRelease?.plugin || "?"} at=${this.env.now() - (this.play?.first ?? this.callAt)}`);
+  }
+
+  /** U5: the play is older than PLAY_HOLD_MAX_MS (a play call, not a background job or an upgrade ask). */
+  private playHoldExpired(): boolean {
+    if (!this.fast || this.backgroundJob || this.askActive || !this.play) return false;
+    return this.env.now() - this.play.first >= PLAY_HOLD_MAX_MS;
   }
 
   /** A plugin copy of this play passed listing and matching for the wanted track (play.cp holds its ref): "stalled" needs 1 slice, not STALL_SLICES. */
