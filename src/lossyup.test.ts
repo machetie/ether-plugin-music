@@ -5,7 +5,7 @@ import { KVCache, readSettings } from "./kv.ts";
 import { DeezerClient } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
 import { MusicCatalog } from "./catalog.ts";
-import { AlbumResolver, UPGRADE_ASK_BUDGET_MS, albumCacheKey, setMaxBlockingOpsPerCall } from "./resolver.ts";
+import { AlbumResolver, UPGRADE_ASK_BUDGET_MS, albumCacheKey, albumStageKey, setMaxBlockingOpsPerCall } from "./resolver.ts";
 
 setMaxBlockingOpsPerCall(1000);
 
@@ -202,7 +202,7 @@ test("P1: an exhausted album record with no queue left marks nothing; with a que
 type Counted = { search: number; list: number; check: number };
 
 /** A clocked album with usenet candidates: `junk` releases with no audio, then (when `flac`) the one FLAC, after them in rank; the MP3 plays first. */
-function askHarness(userSettings: Record<string, unknown>, opts: { junk?: number; flac?: boolean; listMs?: number; deadFlacs?: boolean } = {}) {
+function askHarness(userSettings: Record<string, unknown>, opts: { junk?: number; flac?: boolean; listMs?: number; deadFlacs?: boolean; onList?: () => void; throwOnSlow?: boolean } = {}) {
   const junk = opts.junk ?? 2;
   const clock = { now: T0 };
   const n: Counted = { search: 0, list: 0, check: 0 };
@@ -231,7 +231,15 @@ function askHarness(userSettings: Record<string, unknown>, opts: { junk?: number
         if (q.kind === "indexer_search") { n.search++; return { candidates: all, indexers: [{ indexerId: "nzb1", status: "answered" }] } as never; }
         if (q.kind === "release_files") {
           n.list++;
-          clock.now += opts.listMs ?? 3000;
+          opts.onList?.();
+          const dur = opts.listMs ?? 3000;
+          const to = (q as { timeoutMs?: number }).timeoutMs;
+          if (to !== undefined && dur > to) {
+            if (opts.throwOnSlow) { clock.now += 9000; throw new Error("host killed the call"); }
+            clock.now += to;
+            return { candidates: [], started: true } as never;
+          }
+          clock.now += dur;
           const c = q.candidate as { nzbUrl?: string };
           const ext = c.nzbUrl === flacCand.nzbUrl || (opts.deadFlacs && c.nzbUrl?.includes("/junk")) ? "flac" : c.nzbUrl?.endsWith("/mp3") ? "mp3" : "";
           if (!ext) return { candidates: [{ ...(q.candidate as object), files: [{ index: 0, path: "readme.nfo", size: 1000 }] }] } as never;
@@ -517,4 +525,91 @@ test("P2 follow-up: a partial, archive-member, archive-fallback, unconfirmed, ot
     const flac = { releaseId: "rel-a", qualityTier: "flac", score: 100, tracks: tr, ...c } as unknown as VerifiedAlbumRelease;
     assert.equal(ids(offer(h, sources, [lossy, flac])), "rel-b,rel-a", JSON.stringify(c));
   }
+});
+
+test("P2 review 1: a host call that would take 20 s: the ask returns within its budget and the try is counted at the start", () => {
+  const h = askHarness({ lossyUpgrade: "on" }, { junk: 1, listMs: 20_000 });
+  h.press();
+  queueLeft(h);
+  const a = h.ask();
+  assert.ok(a.took <= UPGRADE_ASK_BUDGET_MS, `took ${a.took}`);
+  assert.equal(a.res.pending, undefined);
+  assert.ok(a.res.sources.length > 0);
+  assert.equal(h.resolver.upgradeState("al-9").tries, 1);
+  // The host kills the call at its own cap: the ask throws, and the try was counted all the same.
+  const k = askHarness({ lossyUpgrade: "on" }, { junk: 1, listMs: 20_000, throwOnSlow: true });
+  k.press();
+  queueLeft(k);
+  k.clock.now += 30_000;
+  try { k.resolver.resolve({ item: k.item, client: { upgrade: true } } as never); } catch { /* killed */ }
+  assert.equal(k.resolver.upgradeState("al-9").tries, 1);
+});
+
+test("P2 review 2: a press that touches the album's stage mid-ask stops the ask; the press's stage and the record are left as the press had them", () => {
+  let touch: (() => void) | null = null;
+  const h = askHarness({ lossyUpgrade: "on", lossyUpgradeTries: 6 }, { junk: 1, onList: () => touch?.() });
+  h.press();
+  queueLeft(h);
+  const recBefore = JSON.stringify(h.cache.get(albumCacheKey("al-9")));
+  let marked = false;
+  touch = () => {
+    if (marked) return;
+    marked = true;
+    const st = h.cache.get<Record<string, unknown>>(albumStageKey("al-9"));
+    assert.ok(st, "the ask's stage exists when its listing runs");
+    h.cache.set(albumStageKey("al-9"), { ...st, touchedAt: h.clock.now + 1, pressMarker: 42 }, 120_000);
+  };
+  const calls0 = h.host();
+  const a = h.ask();
+  assert.equal(a.res.pending, undefined);
+  assert.equal(h.host() - calls0, 1, "one listing, then it stopped");
+  assert.equal(h.cache.get<Record<string, unknown>>(albumStageKey("al-9"))?.pressMarker, 42, "the press's stage is intact");
+  assert.equal(JSON.stringify(h.cache.get(albumCacheKey("al-9"))), recBefore, "the record is as before");
+  assert.ok(h.logs.some((l) => /a press began; stopped/.test(l)));
+});
+
+test("P2 review a: a Usenet FLAC leads only when its usenet_check passed; a plugin FLAC needs no check", () => {
+  const h = setup({ lossyUpgrade: "on" });
+  const tr = { "al-9-tr-1": { fileIndex: 0 } };
+  const lossy = { ...rel("rel-b", "lossy_high"), score: 200, tracks: tr } as unknown as VerifiedAlbumRelease;
+  const fl = (x: Record<string, unknown>) => ({ releaseId: "rel-a", qualityTier: "flac", score: 100, tracks: tr, ...x }) as unknown as VerifiedAlbumRelease;
+  const sources = [src("rel-b", "audio/mpeg"), src("rel-a", "audio/flac")];
+  const ids = (r: { sources: PlayableSource[] }) => r.sources.map((x) => x.id).join();
+  assert.equal(ids(offer(h, sources, [lossy, fl({ sourceKind: "usenet" })])), "rel-b,rel-a");
+  assert.equal(ids(offer(h, sources, [lossy, fl({ sourceKind: "usenet", checkedOk: true })])), "rel-a,rel-b");
+  assert.equal(ids(offer(h, sources, [lossy, fl({ sourceKind: "plugin" })])), "rel-a,rel-b");
+  // end to end: a FLAC verified by the ask carries checkedOk
+  const e = askHarness({ lossyUpgrade: "on", lossyUpgradeTries: 6 }, { junk: 1 });
+  e.press();
+  queueLeft(e);
+  for (let i = 0; i < 6 && !topIsFlac(e.ask().res); i++);
+  const rec = e.cache.get<{ releases: Array<{ releaseId: string; checkedOk?: boolean }> }>(albumCacheKey("al-9"))!;
+  assert.ok(rec.releases.find((r) => r.releaseId.includes("flac-last"))?.checkedOk === true);
+});
+
+test("P2 review b/c: high_bitrate marks nothing provisional; ALAC/WAV are not provisional", () => {
+  const s = [src("rel-b", "audio/mpeg")];
+  const r = [rel("rel-b", "lossy")];
+  assert.deepEqual(marks(offer(setup({ lossyUpgrade: "on", qualityPreference: "high_bitrate" }), s, r)), [false]);
+  const h = setup({ lossyUpgrade: "on" });
+  assert.deepEqual(marks(offer(h, [src("rel-c", "audio/x-alac"), src("rel-b", "audio/mpeg")], [rel("rel-c", "lossless"), rel("rel-b", "lossy")])), [false, true]);
+});
+
+test("P2 review d: an ask with nothing left to look for answers non-provisional; one that yields counts nothing", () => {
+  const h = askHarness({ lossyUpgrade: "on", lossyUpgradeTries: 6 }, { junk: 1 });
+  h.press();
+  queueLeft(h);
+  for (let i = 0; i < 6 && !topIsFlac(h.ask().res); i++);
+  const done = h.ask();
+  assert.equal(askDid(done), 0);
+  assert.ok(done.res.sources.every((x) => x.provisional === undefined), "settled: nothing provisional, the host loop ends");
+  // no queue and the search at its end
+  const e = askHarness({ lossyUpgrade: "on" }, { junk: 1 });
+  e.press();
+  const r0 = e.cache.get<Record<string, unknown>>(albumCacheKey("al-9"))!;
+  e.cache.set(albumCacheKey("al-9"), { ...r0, exhausted: true, upgradeQueue: undefined }, DAY);
+  const a = e.ask();
+  assert.equal(askDid(a), 0);
+  assert.ok(a.res.sources.every((x) => x.provisional === undefined));
+  assert.equal(e.resolver.upgradeState("al-9").tries, 0);
 });

@@ -418,6 +418,8 @@ export interface VerifiedAlbumRelease {
   score: number;
   candidate: SourceCandidate;
   isArchiveFallback?: boolean;
+  /** lossyUpgrade on: the release's usenet_check passed (only then may a Usenet FLAC lead over a lossy copy). */
+  checkedOk?: boolean;
   /**
    * True when the torrent was not confirmed cached by bulk debrid_check (e.g.
    * Real-Debrid / AllDebrid / Debrid-Link, which do not support CheckCached)
