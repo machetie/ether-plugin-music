@@ -967,3 +967,20 @@ test("pluginCopyFirstCall=off: the same song-only play does not answer in call 1
   assert.equal(res.sources.length, 0);
   assert.equal(pcfLogs(h).length, 0);
 }));
+
+// ---- stalled: one slice instead of STALL_SLICES when a plugin copy of the play was accepted ----
+
+test("stalled: a plugin copy accepted earlier in the play goes ahead of the Usenet candidate in slice 1; without one the order is unchanged", () => withRealLimits(() => {
+  const firstListed = (cp: Record<string, { a: number }> | null) => {
+    const h = pcfHost([cand(flacA, "a"), slskCand()], { pluginCopyFirstCall: "off" }, true);
+    if (cp) h.cache.set(`${KV_KEYS.play}al-9-tr-1`, { first: h.now(), last: h.now(), queries: {}, cp }, DAY);
+    h.resolver.resolve({ item: h.items["al-9"] });
+    return releaseAsks(h)[0];
+  };
+  const withCp = firstListed({ "plg:community.slsksource:old": { a: 1000 } });
+  assert.ok(withCp.candidate?.pluginRelease, "plugin copy listed first");
+  const without = firstListed(null);
+  assert.ok(without.candidate?.nzbUrl, "Usenet listed first as today");
+  const usenetCp = firstListed({ "nzb:https://indexer.example/nzb/zz": { a: 1000 } });
+  assert.ok(usenetCp.candidate?.nzbUrl, "a Usenet accepted copy does not change the order");
+}));

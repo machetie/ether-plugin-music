@@ -5681,8 +5681,8 @@ export class AlbumResolver {
         !stage.promoted &&
         !isPluginCandidate(stage.preRanked[stage.nextIdx].cand) &&
         (this.env.now() - (stage.startedAt ?? this.env.now()) >= ALBUM_VERDICT_WAIT_MS ||
-          // Two slices without a verdict, but not while a deferred usenet_check is about to run first thing in this one.
-          ((stage.slices || 0) >= STALL_SLICES && stage.listed?.ref !== candidateRefOf(stage.preRanked[stage.nextIdx].cand)) ||
+          // Two slices without a verdict (one when a plugin copy of this play passed listing and matching: it is the answer in waiting), but not while a deferred usenet_check is about to run first thing in this one.
+          ((stage.slices || 0) >= (this.playHasPluginCopy() ? 1 : STALL_SLICES) && stage.listed?.ref !== candidateRefOf(stage.preRanked[stage.nextIdx].cand)) ||
           // A listing the host is still running counts as a slice with nothing verified (as a killed call does): the plugin copy goes first.
           stage.pendingListing?.ref === candidateRefOf(stage.preRanked[stage.nextIdx].cand))
       ) {
@@ -6756,6 +6756,11 @@ export class AlbumResolver {
     const v = serving[0];
     this.pcfLogged = true;
     this.env.log("info", `plugin-copy-first-call ${stage.wantedTitle || stage.wantedId || stage.album.id} source=${v.candidate?.pluginRelease?.plugin || "?"} at=${this.env.now() - (this.play?.first ?? this.callAt)}`);
+  }
+
+  /** A plugin copy of this play passed listing and matching for the wanted track (play.cp holds its ref): "stalled" needs 1 slice, not STALL_SLICES. */
+  private playHasPluginCopy(): boolean {
+    return Object.keys(this.play?.cp || {}).some((k) => k.startsWith("plg:"));
   }
 
   /** pluginCopyFirstCall: the plugin ids (settings list) whose copies may answer the first call. */
