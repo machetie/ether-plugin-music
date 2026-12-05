@@ -777,12 +777,13 @@ test("U3.2: the early check no longer waits on the album's 4 checks, only on its
   r.callStats.ce = 0;
 }));
 
-test("earlyCheckMs: a check that answers 'started' falls to the pending path; the check is not asked again in the call", () => withRealLimits(() => {
+test("earlyCheckMs: a check that answers 'started' falls to the pending path; the check is asked once more at 4.5 s (U3.3), then not again in the call", () => withRealLimits(() => {
   let h: ReturnType<typeof setup>;
   h = setup([cand(flacA, "a")], (q) => { h.advance(q.timeoutMs ?? 0); return PENDING; }, {}, (q) => { h.advance(q.timeoutMs ?? 0); return { started: true, candidates: [] }; }, "12s");
   const res = h.resolver.resolve({ item: h.items["al-9"] });
   assert.equal(res.sources.length, 0);
-  assert.deepEqual(ORDER(h), ["rf:a", "chk:a", "rf:a"], "no verdict of death: the listing is joined again, then pending");
+  assert.deepEqual(ORDER(h), ["rf:a", "chk:a", "rf:a", "chk:a", "rf:a"], "no verdict of death: joined until 4.5 s, one more check, joined again, then pending");
+  assert.equal(h.logs.filter((l) => l.includes("early usenet_check of") && l.includes("still running")).length, 2);
   assert.ok(h.logs.some((l) => l.includes("listing still running on host") && l.includes("polls=1")), h.logs.join("\n"));
   assert.ok(h.logs.some((l) => l.includes("early usenet_check of") && l.includes("still running")));
 }));
@@ -868,7 +869,9 @@ for (const [name, check] of [
     const res = h.resolver.resolve({ item: h.items["al-9"] });
     assert.ok(res.sources.length > 0, h.logs.join("\n"));
     assert.equal(releaseAsks(h).length, 2);
-    assert.ok(releaseAsks(h)[1].timeoutMs! > 2500);
+    // U3.3: after a check that was still running the listing is joined only until 4.5 s after its start (then a second check); else the rest of the call.
+    if (name === "started") assert.equal(releaseAsks(h)[1].timeoutMs, 2000);
+    else assert.ok(releaseAsks(h)[1].timeoutMs! > 2500);
   }));
 }
 
@@ -956,19 +959,19 @@ test("pluginCopyFirstCall=off: today's order of events (the slow listing is rejo
   const h = pcfHost([cand(flacA, "a"), slskCand()], { pluginCopyFirstCall: "off" });
   const res = h.resolver.resolve({ item: h.items["al-9"] });
   assert.equal(res.sources.length, 0);
-  assert.equal(nzbAsks(h).length, 2, "early wait, then the rejoin");
+  assert.equal(nzbAsks(h).length, 3, "early wait, the U3.3 wait up to 4.5 s (the check was still running), then the rejoin");
   assert.equal(pcfLogs(h).length, 0);
 }));
 
 test("pluginCopyFirstCall: a RuSource candidate does not trigger the early answer (5a), and a source left out of the list does not either", () => withRealLimits(() => {
   const h = pcfHost([cand(flacA, "a"), slskCand("Some Band - Some Album (2020) [FLAC]", "community.rusource", "r1")]);
   const res = h.resolver.resolve({ item: h.items["al-9"] });
-  assert.equal(nzbAsks(h).length, 2, "rejoined as today");
+  assert.equal(nzbAsks(h).length, 3, "rejoined as today (with the U3.3 wait up to 4.5 s in between: the check was still running)");
   assert.equal(pcfLogs(h).length, 0);
   assert.ok(!res.sources.some((s) => s.release?.candidate?.pluginRelease?.plugin === "community.rusource") || true);
   const h2 = pcfHost([cand(flacA, "a"), slskCand()], { pluginCopyFirstCallSources: "community.easynews-music" });
   h2.resolver.resolve({ item: h2.items["al-9"] });
-  assert.equal(nzbAsks(h2).length, 2, "SlskSource taken out of the list");
+  assert.equal(nzbAsks(h2).length, 3, "SlskSource taken out of the list: early wait, U3.3 wait, rejoin");
   assert.equal(pcfLogs(h2).length, 0);
 }));
 
@@ -1085,4 +1088,57 @@ test("U3.1: a re-ask that is still pending does not list the next candidate (one
   assert.equal(`${nzbOf(after[0])}:${after[0].timeoutMs}`, "a:500");
   assert.equal(after.filter((c) => c.timeoutMs === 500).length, 1, "one short re-ask per call");
   assert.ok(!after.some((c) => nzbOf(c) === "b"), "b is not listed");
+}));
+
+// ---- U3.3: one more early check at 4.5 s for a release whose first check was still running ----
+
+test("U3.3: first early check still running (NZB not in yet), second at 4.5 s says dead: dropped, the next candidate is listed in the same call", () => withRealLimits(() => {
+  let h: ReturnType<typeof setup>;
+  let c = 0;
+  h = setup(
+    [cand(flacA, "a"), cand(flacB, "b")],
+    (q) => { if (nzbOf(q) === "a") { h.advance(q.timeoutMs ?? 0); return PENDING; } return asListing(q, GOOD); },
+    {},
+    (q) => (nzbOf(q) === "a" ? (++c === 1 ? { started: true, candidates: [] } : verdict(false, "segment_absent_from_nzb")) : verdict(true)),
+    "12s"
+  );
+  const t0 = h.now();
+  h.play("al-9");
+  assert.deepEqual(ORDER(h).slice(0, 5), ["rf:a", "chk:a", "rf:a", "chk:a", "rf:b"], ORDER(h).join(","));
+  const asks = releaseAsks(h).filter((x) => nzbOf(x) === "a");
+  assert.equal(asks[1].timeoutMs, 2000, "joined until 4.5 s after the listing began");
+  assert.ok(h.logs.some((l) => l.includes("drop dead usenet") && l.includes("early check after its listing ran 4500ms")), h.logs.join("\n"));
+  assert.ok(h.now() - t0 <= 5000 + 1000, "the dead one cost about 4.5 s, not the whole budget");
+  assert.ok(h.logs.some((l) => /chkEarly=2/.test(l)));
+}));
+
+test("U3.3: second early check still running: no drop (only dead drops); the listing is joined for the rest of the call", () => withRealLimits(() => {
+  let h: ReturnType<typeof setup>;
+  h = setup([cand(flacA, "a")], (q) => { h.advance(q.timeoutMs ?? 0); return PENDING; }, {}, () => ({ started: true, candidates: [] }), "12s");
+  h.resolver.resolve({ item: h.items["al-9"] });
+  assert.equal(checks(h).length, 2, "two early checks, no third");
+  assert.ok(!h.logs.some((l) => l.includes("drop dead usenet")));
+  const asks = releaseAsks(h).filter((x) => nzbOf(x) === "a");
+  assert.ok(asks[asks.length - 1].timeoutMs! > 2500, "the last ask waits for the rest of the call");
+}));
+
+test("U3.3: first early check ok: no second check; a listing that answers inside the 4.5 s wait is used without one", () => withRealLimits(() => {
+  let n = 0;
+  let h: ReturnType<typeof setup>;
+  h = setup([cand(flacA, "a")], (q) => { if (++n === 1) { h.advance(q.timeoutMs ?? 0); return PENDING; } h.advance(200); return asListing(q, GOOD); }, {}, () => ({ started: true, candidates: [] }), "12s");
+  h.resolver.resolve({ item: h.items["al-9"] });
+  assert.equal(h.calls.filter((c) => c.kind === "usenet_check" && c.timeoutMs === 1000).length, 1, "the listing came in before 4.5 s: one early check only");
+  assert.equal(releaseAsks(h)[1].timeoutMs, 2000);
+  const ok = setup([cand(flacA, "a")], (q) => { ok.advance(q.timeoutMs ?? 0); return PENDING; }, {}, () => verdict(true), "12s");
+  ok.resolver.resolve({ item: ok.items["al-9"] });
+  assert.equal(ok.calls.filter((c) => c.kind === "usenet_check").length, 1, "an ok first check is not repeated");
+}));
+
+test("U3.3: a 5 s deadline has no room for the second check (no early check at all there); the call stays inside its budget", () => withRealLimits(() => {
+  let h: ReturnType<typeof setup>;
+  h = setup([cand(flacA, "a")], (q) => { h.advance(q.timeoutMs ?? 0); return PENDING; }, {}, (q) => { h.advance(q.timeoutMs ?? 0); return { started: true, candidates: [] }; }, "5s");
+  const t0 = h.now();
+  h.resolver.resolve({ item: h.items["al-9"] });
+  assert.ok(checks(h).length <= 1, `checks ${checks(h).length}`);
+  assert.ok(h.now() - t0 <= 5000, `took ${h.now() - t0}`);
 }));

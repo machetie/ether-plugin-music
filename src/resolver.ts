@@ -245,6 +245,8 @@ const EARLY_CHECK_MIN_LEFT_MS = 300;
  * answer): at most this many early checks go out in one call and in one stage (a press), so a press with an album and a song stage stays well under it.
  * See orchestration/artifacts/flawless/rerunfix-u3-u4.md.
  */
+/** U3.3: a release whose first early check was answered "still running" (its NZB was not in yet) gets one more at this time after its listing began. */
+const EARLY_RECHECK_AT_MS = 4500;
 const MAX_EARLY_CHECKS_PER_CALL = 4;
 const MAX_EARLY_CHECKS_PER_STAGE = 6;
 /** What an unset checkBesideListing means (on). Only tests that pin the earlier behaviour change it. */
@@ -6858,7 +6860,7 @@ export class AlbumResolver {
    * "dead": the release is dropped (a conclusive reason is remembered as unplayable); "ok": kept in stage.beside for after the
    * match; "none": no verdict (still running, refused, no time): the caller takes the pending path and checkBeside carries on.
    */
-  private earlyCheck(stage: ResolveStage, cand: SourceCandidate, listedForMs: number): "dead" | "ok" | "none" {
+  private earlyCheck(stage: ResolveStage, cand: SourceCandidate, listedForMs: number): "dead" | "ok" | "none" | "running" {
     const ref = candidateRefOf(cand);
     const left = this.limits().hardMs - (this.env.now() - this.callAt);
     const wait = Math.min(EARLY_CHECK_WAIT_MS, left);
@@ -6887,9 +6889,9 @@ export class AlbumResolver {
       if (res?.started === true) {
         // Not recorded in stage.beside: the check after the match joins the host's running check in this same call.
         this.env.log("debug", `resolve-album: early usenet_check of "${title}" still running on host after its listing ran ${listedForMs}ms`);
-      } else {
-        stage.besideOff = true;
+        return "running";
       }
+      stage.besideOff = true;
       return "none";
     }
     if (!verdict.available) {
@@ -6948,18 +6950,43 @@ export class AlbumResolver {
         const verdict = this.earlyCheck(earlyCtx.stage, cand, this.env.now() - listAt);
         if (verdict === "dead") return "dead";
         // pluginCopyFirstCall: the Usenet listing is still running and a fast plugin copy is waiting to be listed: stop waiting here.
-        if (verdict === "none" && this.pluginCopyYield(earlyCtx.stage)) return "pending";
+        if ((verdict === "none" || verdict === "running") && this.pluginCopyYield(earlyCtx.stage)) return "pending";
+        // U3.3: the check had no verdict because it was still running (a slow NZB fetch): join the listing until EARLY_RECHECK_AT_MS after its
+        // start, then check once more. Only a "dead" answer drops the release, as with the first check.
+        let rejoined = false;
+        if (verdict === "running" && (this.callStats.ce ?? 0) < MAX_EARLY_CHECKS_PER_CALL && (earlyCtx.stage.earlyChecksUsed || 0) < MAX_EARLY_CHECKS_PER_STAGE && !earlyCtx.stage.besideOff) {
+          const until = EARLY_RECHECK_AT_MS - (this.env.now() - listAt);
+          const room = this.limits().hardMs - (this.env.now() - this.callAt);
+          if (until >= LISTING_MIN_TIMEOUT_MS && room >= until + EARLY_CHECK_MIN_LEFT_MS + EARLY_CHECK_WAIT_MS) {
+            const waitAt = this.env.now();
+            try {
+              res = this.env.sources.resolve(this.releaseFilesQuery(cand, false, capWait, 0, until));
+            } finally {
+              const took = Math.max(0, this.env.now() - waitAt);
+              this.blockingMs += took;
+              this.callStats.pMs += took;
+            }
+            rejoined = true;
+            const f = res?.candidates?.[0]?.files;
+            if (res?.started === true && !(Array.isArray(f) && f.length > 0)) {
+              if (this.earlyCheck(earlyCtx.stage, cand, this.env.now() - listAt) === "dead") return "dead";
+              rejoined = false;
+            }
+          }
+        }
         // Any other outcome (ok, still running, error, unknown, no allowance) is no verdict of death: join the host's listing again for what is left of the call. Not a second listing operation
         // (blockingOps/longOps stay as the first ask counted them); its time counts as blocking time.
-        const left = this.limits().hardMs - (this.env.now() - this.callAt);
-        if (left < LISTING_MIN_TIMEOUT_MS) return "pending";
-        const rejoinAt = this.env.now();
-        try {
-          res = this.env.sources.resolve(this.releaseFilesQuery(cand, false, capWait));
-        } finally {
-          const took = Math.max(0, this.env.now() - rejoinAt);
-          this.blockingMs += took;
-          this.callStats.pMs += took;
+        if (!rejoined) {
+          const left = this.limits().hardMs - (this.env.now() - this.callAt);
+          if (left < LISTING_MIN_TIMEOUT_MS) return "pending";
+          const rejoinAt = this.env.now();
+          try {
+            res = this.env.sources.resolve(this.releaseFilesQuery(cand, false, capWait));
+          } finally {
+            const took = Math.max(0, this.env.now() - rejoinAt);
+            this.blockingMs += took;
+            this.callStats.pMs += took;
+          }
         }
       }
       probeSkipped = res?.probeSkipped === true;
