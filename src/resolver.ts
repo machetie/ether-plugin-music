@@ -6676,7 +6676,8 @@ export class AlbumResolver {
     if (!(ms > 0) || !this.fast || !this.deadlineMode) return 0;
     if ((this.settings.checkBesideListing ?? checkBesideDefault) === false || !allowUsenetCheck || stage.usenetCheckDisabled || stage.besideOff) return 0;
     if (!cand.nzbUrl || !isUsenetCandidate(cand)) return 0;
-    if (/ninjacentral/i.test(`${cand.indexer || ""} ${cand.indexerId || ""}`)) return 0;
+    // A metered indexer (NinjaCentral) is allowed here, unlike beside the listing (checkBeside): this check starts only after the
+    // listing has run earlyCheckMs, and the host joins a running NZB fetch or reads the vault (orchestration/artifacts/check-first/vault.md).
     const ref = candidateRefOf(cand);
     if (stage.beside?.[ref] || stage.pendingListing?.ref === ref) return 0;
     if ((stage.usenetChecksUsed || 0) > MAX_USENET_CHECKS_PER_ALBUM - 2) return 0;

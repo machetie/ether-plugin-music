@@ -776,3 +776,23 @@ test("earlyCheckMs: a call never runs past its budget (12 s and 5 s deadlines, e
     for (const s of sent) assert.ok(s.wait <= Math.max(500, s.left), `${deadline}: ${s.kind} wait ${s.wait} with ${s.left} left`);
   });
 });
+
+test("earlyCheckMs: NinjaCentral gets the early check after the wait (no check with the listing); an ok is not repeated after the match", () => withRealLimits(() => {
+  const nc = { ...cand(flacA, "a"), indexer: "NinjaCentral" };
+  let n = 0;
+  let h: ReturnType<typeof setup>;
+  h = setup([nc], (q) => { if (++n === 1) { h.advance(q.timeoutMs ?? 0); return PENDING; } return asListing(q, GOOD); }, {}, () => verdict(true), "12s");
+  const res = h.play("al-9");
+  assert.ok(res.sources.length > 0);
+  assert.deepEqual(ORDER(h), ["rf:a", "chk:a", "rf:a"], "the check comes after the first listing ask, not with it");
+  assert.ok(releaseAsks(h)[0].timeoutMs! <= 2500);
+  assert.equal(checks(h).length, 1, "the after-match check does not repeat the ok");
+}));
+
+test("earlyCheckMs: NinjaCentral, dead early check: dropped, no second listing", () => withRealLimits(() => {
+  const nc = { ...cand(flacA, "a"), indexer: "NinjaCentral" };
+  let h: ReturnType<typeof setup>;
+  h = setup([nc], (q) => { h.advance(q.timeoutMs ?? 0); return PENDING; }, {}, () => verdict(false, "segment_absent_from_nzb"), "12s");
+  h.resolver.resolve({ item: h.items["al-9"] });
+  assert.deepEqual(ORDER(h), ["rf:a", "chk:a"]);
+}));
