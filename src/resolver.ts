@@ -437,6 +437,16 @@ export function nonAlbumPostName(title: string | undefined): string | null {
   return null;
 }
 
+/** U4: a Usenet subject that is one part of a larger post: `[3/37] - "16 Some Track.flac" yEnc`. */
+export function partOfLargerPost(title: string | undefined): boolean {
+  return /\[\d+\/\d+\]\s*-\s*"/.test(String(title || ""));
+}
+
+/** U4: smaller than ~1.5 MB per track for an album of 4 or more tracks (size 0 or unknown: not judged). */
+export function tooSmallForAlbum(size: number | undefined, trackCount: number): boolean {
+  return trackCount >= 4 && typeof size === "number" && size > 0 && size < 1_500_000 * trackCount;
+}
+
 /** A short stable id of a candidate ref (the store keeps no NZB URLs): two 32-bit FNV-1a hashes. */
 function unplayableIdOf(ref: string): string {
   let a = 0x811c9dc5;
@@ -6556,9 +6566,17 @@ export class AlbumResolver {
     // Posts named like one file (.par2, .sfv, .vol01+02 ...) go after every other candidate: kept, not dropped,
     // because an indexer sometimes names a whole release after its first file.
     const nonAlbumNamed: Array<{ cand: SourceCandidate; score: number }> = [];
-    if (skipNonAlbum) {
+    // U4 (demoteTrackPosts, album query only: in a song query a small single-track post can be the answer): the same for a post that is one
+    // part of a larger post (`[3/37] - "..."`) or too small for the album, plugin sources excluded. Applied after the name ranking, so these
+    // posts never take one of the MAX_USENET_PROBES slots from a real release.
+    const demoteTrackPosts = this.settings.demoteTrackPosts !== "off" && !trackQuery;
+    if (skipNonAlbum || demoteTrackPosts) {
       for (let i = usenetDedup.length - 1; i >= 0; i--) {
-        if (nonAlbumPostName(usenetDedup[i].cand.title)) nonAlbumNamed.unshift(...usenetDedup.splice(i, 1));
+        const c = usenetDedup[i].cand;
+        if (
+          (skipNonAlbum && nonAlbumPostName(c.title)) ||
+          (demoteTrackPosts && !isPluginCandidate(c) && (partOfLargerPost(c.title) || tooSmallForAlbum(c.size, album.tracks.length)))
+        ) nonAlbumNamed.unshift(...usenetDedup.splice(i, 1));
       }
     }
     const demotedSet = new Set(nonAlbumNamed);

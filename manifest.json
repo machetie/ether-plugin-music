@@ -180,6 +180,18 @@
           "description": "On (default): a Usenet post whose name is one file (.par2, .sfv, .nfo, .nzb, .jpg, .m3u, .vol01+02) is listed after every other candidate, and a release found unplayable for good (articles missing, no audio files in a complete listing) is not listed again for 7 days. Off keeps the earlier behaviour.",
           "default": true
         },
+        "demoteTrackPosts": {
+          "type": "string",
+          "title": "Rank per-track Usenet posts last",
+          "description": "On (default): for an album of 4 or more tracks, a Usenet post titled like one part of a larger post (for example [3/37] - \"track.flac\") or smaller than about 1.5 MB per track is listed after every other candidate (kept, not dropped). Plugin copies are not touched. Off keeps the earlier order.",
+          "kind": "select",
+          "options": [
+            { "value": "off", "label": "Off (today)" },
+            { "value": "on", "label": "On" }
+          ],
+          "enum": ["off", "on"],
+          "default": "on"
+        },
         "exactMatchTolPct": {
           "type": "number",
           "title": "Duration tolerance for an exact album match (%)",

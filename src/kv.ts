@@ -172,6 +172,7 @@ export function readSettings(env: HostEnv, reqSettings?: Record<string, unknown>
     listingProbe: base?.listingProbe === "skip" ? "skip" : "auto",
     resolverParallelListings: Number.isFinite(parRaw) ? Math.min(3, Math.max(1, parRaw)) : 1,
     skipNonAlbumPosts: base?.skipNonAlbumPosts !== false,
+    demoteTrackPosts: base?.demoteTrackPosts === "off" ? "off" : "on",
     exactMatchTolPct: Number.isFinite(Number(base?.exactMatchTolPct)) && base?.exactMatchTolPct !== null && base?.exactMatchTolPct !== "" ? Math.min(10, Math.max(0, Number(base?.exactMatchTolPct))) : 5,
     secondCopyFromOtherSource: base?.secondCopyFromOtherSource !== false,
     firstSearchWaitMs: Number.isFinite(Number(base?.firstSearchWaitMs)) && base?.firstSearchWaitMs !== null && base?.firstSearchWaitMs !== "" ? Math.min(4000, Math.max(900, Math.round(Number(base?.firstSearchWaitMs)))) : 3000,

@@ -1142,3 +1142,57 @@ test("U3.3: a 5 s deadline has no room for the second check (no early check at a
   assert.ok(checks(h).length <= 1, `checks ${checks(h).length}`);
   assert.ok(h.now() - t0 <= 5000, `took ${h.now() - t0}`);
 }));
+
+// ---- U4: per-track Usenet posts and undersized posts are listed last ----
+
+const labelOf = (c: SourceQuery) => (c.candidate?.pluginRelease ? `plg:${c.candidate.pluginRelease.id}` : String(c.candidate?.nzbUrl).split("/").pop());
+function withTracks(h: ReturnType<typeof setup>, n: number) {
+  const album = h.cache.get<CanonicalAlbum>("album_v2:al-9")!;
+  album.tracks = Array.from({ length: n }, (_, i) => ({ ...album.tracks[i % 2], id: `al-9-tr-${i + 1}`, trackNumber: i + 1 }));
+  album.trackCount = n;
+  h.cache.set("album_v2:al-9", album, 100 * DAY);
+}
+const trackPost = (x: string) => cand(`Some.Band-Some.Album-2020-FLAC [3/37] - "04 Some Song.flac" yEnc ${x}`, x);
+const smallPost = (x: string) => ({ ...cand(`Some.Band-Some.Album-2020-FLAC-${x}`, x), size: 5_000_000 });
+const u4Cands = () => [trackPost("t1"), smallPost("s"), cand("Some.Band-Some.Album-2020-FLAC-A", "a"), slskCand(), cand("Some.Band-Some.Album-2020-FLAC-B", "b")];
+
+test("U4: a part-of-a-larger-post title and a post under 1.5 MB per track sort after real releases and after plugin copies (album of 6 tracks)", () => {
+  const h = setup(u4Cands(), (q) => asListing(q, NO_AUDIO));
+  withTracks(h, 6);
+  h.press("al-9");
+  const o = Array.from(new Set(h.calls.filter((c) => c.kind === "release_files").map(labelOf)));
+  assert.ok(o.length >= 5, o.join(","));
+  assert.deepEqual(o.slice(0, 3).sort(), ["a", "b", "plg:s1"].sort(), o.join(","));
+  assert.deepEqual(o.slice(3).sort(), ["s", "t1"], "listed only once nothing else is left");
+  assert.ok(h.logs.some((l) => l.includes("nonAlbumDemoted=2")), h.logs.join("\n"));
+});
+
+test("U4: a 3-track EP keeps a small post in place (no size rule below 4 tracks); the part-of-a-larger-post title is still ranked last", () => {
+  const h = setup([smallPost("s"), cand("Some.Band-Some.Album-2020-FLAC-A", "a"), trackPost("t1")], (q) => asListing(q, NO_AUDIO));
+  withTracks(h, 3);
+  h.press("al-9");
+  const o = h.calls.filter((c) => c.kind === "release_files").map(labelOf);
+  assert.equal(o[o.length - 1], "t1", o.join(","));
+  assert.ok(h.logs.some((l) => l.includes("nonAlbumDemoted=1")));
+  assert.ok(o.indexOf("s") >= 0 && o.indexOf("s") < o.indexOf("t1"));
+});
+
+test("U4: demoteTrackPosts=off keeps today's order", () => {
+  const on = setup(u4Cands(), (q) => asListing(q, NO_AUDIO), { demoteTrackPosts: "off" });
+  withTracks(on, 6);
+  on.press("al-9");
+  assert.ok(!on.logs.some((l) => l.includes("nonAlbumDemoted")), on.logs.join("\n"));
+  const o = on.calls.filter((c) => c.kind === "release_files").map(labelOf);
+  assert.ok(o.slice(0, 3).includes("t1") || o.slice(0, 3).includes("s"), o.join(","));
+});
+
+test("U4: unknown size is not judged too small; settings read: on by default", () => {
+  const h = setup([{ ...cand("Some.Band-Some.Album-2020-FLAC-U", "u"), size: 0 }, cand("Some.Band-Some.Album-2020-FLAC-A", "a")], (q) => asListing(q, NO_AUDIO));
+  withTracks(h, 6);
+  h.press("al-9");
+  assert.ok(!h.logs.some((l) => l.includes("nonAlbumDemoted")), h.logs.join("\n"));
+  const read = (base: Record<string, unknown>) => readSettings({ settings: { get: () => base } } as never);
+  assert.equal(read({}).demoteTrackPosts, "on");
+  assert.equal(read({ demoteTrackPosts: "off" }).demoteTrackPosts, "off");
+  assert.equal(read({ demoteTrackPosts: "junk" }).demoteTrackPosts, "on");
+});
