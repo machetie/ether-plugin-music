@@ -38,7 +38,7 @@ function itemOf(album: CanonicalAlbum): KindItem {
 const cand = (title: string, x: string) => ({ title, nzbUrl: `https://indexer.example/nzb/${x}`, indexer: "NZBgeek", size: 60_000_000 });
 const GOOD = ["01 - First Song.flac", "02 - Second Song.flac"].map((path, index) => ({ index, path, size: 25_000_000 }));
 
-function setup(cands: unknown[] | ((q: SourceQuery) => unknown[]), listingOf: (q: SourceQuery) => unknown, userSettings: Record<string, unknown> = {}, check?: (q: SourceQuery) => unknown, deadline?: string) {
+function setup(cands: unknown[] | ((q: SourceQuery) => unknown[]), listingOf: (q: SourceQuery) => unknown, userSettings: Record<string, unknown> = {}, check?: (q: SourceQuery) => unknown, deadline?: string, searchOf?: (q: SourceQuery) => unknown) {
   const kv = new Map<string, string>();
   const calls: SourceQuery[] = [];
   const logs: string[] = [];
@@ -59,6 +59,7 @@ function setup(cands: unknown[] | ((q: SourceQuery) => unknown[]), listingOf: (q
       resolve: (q: SourceQuery) => {
         calls.push(q);
         if (q.kind === "indexers") return { candidates: [], indexers: [{ indexerId: "nzb1", indexer: "NZBgeek", kind: "newznab" }] } as never;
+        if (q.kind === "indexer_search" && searchOf) return searchOf(q) as never;
         if (q.kind === "indexer_search") return { candidates: typeof cands === "function" ? cands(q) : cands, indexers: [{ indexerId: "nzb1", status: "answered" }] } as never;
         if (q.kind === "release_files") return listingOf(q) as never;
         if (q.kind === "usenet_check" && check) return check(q) as never;
@@ -907,7 +908,7 @@ test("earlyCheckMs: inside an upgrade ask with one check left there is no early 
 
 const slskCand = (title = "Some Band - Some Album (2020) [FLAC]", plugin = "community.slsksource", id = "s1") => ({ title, indexer: plugin === "community.rusource" ? "RuSource" : "SlskSource", size: 50_000_000, pluginRelease: { plugin, id } });
 /** Usenet "a" is slow (the host answers "still running" at every wait), the plugin copy lists at once. */
-function pcfHost(cands: unknown[] | ((q: SourceQuery) => unknown[]), settings: Record<string, unknown> = {}, usenetFast = false, pluginFiles: unknown[] = GOOD) {
+function pcfHost(cands: unknown[] | ((q: SourceQuery) => unknown[]), settings: Record<string, unknown> = {}, usenetFast = false, pluginFiles: unknown[] = GOOD, searchOf?: (q: SourceQuery) => unknown) {
   let h: ReturnType<typeof setup>;
   h = setup(
     cands,
@@ -919,7 +920,8 @@ function pcfHost(cands: unknown[] | ((q: SourceQuery) => unknown[]), settings: R
     },
     settings,
     (q) => { if (usenetFast) return verdict(true); h.advance(q.timeoutMs ?? 0); return { started: true, candidates: [] }; },
-    "12s"
+    "12s",
+    searchOf
   );
   return h;
 }
@@ -988,23 +990,61 @@ test("pluginCopyFirstCall: settings read: on by default, off and the source list
 /** Album search: the slow Usenet release only. Song query ("First Song" in the text): the Usenet release and the plugin copy. */
 const songOnly = (plugin = slskCand()) => (q: SourceQuery): unknown[] => (String(q.query).includes("First Song") ? [cand(flacA, "a"), plugin] : [cand(flacA, "a")]);
 
-test("pluginCopyFirstCall: the plugin copy is only in the song query's results: the first call answers from it", () => withRealLimits(() => {
-  const h = pcfHost(songOnly());
+/**
+ * The live host: the kicked-off song query (1 ms wait) answers nothing yet (an indexer still pending); the same query asked again
+ * is answered from what the host holds. Counts the asks per query in `asks`.
+ */
+function liveSongOnly(plugin = slskCand()) {
+  const asks: Record<string, number> = {};
+  const searchOf = (q: SourceQuery): unknown => {
+    const text = String(q.query);
+    asks[text] = (asks[text] || 0) + 1;
+    if (!text.includes("First Song")) return { candidates: [cand(flacA, "a")], indexers: [{ indexerId: "nzb1", status: "answered" }] };
+    if (asks[text] === 1) return { candidates: [], indexers: [{ indexerId: "nzb1", status: "answered" }, { indexerId: "slsk", status: "pending" }] };
+    return { candidates: [cand(flacA, "a"), plugin], indexers: [{ indexerId: "nzb1", status: "answered" }, { indexerId: "slsk", status: "answered" }] };
+  };
+  return { asks, searchOf };
+}
+const songAsks = (h: ReturnType<typeof setup>) => h.calls.filter((c) => c.kind === "indexer_search" && String(c.query).includes("First Song"));
+
+test("pluginCopyFirstCall: the plugin copy is only in the song query's results (live-like memo, filled on the re-ask): the first call answers from it", () => withRealLimits(() => {
+  const live = liveSongOnly();
+  const h = pcfHost([], {}, false, GOOD, live.searchOf);
   const t0 = h.now();
   const res = h.resolver.resolve({ item: h.items["al-9"] });
-  assert.ok(h.calls.some((c) => c.kind === "indexer_search" && String(c.query).includes("First Song")), "the song query was sent\n" + h.logs.join("\n"));
+  assert.ok(songAsks(h).length > 0, "the song query was sent\n" + h.logs.join("\n"));
   assert.ok(res.sources.length > 0 && !res.pending, JSON.stringify(res).slice(0, 300) + "\n" + h.logs.join("\n"));
   assert.equal(res.sources[0].release?.candidate?.pluginRelease?.plugin, "community.slsksource");
   assert.equal(nzbAsks(h).length, 1, "the slow listing was asked once, not rejoined");
   assert.ok(h.now() - t0 <= 4500, `answered at ${h.now() - t0} ms`);
-  assert.equal(pcfLogs(h).length, 1, h.logs.join("\n"));
+  assert.equal(pcfLogs(h).filter((l) => /source=/.test(l)).length, 1, h.logs.join("\n"));
+  const kick = songAsks(h)[0];
+  assert.equal(kick.timeoutMs, 1, "the first send is the kick-off");
+  const reasks = songAsks(h).slice(1);
+  assert.equal(reasks.length, 1, "exactly one re-ask of the song query at the yield");
+  assert.equal(reasks[0].timeoutMs, 500);
 }));
 
-test("pluginCopyFirstCall=off: the same song-only play does not answer in call 1", () => withRealLimits(() => {
-  const h = pcfHost(songOnly(), { pluginCopyFirstCall: "off" });
+test("pluginCopyFirstCall: the song re-ask returns nothing in time: today's behaviour, and no second re-ask in the call", () => withRealLimits(() => {
+  const asks: SourceQuery[] = [];
+  const searchOf = (q: SourceQuery): unknown => {
+    if (String(q.query).includes("First Song")) { asks.push(q); return { candidates: [], indexers: [{ indexerId: "nzb1", status: "answered" }, { indexerId: "slsk", status: "pending" }] }; }
+    return { candidates: [cand(flacA, "a")], indexers: [{ indexerId: "nzb1", status: "answered" }] };
+  };
+  const h = pcfHost([], {}, false, GOOD, searchOf);
+  const res = h.resolver.resolve({ item: h.items["al-9"] });
+  assert.equal(res.sources.length, 0);
+  assert.equal(pcfLogs(h).filter((l) => /source=/.test(l)).length, 0);
+  assert.equal(asks.filter((a) => a.timeoutMs === 500).length, 1, "one re-ask only");
+}));
+
+test("pluginCopyFirstCall=off: the same live-like song-only play does not answer in call 1 and the song query is not re-asked at a yield", () => withRealLimits(() => {
+  const live = liveSongOnly();
+  const h = pcfHost([], { pluginCopyFirstCall: "off" }, false, GOOD, live.searchOf);
   const res = h.resolver.resolve({ item: h.items["al-9"] });
   assert.equal(res.sources.length, 0);
   assert.equal(pcfLogs(h).length, 0);
+  assert.equal(songAsks(h).length, 1, "only the kick-off was sent in call 1");
 }));
 
 // ---- stalled: one slice instead of STALL_SLICES when a plugin copy of the play was accepted ----

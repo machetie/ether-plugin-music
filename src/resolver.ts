@@ -3050,6 +3050,10 @@ export class AlbumResolver {
   private pcfLogged = false;
   /** pluginCopyFirstCall: the memo key of the song query kicked off in this call. */
   private songKickKey = "";
+  /** pluginCopyFirstCall (U8): the kicked song query's entity and text, and whether its one re-ask of this call was made. */
+  private songKickAlbum = "";
+  private songKickQuery = "";
+  private songReasked = false;
   /** The key of the held song record of the missOnAlbum call in progress (holdSongCopy=fast reads it). */
   private heldRecordKey = "";
   /** The album has no verdict yet in this call: the song's results are held until songMayAnswer(). */
@@ -3399,6 +3403,9 @@ export class AlbumResolver {
     this.pcfYield = false;
     this.pcfLogged = false;
     this.songKickKey = "";
+    this.songKickAlbum = "";
+    this.songKickQuery = "";
+    this.songReasked = false;
     this.playDirty = false;
     this.callAt = this.env.now();
     this.setCallBudget();
@@ -4099,6 +4106,8 @@ export class AlbumResolver {
     // What to put back if a later search of this call is refused (resolve(): nothing of the call stays).
     this.kickUndo = { memoKey: searchMemoKey(albumId, query), trackKey: key, prior: prior ? { ...prior } : null };
     this.songKickKey = searchMemoKey(albumId, query);
+    this.songKickAlbum = albumId;
+    this.songKickQuery = query;
     const state = prior || { tried: [], attempts: {} };
     state.sentAt = { ...(state.sentAt || {}), [query]: this.env.now() - res.ageMs };
     this.cache.set(key, state, TRACK_QUERY_TTL_MS);
@@ -6883,7 +6892,20 @@ export class AlbumResolver {
     const inShortlist = stage.preRanked.some((x, i) => i >= stage.nextIdx && this.pcfEligible(x.cand) && !listedRefs.has(candidateRefOf(x.cand)));
     let inSong = false;
     if (!inShortlist && !stage.trackPhase && this.songKickKey) {
-      const memo = this.cache.get<SearchQueryMemo>(this.songKickKey, { fresh: true });
+      let memo = this.cache.get<SearchQueryMemo>(this.songKickKey, { fresh: true });
+      // U8: the kicked query's memo is "inflight" with no candidates (the host holds the answer, the plugin reads it only when it asks
+      // again). Ask once, 500 ms at most, so the memo fills; nothing back in time = as before.
+      if (!memo?.candidates?.length && !this.songReasked && this.songKickAlbum && this.songKickQuery) {
+        this.songReasked = true;
+        const at = this.env.now();
+        const opsBefore = this.blockingOps;
+        const res = this.runMemoizedIndexerSearch(this.songKickAlbum, this.songKickQuery, this.settings.newznabCategories, PENDING_REASK_WAIT_MS, true, undefined, "short");
+        // The re-ask only reads what the host holds (about 35 ms live, 500 ms at most, its time still counts in blockingMs and tooLateFor):
+        // it does not use up an operation of the quota, or the plugin listing it is meant to allow would have none left.
+        if (this.blockingOps > opsBefore) this.blockingOps = opsBefore;
+        this.env.log("debug", `plugin-copy-first-call: song query re-asked at the yield, returned=${res.candidates.length} in ${this.env.now() - at}ms`);
+        memo = this.cache.get<SearchQueryMemo>(this.songKickKey, { fresh: true });
+      }
       inSong = Boolean(memo?.candidates?.some((c) => this.pcfEligible(c)));
     }
     if (!inShortlist && !inSong) return false;
