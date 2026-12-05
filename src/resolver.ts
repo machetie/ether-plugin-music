@@ -5639,6 +5639,18 @@ export class AlbumResolver {
         stage.pluginFallbackLogged = true;
         this.env.log("debug", `resolve-album: ${albumId} one plugin copy verified, listing ${pluginFallbacks} more as fallbacks`);
       }
+      // pluginCopyFirstCall, song stage: the album stage stopped waiting for its slow Usenet listing in this call; the song query's
+      // plugin copies (up to 2) are listed ahead of its own Usenet candidates (those would wait for the host as well).
+      if (this.pcfYield && stage.trackPhase && !stage.pcfDone && serving.length === 0 && stage.nextIdx < stage.preRanked.length && !isPluginCandidate(stage.preRanked[stage.nextIdx].cand)) {
+        stage.pcfDone = true;
+        const picks: number[] = [];
+        for (let i = stage.nextIdx + 1; i < stage.preRanked.length && picks.length < 2; i++) if (this.pcfEligible(stage.preRanked[i].cand)) picks.push(i);
+        if (picks.length > 0) {
+          const moved = picks.map((i) => stage.preRanked[i]);
+          for (let k = picks.length - 1; k >= 0; k--) stage.preRanked.splice(picks[k], 1);
+          stage.preRanked.splice(stage.nextIdx, 0, ...moved);
+        }
+      }
       // pluginCopyFirstCall: the plugin copies were moved ahead of the slow Usenet listing; once they serve the track, the call answers
       // (the Usenet listing stays pending on the host and in this stage for the next call or the upgrade work).
       if (stage.pcfDone && pluginFallbacks === 0 && serving.length > 0 && serving.every((v) => v.sourceKind === "plugin")) {
