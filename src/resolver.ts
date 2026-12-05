@@ -6687,9 +6687,15 @@ export class AlbumResolver {
         try {
           res = ask(hinted);
         } catch (err) {
+          rethrowHostFault(err);
+          // The extra check of a release whose beside/early check was ok: any failure leaves things as if it had not been asked.
+          if (rehint) {
+            this.env.log("debug", `resolve-album: usenet_check of the wanted file failed (${String(err).slice(0, 100)}); the one beside the listing stands`);
+            return "available";
+          }
           if (!hinted || /rate_limited|429|timeout|timed out/i.test(String(err))) throw err;
           // A host error (wrong content, no file checker) to a hinted check is not a dead release: ask as before, whole release.
-          rethrowHostFault(err);
+          stage.usenetChecksUsed = (stage.usenetChecksUsed || 0) + 1;
           hinted = false;
           this.env.log("debug", `resolve-album: usenet_check of the wanted file refused by the host (${String(err).slice(0, 100)}); asking for the whole release`);
           res = ask(false);
@@ -6698,6 +6704,11 @@ export class AlbumResolver {
         this.endBlocking(checkAt);
       }
       const verdict = res?.candidates?.[0]?.usenetCheck;
+      if (rehint && (!verdict || typeof verdict.available !== "boolean")) {
+        // No verdict from the extra check (still running, timeout, odd answer): the check beside the listing stands.
+        this.env.log("debug", `resolve-album: usenet_check of the wanted file gave no verdict; the one beside the listing stands`);
+        return "available";
+      }
       if (!verdict || typeof verdict.available !== "boolean") {
         // The host stopped waiting at the timeoutMs this call sent: the check goes on there. Keep the listing, check first
         // next slice (it joins the host's flight). Counted apart from the normal deferrals, so a slow check is not
@@ -7363,6 +7374,7 @@ export class AlbumResolver {
         );
       }
       let healthBonus = 0;
+      let droppedForTrack = false;
       if (servesWanted) this.noteAccepted(candidateRefOf(cand));
       // A release that does not hold the wanted track is kept for the album's other tracks
       // without spending one of the few availability checks on it.
@@ -7376,6 +7388,7 @@ export class AlbumResolver {
           return false;
         }
         if (health === "deadFile" && stage.wantedId) {
+          droppedForTrack = true;
           // Kept for the album's other tracks: the wanted track's mapping goes, so it no longer serves this track.
           const { [stage.wantedId]: _gone, ...others } = match.tracks;
           if (Object.keys(others).length === 0) return false;
@@ -7404,7 +7417,7 @@ export class AlbumResolver {
         ...(this.settings.lossyUpgrade === "on" && healthBonus > 0 ? { checkedOk: true } : {}),
         tracks: match.tracks,
       });
-      if (servesWanted) this.noteChecked(candidateRefOf(cand));
+      if (servesWanted && !droppedForTrack) this.noteChecked(candidateRefOf(cand));
       // Volumes whose members were listed only in part: the release's other tracks may still be
       // picked by the host at open time (the archive fallback below, used if no verified release
       // serves the wanted track).

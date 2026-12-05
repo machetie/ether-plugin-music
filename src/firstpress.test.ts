@@ -1394,3 +1394,24 @@ test("beside ok + archive release: no extra check", () => {
   pressSlow(h, trackItem(h, "al-9", 1), { n: 0 });
   assert.equal(checks(h).length, 1);
 });
+
+// ---- U7 review: a failure of the extra hinted check leaves the beside ok standing ----
+
+for (const [name, fail] of [
+  ["rate limited", () => { throw new Error("rate_limited: 429"); }],
+  ["host error", () => { throw new Error("wrong content"); }],
+  ["timeout", () => { throw new Error("timeout"); }],
+  ["still running", () => ({ started: true, candidates: [] })],
+] as Array<[string, () => unknown]>) {
+  test(`beside ok + extra hinted check ${name}: served on the beside ok, nothing disabled`, () => {
+    const h = slowSetup((q) => (q.candidate?.fileIndex !== undefined ? fail() : verdict(true)), GOOD, { lossyUpgrade: "on" });
+    const res = pressSlow(h, trackItem(h, "al-9", 1), { n: 0 });
+    assert.ok(res.sources.length > 0, h.logs.join("\n"));
+    assert.equal(checks(h).length, 2, "the extra check was tried once");
+    const st = h.cache.get<{ usenetCheckDisabled?: boolean }>(albumStageKey("al-9"));
+    assert.ok(!st?.usenetCheckDisabled, "checks stay on for the stage");
+    assert.ok(!Array.from(h.kv.keys()).some((k) => k.startsWith("unplayable_v1:")), "no dead mark");
+    assert.ok(h.logs.some((l) => l.includes("the one beside the listing stands")), h.logs.join("\n"));
+    assert.ok(!h.logs.some((l) => l.includes("usenet_check skipped")), "not skipped");
+  });
+}
