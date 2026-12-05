@@ -210,6 +210,8 @@ const MAX_CHECK_DEFERRALS = 2;
 const MAX_PENDING_CHECK_POLLS = 20;
 /** The host may answer "still running" after only its ~250 ms wait floor: a pending listing or check is not asked again sooner than this after the last such answer. */
 const PENDING_REASK_MIN_MS = 2000;
+/** U3.1: a pending listing answered "still running" less than PENDING_REASK_MIN_MS ago is asked once more with this short wait (the host's floor is LISTING_MIN_TIMEOUT_MS) before the call gives up for the slice. */
+const PENDING_REASK_WAIT_MS = 500;
 /** A check still running this long after the host's first "still running" answer is verified unchecked (the host's check timeout is 15 s). */
 const PENDING_CHECK_GIVE_UP_MS = 20_000;
 /** An upgrade press (it answers the known copy) works on the search for no longer than this in its own call. */
@@ -2991,6 +2993,8 @@ export class AlbumResolver {
   /** A real host deadline under MIN_DEADLINE_BUDGET_MS (see shortDeadlineBudgetFor). */
   private shortDeadline = false;
   private blockingMs = 0;
+  /** U3.1: this call already made its one short re-ask of a pending listing. */
+  private pendingReasked = false;
   /** This call's blocking time by kind (added to the play record in finishCall) and the kind of the operation in flight. */
   private callStats = { sN: 0, sMs: 0, pN: 0, pMs: 0, fMs: 0, cb: 0, ce: 0 };
   private openKind: "search" | "probe" | "fetch" = "probe";
@@ -3360,6 +3364,7 @@ export class AlbumResolver {
     this.lastPluginListMs = 0;
     this.longOps = 0;
     this.blockingMs = 0;
+    this.pendingReasked = false;
     this.callStats = { sN: 0, sMs: 0, pN: 0, pMs: 0, fMs: 0, cb: 0, ce: 0 };
     this.heavyStarted = false;
     this.albumSearchLateUntil = 0;
@@ -6897,7 +6902,9 @@ export class AlbumResolver {
     cand: SourceCandidate,
     capWait = true,
     /** earlyCheckMs: the album's stage and whether checks are allowed; set only by probeSingleCandidate. */
-    earlyCtx?: { stage: ResolveStage; allowUsenetCheck: boolean }
+    earlyCtx?: { stage: ResolveStage; allowUsenetCheck: boolean },
+    /** U3.1: a short re-ask of a pending listing: the ask waits at most this long and counts as a short operation. */
+    shortWaitMs = 0
   ): ListedCandidate | null | "pending" | "dead" {
     const ref = candidateRefOf(cand);
     const kept = stage.listed;
@@ -6916,12 +6923,12 @@ export class AlbumResolver {
     }
     // earlyCheckMs: the first ask waits only that long when a check can follow it (decided before the ask, no side effects).
     const earlyWait = earlyCtx && capWait ? this.earlyCheckWait(earlyCtx.stage, cand, earlyCtx.allowUsenetCheck) : 0;
-    const listAt = this.fast ? this.beginBlocking(this.fallbackListing ? "short" : "long", `release_files "${String(cand.title).slice(0, 50)}"`) : 0;
+    const listAt = this.fast ? this.beginBlocking(this.fallbackListing || shortWaitMs > 0 ? "short" : "long", `release_files "${String(cand.title).slice(0, 50)}"`) : 0;
     this.noteListing();
     try {
       let res: ReturnType<HostEnv["sources"]["resolve"]>;
       try {
-        res = this.env.sources.resolve(this.releaseFilesQuery(cand, false, capWait, earlyWait));
+        res = this.env.sources.resolve(this.releaseFilesQuery(cand, false, capWait, earlyWait, shortWaitMs));
       } finally {
         if (this.fast) this.endBlocking(listAt);
         if (isPluginCandidate(cand)) this.lastPluginListMs = Math.max(0, this.env.now() - listAt);
@@ -6965,7 +6972,7 @@ export class AlbumResolver {
   }
 
   /** The release_files ask for a candidate; skipProbe only when the setting says skip (never otherwise). */
-  private releaseFilesQuery(cand: SourceCandidate, detach = false, capWait = true, earlyWaitMs = 0): SourceQuery {
+  private releaseFilesQuery(cand: SourceCandidate, detach = false, capWait = true, earlyWaitMs = 0, shortWaitMs = 0): SourceQuery {
     return {
       kind: "release_files",
       candidate: cand,
@@ -6974,7 +6981,7 @@ export class AlbumResolver {
       ...(this.settings.listingProbe === "skip" && isUsenetCandidate(cand) ? { skipProbe: true } : {}),
       ...(detach ? { detach: true } : {}),
       // A play call with a real deadline: the host stops waiting for the listing in time and answers "started" (a host that does not know the field ignores it).
-      ...(capWait && !detach && this.fast && this.deadlineMode && isUsenetCandidate(cand) ? { timeoutMs: Math.max(LISTING_MIN_TIMEOUT_MS, earlyWaitMs > 0 ? Math.min(earlyWaitMs, this.limits().hardMs - (this.env.now() - this.callAt)) : this.limits().hardMs - (this.env.now() - this.callAt)) } : {}),
+      ...(capWait && !detach && this.fast && this.deadlineMode && isUsenetCandidate(cand) ? { timeoutMs: Math.max(LISTING_MIN_TIMEOUT_MS, shortWaitMs > 0 ? Math.min(shortWaitMs, this.limits().hardMs - (this.env.now() - this.callAt)) : earlyWaitMs > 0 ? Math.min(earlyWaitMs, this.limits().hardMs - (this.env.now() - this.callAt)) : this.limits().hardMs - (this.env.now() - this.callAt)) } : {}),
     };
   }
 
@@ -7049,22 +7056,41 @@ export class AlbumResolver {
 
     const listAt = this.env.now();
     const listingKept = stage.listed?.ref === candidateRefOf(cand);
+    let reasked: ListedCandidate | undefined;
     // The host answered this listing "still running" a moment ago: not asked again before PENDING_REASK_MIN_MS. Handled as
     // the pending answer below, without a host call (the stalled rule still runs on the next call).
     {
       const held = stage.pendingListing;
       const sinceLast = held?.ref === candidateRefOf(cand) && typeof held.last === "number" ? this.env.now() - held.last : Infinity;
       if (!listingKept && !this.earlyListings.has(candidateRefOf(cand)) && sinceLast >= 0 && sinceLast < PENDING_REASK_MIN_MS) {
-        stage.nextIdx--;
-        return true;
+        // U3.1: collect before moving on: one short re-ask of the pending listing per call (the host may have finished it meanwhile).
+        const left = this.limits().hardMs - (this.env.now() - this.callAt);
+        if (!this.pendingReasked && this.fast && this.deadlineMode && isUsenetCandidate(cand) && left >= PENDING_REASK_WAIT_MS + EARLY_CHECK_MIN_LEFT_MS && this.canStart("short", PENDING_REASK_WAIT_MS)) {
+          this.pendingReasked = true;
+          const again = this.listReleaseFiles(stage, cand, true, undefined, PENDING_REASK_WAIT_MS);
+          if (again && again !== "pending" && again !== "dead") {
+            this.env.log("debug", `resolve-album: pending listing of "${(cand.title || "").slice(0, 60)}" collected by a ${PENDING_REASK_WAIT_MS}ms re-ask`);
+            reasked = again;
+          }
+          // Still pending: held.last stays, so the normal poll (and its give-up clock) keeps its 2 s cadence.
+        }
+        if (!reasked) {
+          stage.nextIdx--;
+          return true;
+        }
       }
     }
-    if (!listingKept && !this.earlyListings.has(candidateRefOf(cand)) && this.checkBeside(stage, cand, allowUsenetCheck) === "dead") {
-      // Dead by the check: the listing the host may still run is not waited for.
-      if (stage.pendingListing?.ref === candidateRefOf(cand)) stage.pendingListing = undefined;
-      return false;
+    let listed: ListedCandidate | null | "pending" | "dead";
+    if (reasked) {
+      listed = reasked;
+    } else {
+      if (!listingKept && !this.earlyListings.has(candidateRefOf(cand)) && this.checkBeside(stage, cand, allowUsenetCheck) === "dead") {
+        // Dead by the check: the listing the host may still run is not waited for.
+        if (stage.pendingListing?.ref === candidateRefOf(cand)) stage.pendingListing = undefined;
+        return false;
+      }
+      listed = this.listReleaseFiles(stage, cand, true, { stage, allowUsenetCheck });
     }
-    const listed = this.listReleaseFiles(stage, cand, true, { stage, allowUsenetCheck });
     if (listed === "dead") {
       // Dead by the early check: the listing the host may still run is not waited for; the next candidate is listed.
       if (stage.pendingListing?.ref === candidateRefOf(cand)) stage.pendingListing = undefined;

@@ -1018,3 +1018,50 @@ test("U5: an archive fallback accepted at +38 s of the play answers in that call
   assert.equal(early.listings, 2, "a fresh play still looks at the second candidate\n" + early.h.logs.join("\n"));
   assert.ok(!early.h.logs.some((l) => l.includes("holding for a second copy stops")));
 });
+
+// ---- U3.1: a pending listing is collected with a short re-ask before the next candidate is listed ----
+
+test("U3.1: a listing that finished while the call ended is collected by a 500 ms re-ask; the next candidate is not listed first", () => withRealLimits(() => {
+  let h: ReturnType<typeof setup>;
+  let askA = 0;
+  h = setup(
+    [cand(flacA, "a"), cand(flacB, "b")],
+    (q) => {
+      if (nzbOf(q) !== "a") return asListing(q, GOOD);
+      if (++askA <= 2 || (q.timeoutMs ?? 0) > 500) { h.advance(q.timeoutMs ?? 0); return PENDING; }
+      h.advance(100);
+      return asListing(q, GOOD);
+    },
+    {},
+    () => verdict(true),
+    "12s"
+  );
+  const first = h.resolver.resolve({ item: h.items["al-9"] });
+  assert.equal(first.sources.length, 0, "the first call ends with the listing still running");
+  const before = releaseAsks(h).length;
+  h.resolver.resolve({ item: h.items["al-9"] });
+  const after = releaseAsks(h).slice(before);
+  assert.equal(nzbOf(after[0]), "a", after.map((c) => nzbOf(c)).join(","));
+  assert.equal(after[0].timeoutMs, 500);
+  assert.ok(!after.some((c) => nzbOf(c) === "b"), "b is not listed before a is collected");
+  assert.ok(h.logs.some((l) => l.includes("collected by a 500ms re-ask")), h.logs.join("\n"));
+}));
+
+test("U3.1: a re-ask that is still pending does not list the next candidate (one re-ask per call)", () => withRealLimits(() => {
+  let h: ReturnType<typeof setup>;
+  h = setup(
+    [cand(flacA, "a"), cand(flacB, "b")],
+    (q) => { if (nzbOf(q) === "a") { h.advance(q.timeoutMs ?? 0); return PENDING; } return asListing(q, GOOD); },
+    {},
+    () => verdict(true),
+    "12s"
+  );
+  h.resolver.resolve({ item: h.items["al-9"] });
+  const before = releaseAsks(h).length;
+  h.resolver.resolve({ item: h.items["al-9"] });
+  const after = releaseAsks(h).slice(before);
+  // The call goes on to the song stage, which asks a again with its own stage state; b is never listed.
+  assert.equal(`${nzbOf(after[0])}:${after[0].timeoutMs}`, "a:500");
+  assert.equal(after.filter((c) => c.timeoutMs === 500).length, 1, "one short re-ask per call");
+  assert.ok(!after.some((c) => nzbOf(c) === "b"), "b is not listed");
+}));

@@ -7433,7 +7433,8 @@ function flightHost(opts: { listFlightMs?: number; checkFlightMs?: number }) {
     const flight = q.kind === "release_files" ? opts.listFlightMs : q.kind === "usenet_check" ? opts.checkFlightMs : undefined;
     if (flight !== undefined && !(q.candidate as SourceCandidate).pluginRelease && !q.detach) {
       const now = h.env.now();
-      asks[q.kind].push(now);
+      // U3.1: the 500 ms re-ask of a pending listing is not a poll: the 2 s cadence below is about the polls.
+      if (!(q.kind === "release_files" && q.timeoutMs === 500)) asks[q.kind].push(now);
       first[q.kind] ??= now;
       if (now - first[q.kind] < flight) {
         h.advance(250);
