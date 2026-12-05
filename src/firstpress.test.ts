@@ -746,7 +746,7 @@ test("earlyCheckMs: a check that answers 'started' falls to the pending path; th
   h = setup([cand(flacA, "a")], (q) => { h.advance(q.timeoutMs ?? 0); return PENDING; }, {}, (q) => { h.advance(q.timeoutMs ?? 0); return { started: true, candidates: [] }; }, "12s");
   const res = h.resolver.resolve({ item: h.items["al-9"] });
   assert.equal(res.sources.length, 0);
-  assert.deepEqual(ORDER(h), ["rf:a", "chk:a"]);
+  assert.deepEqual(ORDER(h), ["rf:a", "chk:a", "rf:a"], "no verdict of death: the listing is joined again, then pending");
   assert.ok(h.logs.some((l) => l.includes("listing still running on host") && l.includes("polls=1")), h.logs.join("\n"));
   assert.ok(h.logs.some((l) => l.includes("early usenet_check of") && l.includes("still running")));
 }));
@@ -817,3 +817,49 @@ test("logs: finalizing a record that has plugin copies only says so, with the Us
   assert.equal(thin.length, 1, h.logs.join("\n"));
   assert.match(thin[0], /thin record al-9: plugin copies only \(\d+\) .* usenet candidates left=\d+/);
 });
+
+// ---- review fixes: no verdict of death means the listing is joined again ----
+
+for (const [name, check] of [
+  ["started", () => ({ started: true, candidates: [] })],
+  ["unknown (no usenetCheck in the answer)", () => ({ candidates: [{}] })],
+  ["error", () => { throw new Error("host check failed"); }],
+] as Array<[string, () => unknown]>) {
+  test(`earlyCheckMs: early check ${name}: the listing is joined again and answers in the same call`, () => withRealLimits(() => {
+    let n = 0;
+    let h: ReturnType<typeof setup>;
+    h = setup([cand(flacA, "a")], (q) => { if (++n === 1) { h.advance(q.timeoutMs ?? 0); return PENDING; } h.advance(400); return asListing(q, GOOD); }, { checkInSameCall: "fast" }, (() => { let c = 0; return (q: SourceQuery) => (++c === 1 ? check() : verdict(true)); })(), "12s");
+    const res = h.resolver.resolve({ item: h.items["al-9"] });
+    assert.ok(res.sources.length > 0, h.logs.join("\n"));
+    assert.equal(releaseAsks(h).length, 2);
+    assert.ok(releaseAsks(h)[1].timeoutMs! > 2500);
+  }));
+}
+
+test("earlyCheckMs: no allowance for the check (upgrade-ask style cap): the listing is joined again, same call", () => withRealLimits(() => {
+  let n = 0;
+  let h: ReturnType<typeof setup>;
+  h = setup([cand(flacA, "a")], (q) => { if (++n === 1) { h.advance(q.timeoutMs ?? 0); return PENDING; } return asListing(q, GOOD); }, { checkInSameCall: "fast" }, () => verdict(true), "12s");
+  // The 20 per minute / ask cap refuses the check: takeAskCheck is false from the first early ask.
+  let refusals = 0;
+  (h.resolver as unknown as { takeAskCheck: () => boolean }).takeAskCheck = () => ++refusals > 1;
+  const res = h.resolver.resolve({ item: h.items["al-9"] });
+  assert.equal(checks(h).filter((c) => c.timeoutMs !== undefined && c.timeoutMs <= 1000).length, 0);
+  assert.ok(res.sources.length > 0);
+  assert.equal(releaseAsks(h).length, 2);
+}));
+
+test("earlyCheckMs: inside an upgrade ask with one check left there is no early check (full wait)", () => withRealLimits(() => {
+  let h: ReturnType<typeof setup>;
+  h = setup([cand(flacA, "a")], (q) => { h.advance(q.timeoutMs ?? 0); return PENDING; }, {}, () => verdict(false, "segment_absent_from_nzb"), "12s");
+  const r = h.resolver as unknown as { askChecksLeft: number | null };
+  r.askChecksLeft = 1;
+  h.resolver.resolve({ item: h.items["al-9"] });
+  assert.equal(checks(h).length, 0);
+  assert.equal(releaseAsks(h)[0].timeoutMs, 9000);
+  r.askChecksLeft = 2;
+  const h2 = setup([cand(flacA, "a")], () => PENDING, {}, () => verdict(false, "segment_absent_from_nzb"), "12s");
+  (h2.resolver as unknown as { askChecksLeft: number | null }).askChecksLeft = 2;
+  h2.resolver.resolve({ item: h2.items["al-9"] });
+  assert.equal(checks(h2).length, 1, "with two left, one goes to the early check");
+}));

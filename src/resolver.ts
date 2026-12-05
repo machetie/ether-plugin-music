@@ -6698,7 +6698,8 @@ export class AlbumResolver {
     const ref = candidateRefOf(cand);
     if (stage.beside?.[ref] || stage.pendingListing?.ref === ref) return 0;
     if ((stage.usenetChecksUsed || 0) > MAX_USENET_CHECKS_PER_ALBUM - 2) return 0;
-    if (this.askChecksLeft !== null && this.askChecksLeft <= 0) return 0;
+    // Inside an upgrade ask the last check stays for the check after the match.
+    if (this.askChecksLeft !== null && this.askChecksLeft <= 1) return 0;
     const lim = this.limits();
     // The listing is one operation; the early check is a short one beside it, so a quota of at least two is needed.
     if (this.blockingOps + 1 >= lim.total) return 0;
@@ -6741,7 +6742,7 @@ export class AlbumResolver {
     const verdict = res?.candidates?.[0]?.usenetCheck;
     if (!verdict || typeof verdict.available !== "boolean") {
       if (res?.started === true) {
-        map[ref] = { s: "started", n: 1, last: now };
+        // Not recorded in stage.beside: the check after the match joins the host's running check in this same call.
         this.env.log("debug", `resolve-album: early usenet_check of "${title}" still running on host after its listing ran ${listedForMs}ms`);
       } else {
         stage.besideOff = true;
@@ -6801,8 +6802,7 @@ export class AlbumResolver {
       if (earlyWait > 0 && earlyCtx && res?.started === true && !(res?.candidates?.[0]?.files && Array.isArray(res.candidates[0].files) && res.candidates[0].files.length > 0)) {
         const verdict = this.earlyCheck(earlyCtx.stage, cand, this.env.now() - listAt);
         if (verdict === "dead") return "dead";
-        if (verdict !== "ok") return "pending";
-        // The release is alive: join the host's listing again for what is left of the call. Not a second listing operation
+        // Any other outcome (ok, still running, error, unknown, no allowance) is no verdict of death: join the host's listing again for what is left of the call. Not a second listing operation
         // (blockingOps/longOps stay as the first ask counted them); its time counts as blocking time.
         const left = this.limits().hardMs - (this.env.now() - this.callAt);
         if (left < LISTING_MIN_TIMEOUT_MS) return "pending";
