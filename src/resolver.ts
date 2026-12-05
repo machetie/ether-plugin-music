@@ -4872,7 +4872,7 @@ export class AlbumResolver {
     const existing = this.cachedAlbum(albumId);
     if (existing && (existing.negative || excluded.size === 0)) {
       // lossyUpgrade on: a record that still holds no lossless copy and can go on gets one list-only step (below), so the next upgrade ask starts with listings done.
-      if (!(this.settings.lossyUpgrade === "on" && excluded.size === 0 && !existing.negative && this.upgradeCanGoOn(albumId, existing))) {
+      if (!(this.settings.lossyUpgrade === "on" && excluded.size === 0 && !existing.negative && this.upgradeCanGoOn(albumId, existing, item.id))) {
         return { done: true, albumId, verifiedCount: existing.releases.length };
       }
       this.stepResolveAlbum(albumId, item, excluded, UPGRADE_STEP_BUDGET_MS, false, undefined, true);
@@ -4885,11 +4885,25 @@ export class AlbumResolver {
     return { done: step.done, albumId, verifiedCount: step.verifiedCount };
   }
 
-  /** Whether the album's record is one the upgrade work can still go on with: no lossless copy, search not at its end (or a queue left), tries left. */
-  private upgradeCanGoOn(albumId: string, rec: CachedAlbumResolution): boolean {
+  /**
+   * Whether the releases hold a real lossless copy (not an archive or unconfirmed Debrid fallback). With a track id, a partial
+   * release that does not serve that track does not count; without one, any such release counts.
+   */
+  private holdsLossless(releases: VerifiedAlbumRelease[], trackId?: string): boolean {
+    return releases.some(
+      (r) =>
+        (r.qualityTier === "flac" || r.qualityTier === "flac24" || r.qualityTier === "lossless") &&
+        !r.isArchiveFallback &&
+        !r.isUnconfirmedDebridFallback &&
+        !(trackId && r.partial && !r.tracks[trackId])
+    );
+  }
+
+  /** Whether the album's record is one the upgrade work can still go on with: no lossless copy (for the track, when known), search not at its end (or a queue left), tries left. */
+  private upgradeCanGoOn(albumId: string, rec: CachedAlbumResolution, trackId?: string): boolean {
     if (this.settings.qualityPreference === "high_bitrate" || this.settings.qualityPreference === "lossless_only") return false;
     if (rec.negative || rec.releases.length === 0) return false;
-    if (rec.releases.some((r) => (r.qualityTier === "flac" || r.qualityTier === "flac24" || r.qualityTier === "lossless") && !r.isArchiveFallback && !r.isUnconfirmedDebridFallback)) return false;
+    if (this.holdsLossless(rec.releases, trackId)) return false;
     if (rec.exhausted && !(rec.upgradeQueue && rec.upgradeQueue.length > 0)) return false;
     return this.upgradeState(albumId).tries < (this.settings.lossyUpgradeTries ?? 4);
   }
@@ -4968,7 +4982,7 @@ export class AlbumResolver {
     // Nothing left to look for (no record to go on with, lossless held, search at its end, tries used up): the answer marks nothing, so the host's loop ends.
     if (rec && rec.negative) return this.askAnswer(item, albumId, true);
     const hasRecord = !!rec && rec.releases.length > 0;
-    if (hasRecord ? !this.upgradeCanGoOn(albumId, rec!) : this.upgradeState(albumId).tries >= (this.settings.lossyUpgradeTries ?? 4) || this.settings.qualityPreference === "high_bitrate" || this.settings.qualityPreference === "lossless_only") {
+    if (hasRecord ? !this.upgradeCanGoOn(albumId, rec!, item.id) : this.upgradeState(albumId).tries >= (this.settings.lossyUpgradeTries ?? 4) || this.settings.qualityPreference === "high_bitrate" || this.settings.qualityPreference === "lossless_only") {
       return this.askAnswer(item, albumId, true);
     }
     // The try is counted before any work: an ask the host kills at its cap still counts.
@@ -5908,7 +5922,7 @@ export class AlbumResolver {
       !stage.trackPhase &&
       finalReleases.length > 0 &&
       !(stage.filtered ? false : exhausted) &&
-      !finalReleases.some((v) => !v.isArchiveFallback && !v.isUnconfirmedDebridFallback && (v.qualityTier === "flac" || v.qualityTier === "flac24"));
+      !this.holdsLossless(finalReleases, stage.wantedId);
     const record: CachedAlbumResolution = {
       albumId,
       resolvedAt: now,

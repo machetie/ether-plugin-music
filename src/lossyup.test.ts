@@ -613,3 +613,47 @@ test("P2 review d: an ask with nothing left to look for answers non-provisional;
   assert.ok(a.res.sources.every((x) => x.provisional === undefined));
   assert.equal(e.resolver.upgradeState("al-9").tries, 0);
 });
+
+// U1 of plans/music-rerun-1206-fixes.md: a partial lossless copy that lacks the pressed track does not stop the lossy upgrade.
+function withPartialFlac24(h: ReturnType<typeof askHarness>, serves: string, partial = true) {
+  const r0 = h.cache.get<Record<string, unknown>>(albumCacheKey("al-9"))!;
+  const releases = r0.releases as VerifiedAlbumRelease[];
+  const part = {
+    ...releases[0], releaseId: "rel-part-flac24", qualityTier: "flac24", codec: "flac", label: "partial FLAC24", partial,
+    candidate: { title: "Some Band - Some Album (2020) FLAC24 part", nzbUrl: "https://indexer.example/nzb/part24", indexer: "NZBgeek", size: 200_000_000 },
+    tracks: { [serves]: { file: "x.flac", fileIndex: 0, fileHint: "x.flac", confidence: 1, size: 1, mime: "audio/flac" } },
+  } as unknown as VerifiedAlbumRelease;
+  h.cache.set(albumCacheKey("al-9"), { ...r0, releases: [...releases, part] }, DAY);
+  queueLeft(h);
+}
+
+test("U1 (a): lossy full copy + partial FLAC24 without the pressed track: the upgrade goes on", () => {
+  const h = askHarness({ lossyUpgrade: "on", lossyUpgradeTries: 6 }, { junk: 1 });
+  h.press();
+  withPartialFlac24(h, "al-9-tr-2");
+  const a = h.ask(h.item);
+  assert.ok(askDid(a) > 0, "host work ran for the track the partial copy lacks");
+  assert.equal(h.resolver.upgradeState("al-9").tries, 1);
+  const hh = h.resolver as unknown as { holdsLossless(r: VerifiedAlbumRelease[], t?: string): boolean };
+  const rels = h.cache.get<{ releases: VerifiedAlbumRelease[] }>(albumCacheKey("al-9"))!.releases;
+  assert.equal(hh.holdsLossless(rels, "al-9-tr-1"), false);
+  assert.equal(hh.holdsLossless(rels, "al-9-tr-2"), true);
+  assert.equal(hh.holdsLossless(rels), true, "no track known: as before");
+});
+
+test("U1 (b): the pressed track is one the partial copy serves: no upgrade work", () => {
+  const h = askHarness({ lossyUpgrade: "on", lossyUpgradeTries: 6 }, { junk: 1 });
+  h.press();
+  withPartialFlac24(h, "al-9-tr-2");
+  const a = h.ask(h.item2);
+  assert.equal(askDid(a), 0);
+  assert.equal(h.resolver.upgradeState("al-9").tries, 0);
+});
+
+test("U1 (c): a full FLAC24 in the record: no upgrade, for any track", () => {
+  const h = askHarness({ lossyUpgrade: "on", lossyUpgradeTries: 6 }, { junk: 1 });
+  h.press();
+  withPartialFlac24(h, "al-9-tr-2", false);
+  assert.equal(askDid(h.ask(h.item)), 0);
+  assert.equal(askDid(h.ask(h.item2)), 0);
+});
