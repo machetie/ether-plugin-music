@@ -515,7 +515,7 @@ const SLSK = (title: string) => ({ title, indexer: "SlskSource", size: 25_000_00
  * A play whose album path is busy (its only candidate's listing never finishes) and whose song query is answered by
  * SlskSource from `songAt` ms on. The play is polled every 500 ms until it answers or `maxMs` pass.
  */
-function rescueHarness(o: { songAt: number; files?: Array<{ index: number; path: string; size: number }>; tracks?: number; settings?: Record<string, unknown>; maxMs?: number; listMs?: number; refuseAfter?: [number, number] }) {
+function rescueHarness(o: { songAt: number; files?: Array<{ index: number; path: string; size: number }>; tracks?: number; settings?: Record<string, unknown>; maxMs?: number; listMs?: number; refuseAfter?: [number, number]; pcfRefs?: string[] }) {
   const kv = new Map<string, string>();
   const calls: SourceQuery[] = [];
   const logs: string[] = [];
@@ -567,6 +567,12 @@ function rescueHarness(o: { songAt: number; files?: Array<{ index: number; path:
   cache.set("album_v2:al-9", album, 100 * DAY);
   const item = itemOf(album);
   let res = resolver.resolve({ item });
+  if (o.pcfRefs) {
+    const key = `${KV_KEYS.play}${item.id}`;
+    const rec = cache.get<Record<string, unknown>>(key, { fresh: true });
+    assert.ok(rec, "the play record exists after the first call");
+    cache.set(key, { ...rec, pcfRefs: o.pcfRefs }, DAY);
+  }
   const maxMs = o.maxMs ?? 40_000;
   while (res.pending && clock - T0 < maxMs) {
     clock += 500;
@@ -637,6 +643,15 @@ test("F1b: a rescue whose search the host refused runs again on a later call, se
   assert.equal(late, 3, "song searches: the album path's first, the refused rescue's, the retry's: no call in between asked again");
   assert.equal(h.rescueLogs().length, 1, "one served line");
   assert.match(h.rescueLogs()[0], /served SlskSource/);
+});
+
+test("F1b: a plugin ref the first-call path already listed (play.pcfRefs) is left out of the rescue's shortlist", () => {
+  const same = rescueHarness({ songAt: 15_000, pcfRefs: ["plg:community.slsksource:s1"], maxMs: 25_000 });
+  assert.equal(same.res.sources.length, 0, "the only plugin copy was listed already: the rescue finds nothing new\n" + same.logs.filter((l) => /rescue/.test(l)).join("\n"));
+  assert.match(same.rescueLogs()[0] || "", /first-press rescue at \d+ms: none/);
+  const other = rescueHarness({ songAt: 15_000, pcfRefs: ["plg:community.slsksource:other"], maxMs: 25_000 });
+  assert.equal(other.res.sources.length, 1, "a different ref is not dropped");
+  assert.match(other.rescueLogs()[0] || "", /served SlskSource/);
 });
 
 // ---- earlyCheckMs: a slow listing gets a usenet_check in the same call ----
