@@ -165,13 +165,13 @@ test("multi-volume archive listing with 0 audio members is not remembered", () =
 test("usenet_check archive_compressed is remembered; a transient answer is not", () => {
   const url = "https://indexer.example/nzb/a";
   const dead = (reason: string) => (_q: SourceQuery) => ({ candidates: [{ usenetCheck: { available: false, reason, checked: 10, missing: 10 } }] });
-  const h = setup([cand("Some.Band-Some.Album-2020-FLAC-A", "a")], (q) => asListing(q, GOOD), { checkBesideListing: false }, dead("archive_compressed"));
+  const h = setup([cand("Some.Band-Some.Album-2020-FLAC-A", "a")], (q) => asListing(q, GOOD), { checkBesideListing: false, checkWantedFile: "off" }, dead("archive_compressed"));
   h.play("al-9");
   assert.equal(h.listed(url), 1);
   h.advance(60_000);
   h.play("al-10");
   assert.equal(h.listed(url), 1);
-  const t = setup([cand("Some.Band-Some.Album-2020-FLAC-A", "a")], (q) => asListing(q, GOOD), { checkBesideListing: false }, dead("timeout"));
+  const t = setup([cand("Some.Band-Some.Album-2020-FLAC-A", "a")], (q) => asListing(q, GOOD), { checkBesideListing: false, checkWantedFile: "off" }, dead("timeout"));
   t.play("al-9");
   t.advance(60_000);
   t.play("al-10");
@@ -1266,3 +1266,75 @@ test("U6 on with resolverParallelListings=2: the extra start is not added on top
   assert.ok(detachedAsks(h).length <= 1, detachedAsks(h).join(","));
   assert.ok(!h.logs.some((l) => l.includes("second listing started")));
 }));
+
+// ---- U7: the check after the match names the wanted track's file (checkWantedFile) ----
+
+const trackItem = (h: ReturnType<typeof setup>, albumId: string, n: number): KindItem => {
+  const album = albumOf(albumId);
+  const tr = album.tracks[n - 1];
+  return { ...itemOf(album), id: tr.id, title: tr.title, index: n, hints: { ...(itemOf(album).hints as object), trackNumber: n } } as KindItem;
+};
+const playItem = (h: ReturnType<typeof setup>, item: KindItem) => {
+  let res = h.resolver.resolve({ item });
+  for (let i = 0; i < 10 && res.pending; i++) res = h.resolver.resolve({ item });
+  return res;
+};
+const holeIn = (index: number) => (q: SourceQuery) =>
+  q.candidate?.fileIndex === index ? verdict(false, "segment_absent_from_nzb") : verdict(true);
+
+test("checkWantedFile: the check after the match carries the wanted file's index and path; off sends none", () => {
+  const on = setup([cand(flacA, "a")], (q) => asListing(q, GOOD), { checkBesideListing: false }, () => verdict(true));
+  assert.ok(on.play("al-9").sources.length > 0);
+  const c = checks(on);
+  assert.equal(c.length, 1);
+  assert.equal(c[0].candidate?.fileIndex, 0);
+  assert.equal(c[0].candidate?.file, "01 - First Song.flac");
+  const off = setup([cand(flacA, "a")], (q) => asListing(q, GOOD), { checkBesideListing: false, checkWantedFile: "off" }, () => verdict(true));
+  assert.ok(off.play("al-9").sources.length > 0);
+  assert.equal(checks(off)[0].candidate?.fileIndex, undefined);
+  assert.equal(checks(off)[0].candidate?.file, undefined);
+});
+
+test("checkWantedFile: a hole in the wanted track's file drops the release for that track only", () => {
+  const h = setup([cand(flacA, "a")], (q) => asListing(q, GOOD), { checkBesideListing: false }, holeIn(0));
+  assert.equal(playItem(h, trackItem(h, "al-9", 1)).sources.length, 0, "track 1 has a hole");
+  assert.ok(!Array.from(h.kv.keys()).some((k) => k.startsWith("unplayable_v1:")), "not remembered as unplayable");
+  assert.ok(h.logs.some((l) => l.includes("for this track: wanted file incomplete")), h.logs.join("\n"));
+  const two = playItem(h, trackItem(h, "al-9", 2));
+  assert.ok(two.sources.length > 0, "track 2 keeps the release");
+});
+
+test("checkWantedFile: a hole in another track's file does not drop the release", () => {
+  const h = setup([cand(flacA, "a")], (q) => asListing(q, GOOD), { checkBesideListing: false }, holeIn(1));
+  assert.ok(playItem(h, trackItem(h, "al-9", 1)).sources.length > 0);
+});
+
+test("checkWantedFile: with it off a hole in the wanted file is a dead release as before", () => {
+  const h = setup([cand(flacA, "a")], (q) => asListing(q, GOOD), { checkBesideListing: false, checkWantedFile: "off" }, () => verdict(false, "segment_absent_from_nzb"));
+  assert.equal(playItem(h, trackItem(h, "al-9", 1)).sources.length, 0);
+  assert.ok(Array.from(h.kv.keys()).some((k) => k.startsWith("unplayable_v1:")));
+});
+
+test("checkWantedFile: a host error to the hinted check is not dead; the whole release is checked as before", () => {
+  const h = setup([cand(flacA, "a")], (q) => asListing(q, GOOD), { checkBesideListing: false }, (q) => {
+    if (q.candidate?.fileIndex !== undefined) throw new Error("wrong content");
+    return verdict(true);
+  });
+  assert.ok(playItem(h, trackItem(h, "al-9", 1)).sources.length > 0);
+  const c = checks(h);
+  assert.equal(c.length, 2);
+  assert.equal(c[0].candidate?.fileIndex, 0);
+  assert.equal(c[1].candidate?.fileIndex, undefined);
+  assert.ok(!Array.from(h.kv.keys()).some((k) => k.startsWith("unplayable_v1:")));
+});
+
+test("checkWantedFile: an archive release's check names no file", () => {
+  const files = [
+    { index: 0, path: "rel.part01.rar", size: 80_000_000, members: [{ index: 0, path: "01 - First Song.flac", size: 25_000_000, stored: true }, { index: 1, path: "02 - Second Song.flac", size: 25_000_000, stored: true }] },
+    { index: 1, path: "rel.part02.rar", size: 80_000_000 },
+  ];
+  const h = setup([cand(flacA, "a")], (q) => asListing(q, files), { checkBesideListing: false }, () => verdict(true));
+  playItem(h, trackItem(h, "al-9", 1));
+  assert.ok(checks(h).length > 0, "a check ran");
+  for (const c of checks(h)) assert.equal(c.candidate?.fileIndex, undefined);
+});

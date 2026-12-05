@@ -242,6 +242,18 @@
           "minimum": 0,
           "maximum": 5000
         },
+        "checkWantedFile": {
+          "type": "string",
+          "title": "Check the wanted track's file",
+          "description": "On (default): the usenet_check after a release is matched names the file of the pressed track, so a hole in that file drops the release for that track only (other tracks keep it). Off checks the whole release as before.",
+          "kind": "select",
+          "options": [
+            { "value": "off", "label": "Off (today)" },
+            { "value": "on", "label": "On" }
+          ],
+          "enum": ["off", "on"],
+          "default": "on"
+        },
         "secondListingAfterMs": {
           "type": "integer",
           "title": "Second listing when the first is slow (ms)",

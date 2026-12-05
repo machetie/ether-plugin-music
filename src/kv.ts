@@ -180,6 +180,7 @@ export function readSettings(env: HostEnv, reqSettings?: Record<string, unknown>
     listNextAfterRefusal: base?.listNextAfterRefusal !== false,
     checkBesideListing: base?.checkBesideListing !== false,
     earlyCheckMs: Number.isFinite(Number(base?.earlyCheckMs)) && base?.earlyCheckMs !== null && base?.earlyCheckMs !== "" ? (Number(base?.earlyCheckMs) <= 0 ? 0 : Math.min(5000, Math.max(500, Math.round(Number(base?.earlyCheckMs))))) : 2500,
+    checkWantedFile: base?.checkWantedFile === "off" ? "off" : "on",
     secondListingAfterMs: Number.isFinite(Number(base?.secondListingAfterMs)) && base?.secondListingAfterMs !== null && base?.secondListingAfterMs !== "" && Number(base?.secondListingAfterMs) > 0 ? Math.min(10000, Math.max(500, Math.round(Number(base?.secondListingAfterMs)))) : 0,
     prewarmOnOpen: base?.prewarmOnOpen === "on" ? "on" : "off",
     pluginCopyFirstCall: base?.pluginCopyFirstCall === "off" ? "off" : "on",

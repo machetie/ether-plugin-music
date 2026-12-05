@@ -346,6 +346,8 @@ export interface PluginSettings {
   checkBesideListing?: boolean;
   /** 0 or 500 to 5000, default 2500: a Usenet listing still running after this many ms gets a usenet_check in the same call; a dead release is dropped and the next one listed. 0 = no early check (the listing is waited for as before). */
   earlyCheckMs?: number;
+  /** "on" (default): the usenet_check after the match names the wanted track's file when the listing mapped one; a hole in that file drops the release for that track only. "off" = the whole release is checked as before. */
+  checkWantedFile?: "off" | "on";
   /** U6: 0 (default) = off; else the next ranked Usenet candidate starts detached once the leading listing was still running after this many ms (500 to 10000). */
   secondListingAfterMs?: number;
   /** "on": the host's album-open call (prewarm route) resolves the album in the background. Default "off". */

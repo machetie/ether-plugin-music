@@ -6622,8 +6622,9 @@ export class AlbumResolver {
     cand: SourceCandidate,
     stage: ResolveStage,
     allowUsenetCheck: boolean,
-    startMs: number
-  ): "available" | "dead" | "unknown" | "defer" {
+    startMs: number,
+    wantedFile?: { index: number; name: string }
+  ): "available" | "dead" | "deadFile" | "unknown" | "defer" {
     if (!allowUsenetCheck || stage.usenetCheckDisabled || !cand.nzbUrl) return "unknown";
     // The check started beside this candidate's listing already answered ok: no second check after the match.
     if (stage.beside?.[candidateRefOf(cand)]?.s === "ok") {
@@ -6660,16 +6661,30 @@ export class AlbumResolver {
     const checkStartedAt = this.env.now();
 
     stage.usenetChecksUsed = used + 1;
+    // checkWantedFile: the check names the wanted track's file, as the host's own listing gave it (fileIndex = the NZB document index,
+    // file = its path; the host matches the basename and answers wrong content when the pair does not fit).
+    let hinted = Boolean(wantedFile) && this.settings.checkWantedFile !== "off";
     try {
       let res: ReturnType<HostEnv["sources"]["resolve"]>;
       try {
-        res = this.env.sources.resolve({
-          kind: "usenet_check",
-          candidate: cand,
-          nzbUrl: cand.nzbUrl,
-          // A play call with a real deadline: the host stops waiting for the check in time and answers "started" (a host that does not know the field ignores it).
-          ...(this.fast && this.deadlineMode ? { timeoutMs: Math.max(LISTING_MIN_TIMEOUT_MS, this.limits().hardMs - (this.env.now() - this.callAt)) } : {}),
-        });
+        const ask = (withHint: boolean) =>
+          this.env.sources.resolve({
+            kind: "usenet_check",
+            candidate: withHint && wantedFile ? { ...cand, fileIndex: wantedFile.index, file: wantedFile.name } : cand,
+            nzbUrl: cand.nzbUrl,
+            // A play call with a real deadline: the host stops waiting for the check in time and answers "started" (a host that does not know the field ignores it).
+            ...(this.fast && this.deadlineMode ? { timeoutMs: Math.max(LISTING_MIN_TIMEOUT_MS, this.limits().hardMs - (this.env.now() - this.callAt)) } : {}),
+          });
+        try {
+          res = ask(hinted);
+        } catch (err) {
+          if (!hinted || /rate_limited|429|timeout|timed out/i.test(String(err))) throw err;
+          // A host error (wrong content, no file checker) to a hinted check is not a dead release: ask as before, whole release.
+          rethrowHostFault(err);
+          hinted = false;
+          this.env.log("debug", `resolve-album: usenet_check of the wanted file refused by the host (${String(err).slice(0, 100)}); asking for the whole release`);
+          res = ask(false);
+        }
       } finally {
         this.endBlocking(checkAt);
       }
@@ -6701,6 +6716,14 @@ export class AlbumResolver {
           return "defer";
         }
         return "unknown";
+      }
+      if (!verdict.available && hinted) {
+        // The wanted track's file is incomplete: the release is dropped for this track only (not remembered as unplayable).
+        this.env.log(
+          "info",
+          `resolve-album: drop usenet ${albumId} "${(cand.title || "").slice(0, 60)}" for this track: wanted file incomplete file="${wantedFile?.name}" reason=${verdict.reason || "unavailable"} missing=${verdict.missing}/${verdict.checked} cached=${Boolean(verdict.cached)} in ${this.env.now() - checkStartedAt}ms`
+        );
+        return "deadFile";
       }
       if (!verdict.available) {
         this.env.log(
@@ -7335,10 +7358,19 @@ export class AlbumResolver {
       // A release that does not hold the wanted track is kept for the album's other tracks
       // without spending one of the few availability checks on it.
       if (isUsenet && servesWanted) {
-        const health = this.checkUsenetAvailability(album.id, cand, stage, allowUsenetCheck, checkStartMs);
+        // checkWantedFile: a loose file of the wanted track (not an archive member) is named in the check.
+        const wm = stage.wantedId ? match.tracks[stage.wantedId] : undefined;
+        const wantedFile = wm && !wm.isArchiveMember && typeof wm.fileIndex === "number" && typeof wm.file === "string" && wm.file ? { index: wm.fileIndex, name: wm.file } : undefined;
+        const health = this.checkUsenetAvailability(album.id, cand, stage, allowUsenetCheck, checkStartMs, wantedFile);
         if (health === "defer") return this.deferProbe(stage, listed, rawMatch);
         if (health === "dead") {
           return false;
+        }
+        if (health === "deadFile" && stage.wantedId) {
+          // Kept for the album's other tracks: the wanted track's mapping goes, so it no longer serves this track.
+          const { [stage.wantedId]: _gone, ...others } = match.tracks;
+          if (Object.keys(others).length === 0) return false;
+          match = { ...match, partial: true, tracks: others };
         }
         if (health === "available") {
           healthBonus = 8;
