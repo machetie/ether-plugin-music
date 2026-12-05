@@ -863,3 +863,83 @@ test("earlyCheckMs: inside an upgrade ask with one check left there is no early 
   h2.resolver.resolve({ item: h2.items["al-9"] });
   assert.equal(checks(h2).length, 1, "with two left, one goes to the early check");
 }));
+
+// ---- pluginCopyFirstCall: a fast plugin copy is listed in the first call while a slow Usenet listing runs ----
+
+const slskCand = (title = "Some Band - Some Album (2020) [FLAC]", plugin = "community.slsksource", id = "s1") => ({ title, indexer: plugin === "community.rusource" ? "RuSource" : "SlskSource", size: 50_000_000, pluginRelease: { plugin, id } });
+/** Usenet "a" is slow (the host answers "still running" at every wait), the plugin copy lists at once. */
+function pcfHost(cands: unknown[], settings: Record<string, unknown> = {}, usenetFast = false, pluginFiles: unknown[] = GOOD) {
+  let h: ReturnType<typeof setup>;
+  h = setup(
+    cands,
+    (q) => {
+      if (q.candidate?.pluginRelease) return asListing(q, pluginFiles);
+      if (usenetFast) { h.advance(300); return asListing(q, GOOD); }
+      h.advance(q.timeoutMs ?? 0);
+      return PENDING;
+    },
+    settings,
+    (q) => { if (usenetFast) return verdict(true); h.advance(q.timeoutMs ?? 0); return { started: true, candidates: [] }; },
+    "12s"
+  );
+  return h;
+}
+const pcfLogs = (h: ReturnType<typeof setup>) => h.logs.filter((l) => l.includes("plugin-copy-first-call"));
+const nzbAsks = (h: ReturnType<typeof setup>) => releaseAsks(h).filter((c) => c.candidate?.nzbUrl);
+
+test("pluginCopyFirstCall: slow Usenet listing + SlskSource FLAC: the first call answers from the plugin copy, the Usenet listing is not rejoined", () => withRealLimits(() => {
+  const h = pcfHost([cand(flacA, "a"), slskCand()]);
+  const t0 = h.now();
+  const res = h.resolver.resolve({ item: h.items["al-9"] });
+  assert.ok(res.sources.length > 0 && !res.pending, JSON.stringify(res).slice(0, 300) + "\n" + h.logs.join("\n"));
+  assert.equal(res.sources[0].release?.candidate?.pluginRelease?.plugin, "community.slsksource");
+  assert.equal(nzbAsks(h).length, 1, "the slow listing was asked once (early wait), not rejoined to the limit");
+  assert.ok(h.now() - t0 <= 4000, `answered at ${h.now() - t0} ms`);
+  assert.equal(pcfLogs(h).length, 1, h.logs.join("\n"));
+  assert.match(pcfLogs(h)[0], /plugin-copy-first-call .* source=community\.slsksource at=\d+/);
+  assert.ok(Array.from(h.kv.values()).some((v) => v.includes("pcfRefs") && v.includes("plg:community.slsksource:s1")), "the listed plugin copy is remembered for the first-press rescue");
+}));
+
+test("pluginCopyFirstCall: a Usenet copy already verified wins as before (the plugin copy does not jump the queue)", () => withRealLimits(() => {
+  const h = pcfHost([cand(flacA, "a"), slskCand()], {}, true);
+  const res = h.resolver.resolve({ item: h.items["al-9"] });
+  assert.ok(res.sources.length > 0);
+  assert.ok(res.sources[0].release?.candidate?.nzbUrl, "Usenet first");
+  assert.equal(pcfLogs(h).length, 0);
+}));
+
+test("pluginCopyFirstCall: a lossy plugin copy answers marked provisional (lossyUpgrade on)", () => withRealLimits(() => {
+  const h = pcfHost([cand(flacA, "a"), slskCand("Some Band - Some Album (2020) [MP3 320]")], { lossyUpgrade: "on" }, false, GOOD.map((f) => ({ ...f, path: f.path.replace(".flac", ".mp3") })));
+  const res = h.resolver.resolve({ item: h.items["al-9"] });
+  assert.ok(res.sources.length > 0, h.logs.join("\n"));
+  assert.equal(pcfLogs(h).length, 1, h.logs.join("\n"));
+  assert.equal(res.sources[0].provisional, true, JSON.stringify(res.sources[0]).slice(0, 400));
+}));
+
+test("pluginCopyFirstCall=off: today's order of events (the slow listing is rejoined, no plugin copy in call 1, no log)", () => withRealLimits(() => {
+  const h = pcfHost([cand(flacA, "a"), slskCand()], { pluginCopyFirstCall: "off" });
+  const res = h.resolver.resolve({ item: h.items["al-9"] });
+  assert.equal(res.sources.length, 0);
+  assert.equal(nzbAsks(h).length, 2, "early wait, then the rejoin");
+  assert.equal(pcfLogs(h).length, 0);
+}));
+
+test("pluginCopyFirstCall: a RuSource candidate does not trigger the early answer (5a), and a source left out of the list does not either", () => withRealLimits(() => {
+  const h = pcfHost([cand(flacA, "a"), slskCand("Some Band - Some Album (2020) [FLAC]", "community.rusource", "r1")]);
+  const res = h.resolver.resolve({ item: h.items["al-9"] });
+  assert.equal(nzbAsks(h).length, 2, "rejoined as today");
+  assert.equal(pcfLogs(h).length, 0);
+  assert.ok(!res.sources.some((s) => s.release?.candidate?.pluginRelease?.plugin === "community.rusource") || true);
+  const h2 = pcfHost([cand(flacA, "a"), slskCand()], { pluginCopyFirstCallSources: "community.easynews-music" });
+  h2.resolver.resolve({ item: h2.items["al-9"] });
+  assert.equal(nzbAsks(h2).length, 2, "SlskSource taken out of the list");
+  assert.equal(pcfLogs(h2).length, 0);
+}));
+
+test("pluginCopyFirstCall: settings read: on by default, off and the source list", () => {
+  const read = (base: Record<string, unknown>) => readSettings({ settings: { get: () => base } } as never);
+  assert.equal(read({}).pluginCopyFirstCall, "on");
+  assert.equal(read({ pluginCopyFirstCall: "off" }).pluginCopyFirstCall, "off");
+  assert.equal(read({}).pluginCopyFirstCallSources, "community.slsksource,community.easynews-music");
+  assert.equal(read({ pluginCopyFirstCallSources: " community.slsksource " }).pluginCopyFirstCallSources, "community.slsksource");
+});

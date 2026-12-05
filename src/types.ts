@@ -346,6 +346,10 @@ export interface PluginSettings {
   earlyCheckMs?: number;
   /** "on": the host's album-open call (prewarm route) resolves the album in the background. Default "off". */
   prewarmOnOpen?: "off" | "on";
+  /** "on" (default): in the first call of a play, a plugin copy of a fast-opening source is listed and may answer while a slow Usenet listing is still running. "off" = the Usenet listing is waited for as before. */
+  pluginCopyFirstCall?: "off" | "on";
+  /** Comma-separated plugin ids whose copies take part in pluginCopyFirstCall (default community.slsksource,community.easynews-music; RuSource is not in it). */
+  pluginCopyFirstCallSources?: string;
   /** "on": a lossy source is marked `provisional` in the answer while a lossless copy may still be found. Default "off" (nothing changes). */
   lossyUpgrade?: "off" | "on";
   /** 1 to 6, default 4: how many upgrade tries an album gets before its lossy sources stop being marked provisional. */

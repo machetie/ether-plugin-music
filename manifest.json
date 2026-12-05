@@ -242,6 +242,24 @@
           "enum": ["off", "on"],
           "default": "off"
         },
+        "pluginCopyFirstCall": {
+          "type": "string",
+          "title": "Plugin copy in the first call",
+          "description": "On (default): in the first call of a play, once a slow Usenet listing is still running after the early check, a copy from a fast-opening plugin source (see the next setting) is listed and answers if it serves the track and no Usenet copy is verified yet. The Usenet listing stays pending. A lossy plugin copy is marked provisional as always. Off waits for the Usenet listing as before.",
+          "kind": "select",
+          "options": [
+            { "value": "off", "label": "Off (today)" },
+            { "value": "on", "label": "On" }
+          ],
+          "enum": ["off", "on"],
+          "default": "on"
+        },
+        "pluginCopyFirstCallSources": {
+          "type": "string",
+          "title": "Plugins that may answer in the first call",
+          "description": "Comma-separated plugin ids whose copies take part in the setting above. Default community.slsksource,community.easynews-music. RuSource (torrents) is left out on purpose: a listed torrent is not always an openable one.",
+          "default": "community.slsksource,community.easynews-music"
+        },
         "lossyUpgrade": {
           "type": "string",
           "title": "Keep looking for lossless after a lossy copy",

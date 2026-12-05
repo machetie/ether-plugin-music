@@ -332,6 +332,8 @@ interface PlayRecord {
   unsettled?: boolean;
   albumAt?: number;
   kicked?: boolean;
+  /** pluginCopyFirstCall fired in this play: refs of the plugin copies it listed (the first-press rescue leaves them out). */
+  pcfRefs?: string[];
   /** Terminal answer of the recording stage, once it ended. */
   recEmptyTtlSec?: number;
   /** The other releases were looked at in an earlier call of this play. */
@@ -1018,6 +1020,8 @@ interface ResolveStage {
   touchedAt?: number;
   /** The plugin copy was promoted ahead of the queued candidates once: not again for this stage. */
   promoted?: boolean;
+  /** pluginCopyFirstCall: the plugin copies were moved ahead of the pending Usenet listing (once per stage). */
+  pcfDone?: boolean;
   /** The "listing more plugin copies as fallbacks" line was logged for this stage. */
   pluginFallbackLogged?: boolean;
   /** The host answered "still running" for the listing of the candidate at nextIdx: its flight goes on, the next call joins it. */
@@ -3009,6 +3013,11 @@ export class AlbumResolver {
   private askChecksLeft: number | null = null;
   /** The first-press rescue is running: its candidates are listed plugin copies first (cheap). */
   private rescueActive = false;
+  /** pluginCopyFirstCall: this call stopped waiting for a slow Usenet listing so a plugin copy can be listed. */
+  private pcfYield = false;
+  private pcfLogged = false;
+  /** pluginCopyFirstCall: the memo key of the song query kicked off in this call. */
+  private songKickKey = "";
   /** The key of the held song record of the missOnAlbum call in progress (holdSongCopy=fast reads it). */
   private heldRecordKey = "";
   /** The album has no verdict yet in this call: the song's results are held until songMayAnswer(). */
@@ -3165,6 +3174,7 @@ export class AlbumResolver {
   private songMayAnswer(): boolean {
     if (!this.songHoldActive || this.playUnpersisted) return true;
     if (this.fastSongCopy()) return true;
+    if (this.pcfYield) return true;
     return this.env.now() - (this.play?.first ?? this.callAt) >= ALBUM_VERDICT_WAIT_MS;
   }
 
@@ -3183,6 +3193,8 @@ export class AlbumResolver {
    * unsettled cold slice to missOnAlbum). Sooner than that the album's verdict is waited for.
    */
   private stalledForSong(stage: ResolveStage, serving: number): boolean {
+    // pluginCopyFirstCall: the call stopped waiting for a slow Usenet listing, the song's plugin copies are looked at now.
+    if (this.pcfYield && !stage.trackPhase && serving === 0) return true;
     return !stage.trackPhase && serving === 0 && this.env.now() - (this.play?.first ?? this.callAt) >= ALBUM_VERDICT_WAIT_MS;
   }
 
@@ -3351,6 +3363,9 @@ export class AlbumResolver {
     this.albumSearchLateUntil = 0;
     this.playUnpersisted = false;
     this.holdSources = false;
+    this.pcfYield = false;
+    this.pcfLogged = false;
+    this.songKickKey = "";
     this.playDirty = false;
     this.callAt = this.env.now();
     this.setCallBudget();
@@ -4050,6 +4065,7 @@ export class AlbumResolver {
     const prior = this.cache.get<TrackQueryState>(key);
     // What to put back if a later search of this call is refused (resolve(): nothing of the call stays).
     this.kickUndo = { memoKey: searchMemoKey(albumId, query), trackKey: key, prior: prior ? { ...prior } : null };
+    this.songKickKey = searchMemoKey(albumId, query);
     const state = prior || { tried: [], attempts: {} };
     state.sentAt = { ...(state.sentAt || {}), [query]: this.env.now() - res.ageMs };
     this.cache.set(key, state, TRACK_QUERY_TTL_MS);
@@ -4238,7 +4254,7 @@ export class AlbumResolver {
   private missOnAlbum(item: KindItem, excluded: Set<string>, albumId: string, emptyTtlSec: number, noMemory: boolean, ranSearchThisCall = false): KindResolveResponse {
     const pending = (retryInMs = PENDING_RETRY_MS): KindResolveResponse => ({ pending: true, retryInMs, sources: [] });
     // Measured from the start of the whole call (the album search before this may have used most of it).
-    const budgetLeft = () => this.env.now() - this.callAt < CALL_SOFT_BUDGET_MS;
+    const budgetLeft = () => (this.pcfYield && !this.tooLateFor(PLUGIN_FALLBACK_WORST_MS)) || this.env.now() - this.callAt < CALL_SOFT_BUDGET_MS;
     // The album has no verdict yet (`noMemory`: its search is unfinished): the song's own query and the
     // song's other releases are worked on at once (their candidates are listed meanwhile), but may not
     // answer until it has one, or until the album stage has run ALBUM_VERDICT_WAIT_MS (songMayAnswer).
@@ -5566,7 +5582,7 @@ export class AlbumResolver {
         skipRefs,
         resumes: trackQuery ? (priorRec?.resumes || 0) : earlier ? (earlier.resumes || 0) + 1 : 0,
         ...(trackQuery ? { trackPhase: true, priorExhausted: Boolean(priorRec?.exhausted) } : {}),
-        preRanked: (this.rescueActive ? [...searched.ordered.filter((x) => isPluginCandidate(x.cand)), ...searched.ordered.filter((x) => !isPluginCandidate(x.cand))] : searched.ordered).slice(0, MAX_FILE_LIST_PROBES),
+        preRanked: (this.rescueActive ? [...searched.ordered.filter((x) => isPluginCandidate(x.cand)), ...searched.ordered.filter((x) => !isPluginCandidate(x.cand))].filter((x) => !(this.play?.pcfRefs || []).includes(candidateRefOf(x.cand))) : searched.ordered).slice(0, MAX_FILE_LIST_PROBES),
         nextIdx: 0,
         verified: [
           // A release the host refused stays in the record (earlierReleases) but does not count as a copy found: the listing goes on past it.
@@ -5623,9 +5639,18 @@ export class AlbumResolver {
         stage.pluginFallbackLogged = true;
         this.env.log("debug", `resolve-album: ${albumId} one plugin copy verified, listing ${pluginFallbacks} more as fallbacks`);
       }
+      // pluginCopyFirstCall: the plugin copies were moved ahead of the slow Usenet listing; once they serve the track, the call answers
+      // (the Usenet listing stays pending on the host and in this stage for the next call or the upgrade work).
+      if (stage.pcfDone && pluginFallbacks === 0 && serving.length > 0 && serving.every((v) => v.sourceKind === "plugin")) {
+        this.pcfLog(stage, serving);
+        break;
+      }
       if (pluginFallbacks === 0 && this.fast && this.settings.holdWeakCopy === "fast" && serving.length > 0 && stage.nextIdx > 0 && this.enoughServing(stage, serving)) break;
       // The song's query, the play may answer from it now: what is verified goes out, no further listing.
-      if (pluginFallbacks === 0 && stage.trackPhase && serving.length > 0 && (this.songMayAnswer() || this.fastSongCopy(stage, serving.length))) break;
+      if (pluginFallbacks === 0 && stage.trackPhase && serving.length > 0 && (this.songMayAnswer() || this.fastSongCopy(stage, serving.length))) {
+        this.pcfLog(stage, serving);
+        break;
+      }
       // Always allow at least 1 probe on a fresh continuation call; stop before blowing budget.
       if (!wide && stage.nextIdx > 0 && this.env.now() - startMs >= budgetMs) {
         if (this.enoughServing(stage, serving)) {
@@ -5702,6 +5727,22 @@ export class AlbumResolver {
           if (weak) stage.verified.splice(i, 1);
         }
       }
+      if (this.pcfYield && isPluginCandidate(cand)) {
+        const ref = candidateRefOf(cand);
+        this.mutatePlay((p) => { if (!(p.pcfRefs || []).includes(ref)) p.pcfRefs = [...(p.pcfRefs || []), ref].slice(-8); });
+      }
+      // pluginCopyFirstCall: the leading Usenet listing is still running (the call stopped waiting for it): up to 2 fast plugin copies are listed ahead of it, best ranked first.
+      if (probeDeferred && this.pcfYield && !stage.pcfDone && !stage.trackPhase && stage.pendingListing) {
+        stage.pcfDone = true;
+        const picks: number[] = [];
+        for (let i = stage.nextIdx + 1; i < stage.preRanked.length && picks.length < 2; i++) if (this.pcfEligible(stage.preRanked[i].cand)) picks.push(i);
+        if (picks.length > 0) {
+          const moved = picks.map((i) => stage.preRanked[i]);
+          for (let k = picks.length - 1; k >= 0; k--) stage.preRanked.splice(picks[k], 1);
+          stage.preRanked.splice(stage.nextIdx, 0, ...moved);
+          continue;
+        }
+      }
       if (probeDeferred) {
         // Its usenet_check did not fit this slice: it runs first in the next one.
         serving = stage.verified.filter((v) => !stage.wantedId || v.tracks[stage.wantedId]);
@@ -5743,6 +5784,7 @@ export class AlbumResolver {
       }
     }
 
+    this.pcfLog(stage, stage.verified.filter((v) => !stage.wantedId || v.tracks[stage.wantedId]));
     return this.finalizeAlbumResolution(albumId, stage);
   }
 
@@ -6696,6 +6738,47 @@ export class AlbumResolver {
     return "none";
   }
 
+  /** Logs once per call that pluginCopyFirstCall answered: a plugin copy of a fast-opening source serves the wanted track and no other kind is verified. */
+  private pcfLog(stage: ResolveStage, serving: VerifiedAlbumRelease[]): void {
+    if (!this.pcfYield || this.pcfLogged || serving.length === 0 || !serving.every((v) => v.sourceKind === "plugin")) return;
+    const v = serving[0];
+    this.pcfLogged = true;
+    this.env.log("info", `plugin-copy-first-call ${stage.wantedTitle || stage.wantedId || stage.album.id} source=${v.candidate?.pluginRelease?.plugin || "?"} at=${this.env.now() - (this.play?.first ?? this.callAt)}`);
+  }
+
+  /** pluginCopyFirstCall: the plugin ids (settings list) whose copies may answer the first call. */
+  private pcfSources(): Set<string> {
+    const raw = typeof this.settings.pluginCopyFirstCallSources === "string" ? this.settings.pluginCopyFirstCallSources : "community.slsksource,community.easynews-music";
+    return new Set(raw.split(",").map((x) => x.trim()).filter(Boolean));
+  }
+
+  private pcfEligible(c: SourceCandidate): boolean {
+    return isPluginCandidate(c) && this.pcfSources().has(String(c.pluginRelease!.plugin));
+  }
+
+  /**
+   * pluginCopyFirstCall: in the first call of a play (no background job, no upgrade ask), once the early check of the leading
+   * Usenet listing has said "still running", is there a plugin copy of a fast-opening source (pluginCopyFirstCallSources) not listed
+   * yet, in this stage's shortlist or in the song query kicked off beside the album search? Then the call stops waiting for the
+   * Usenet listing (it stays pending on the host) and the plugin copy is listed first. Sets pcfYield.
+   */
+  private pluginCopyYield(stage: ResolveStage): boolean {
+    if (this.pcfYield) return true;
+    if (this.settings.pluginCopyFirstCall === "off" || !this.fast || !this.deadlineMode || this.backgroundJob || this.askActive || this.rescueActive) return false;
+    const play = this.play;
+    if (!play || this.callAt - play.first > 1000 || stage.pcfDone) return false;
+    const listedRefs = new Set([...(stage.skipRefs || []), ...stage.preRanked.slice(0, stage.nextIdx).map((x) => candidateRefOf(x.cand))]);
+    const inShortlist = stage.preRanked.some((x, i) => i >= stage.nextIdx && this.pcfEligible(x.cand) && !listedRefs.has(candidateRefOf(x.cand)));
+    let inSong = false;
+    if (!inShortlist && !stage.trackPhase && this.songKickKey) {
+      const memo = this.cache.get<SearchQueryMemo>(this.songKickKey, { fresh: true });
+      inSong = Boolean(memo?.candidates?.some((c) => this.pcfEligible(c)));
+    }
+    if (!inShortlist && !inSong) return false;
+    this.pcfYield = true;
+    return true;
+  }
+
   /**
    * earlyCheckMs: how long the first release_files ask of this candidate may wait (0 = no early check: the ask waits for the
    * call's whole budget as before). Decided with no side effects, before the ask, and only when a check can follow it:
@@ -6816,6 +6899,8 @@ export class AlbumResolver {
       if (earlyWait > 0 && earlyCtx && res?.started === true && !(res?.candidates?.[0]?.files && Array.isArray(res.candidates[0].files) && res.candidates[0].files.length > 0)) {
         const verdict = this.earlyCheck(earlyCtx.stage, cand, this.env.now() - listAt);
         if (verdict === "dead") return "dead";
+        // pluginCopyFirstCall: the Usenet listing is still running and a fast plugin copy is waiting to be listed: stop waiting here.
+        if (verdict === "none" && this.pluginCopyYield(earlyCtx.stage)) return "pending";
         // Any other outcome (ok, still running, error, unknown, no allowance) is no verdict of death: join the host's listing again for what is left of the call. Not a second listing operation
         // (blockingOps/longOps stay as the first ask counted them); its time counts as blocking time.
         const left = this.limits().hardMs - (this.env.now() - this.callAt);

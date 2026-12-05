@@ -180,6 +180,8 @@ export function readSettings(env: HostEnv, reqSettings?: Record<string, unknown>
     checkBesideListing: base?.checkBesideListing !== false,
     earlyCheckMs: Number.isFinite(Number(base?.earlyCheckMs)) && base?.earlyCheckMs !== null && base?.earlyCheckMs !== "" ? (Number(base?.earlyCheckMs) <= 0 ? 0 : Math.min(5000, Math.max(500, Math.round(Number(base?.earlyCheckMs))))) : 2500,
     prewarmOnOpen: base?.prewarmOnOpen === "on" ? "on" : "off",
+    pluginCopyFirstCall: base?.pluginCopyFirstCall === "off" ? "off" : "on",
+    pluginCopyFirstCallSources: typeof base?.pluginCopyFirstCallSources === "string" ? base.pluginCopyFirstCallSources.trim() : "community.slsksource,community.easynews-music",
     lossyUpgrade: base?.lossyUpgrade === "on" ? "on" : "off",
     lossyUpgradeTries: Number.isFinite(Number(base?.lossyUpgradeTries)) && base?.lossyUpgradeTries !== null && base?.lossyUpgradeTries !== "" ? Math.min(6, Math.max(1, Math.round(Number(base?.lossyUpgradeTries)))) : 4,
     resolverBudget,
