@@ -4535,6 +4535,19 @@ export class AlbumResolver {
       if (other.pending) return other.pending;
       if (other.sources.length > 0) out = [...other.sources, ...out.filter((o) => !other.sources.some((a) => a.id === o.id))];
     }
+    // lossyUpgrade on: a verified whole lossless copy of this track leads ahead of the lossy ones (the host swaps a provisional winner
+    // only when the lead is not provisional); the lossy copy stays next for failover. Off: the order is untouched.
+    if (this.settings.lossyUpgrade === "on" && this.settings.qualityPreference !== "high_bitrate" && out.length > 1) {
+      const promotable = (src: PlayableSource): boolean => {
+        const r = releases.find((x) => x.releaseId === src.id);
+        if (!r || (r.qualityTier !== "flac" && r.qualityTier !== "flac24")) return false;
+        if (r.partial || r.isArchiveFallback || r.isUnconfirmedDebridFallback || !r.tracks?.[item.id] || r.tracks[item.id].isArchiveMember) return false;
+        if (again?.refused.has(src.id) || this.isRejected(rej, src, item)) return false;
+        return true;
+      };
+      const up = out.filter(promotable);
+      if (up.length > 0 && up.length < out.length) out = [...up, ...out.filter((x) => !up.includes(x))];
+    }
     // The same cut on every call: what was not offered before first, then the earlier answer in its order.
     out = out.slice(0, MAX_SOURCES_PER_TRACK);
     // lossyUpgrade on: each lossy source says so (copies, so a record's own objects stay as they were). Off: not one key is added.

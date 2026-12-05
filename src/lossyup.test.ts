@@ -487,3 +487,34 @@ test("P2 (B6): an ask never answers pending and carries no job, even when it can
   assert.equal(withAsks.kv.get("served:al-9-tr-1"), servedBefore, "the served memo is as the press left it");
   assert.ok(plain(twin).length > 0);
 });
+
+test("P2 follow-up: a verified whole FLAC with a lower score than the lossy copy leads when lossyUpgrade is on; second when off", () => {
+  const mk = (r: Partial<VerifiedAlbumRelease>) => ({ releaseId: "rel-a", qualityTier: "flac", score: 100, tracks: { "al-9-tr-1": { fileIndex: 0 } }, ...r }) as unknown as VerifiedAlbumRelease;
+  const lossy = { ...rel("rel-b", "lossy_high"), score: 200, tracks: { "al-9-tr-1": { fileIndex: 0 } } } as unknown as VerifiedAlbumRelease;
+  const ids = (r: { sources: PlayableSource[] }) => r.sources.map((s) => s.id).join();
+  const sources = [src("rel-b", "audio/mpeg"), src("rel-a", "audio/flac")];
+  const on = setup({ lossyUpgrade: "on" });
+  const r = offer(on, sources, [lossy, mk({})]);
+  assert.equal(ids(r), "rel-a,rel-b");
+  assert.deepEqual(marks(r), [false, true]);
+  const off = setup({ lossyUpgrade: "off" });
+  assert.equal(ids(offer(off, sources, [lossy, mk({})])), "rel-b,rel-a");
+  const hb = setup({ lossyUpgrade: "on", qualityPreference: "high_bitrate" });
+  assert.equal(ids(offer(hb, sources, [lossy, mk({})])), "rel-b,rel-a");
+});
+
+test("P2 follow-up: a partial, archive-member, archive-fallback, unconfirmed, other-track or already refused FLAC is not promoted", () => {
+  const ids = (r: { sources: PlayableSource[] }) => r.sources.map((s) => s.id).join();
+  const tr = { "al-9-tr-1": { fileIndex: 0 } };
+  const lossy = { ...rel("rel-b", "lossy_high"), score: 200, tracks: tr } as unknown as VerifiedAlbumRelease;
+  const sources = [src("rel-b", "audio/mpeg"), src("rel-a", "audio/flac")];
+  const h = setup({ lossyUpgrade: "on" });
+  const cases: Array<Record<string, unknown>> = [
+    { partial: true }, { isArchiveFallback: true }, { isUnconfirmedDebridFallback: true },
+    { tracks: { "al-9-tr-1": { fileIndex: 0, isArchiveMember: true } } }, { tracks: { "other-track": { fileIndex: 0 } } },
+  ];
+  for (const c of cases) {
+    const flac = { releaseId: "rel-a", qualityTier: "flac", score: 100, tracks: tr, ...c } as unknown as VerifiedAlbumRelease;
+    assert.equal(ids(offer(h, sources, [lossy, flac])), "rel-b,rel-a", JSON.stringify(c));
+  }
+});
