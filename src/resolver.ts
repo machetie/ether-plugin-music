@@ -4587,6 +4587,16 @@ export class AlbumResolver {
       );
     });
     if (mark && mark.flags.some(Boolean)) this.env.log("debug", `provisional ${item.id} lead=${mark.leadTier} tries=${mark.tries}/${this.settings.lossyUpgradeTries ?? 4}`);
+    // Evidence for the next occurrence: why a record holds only plugin copies, why a re-ask answered one source. Debug only; no secrets.
+    // Only for a one-source answer: it reads the album's record, which an answer of several sources does not (pinned by a P1 test).
+    if (out.length <= 1) {
+      const rec = this.cache.get<CachedAlbumResolution>(this.recordKeyOf(albumId));
+      const kinds = out.map((s) => releases.find((r) => r.releaseId === s.id)?.sourceKind ?? "?").join(",");
+      this.env.log(
+        "debug",
+        `offer ${item.id} (${tag}): answer carries ${out.length} source(s) kinds=[${kinds}] record copies=${releases.length} usenet copies=${releases.filter((r) => r.sourceKind === "usenet").length} usenetExtra=${Boolean(rec?.usenetExtra)} upgradeQueue=${rec?.upgradeQueue?.length ?? 0} exhausted=${rec ? Boolean(rec.exhausted) : "?"} resumes=${rec?.resumes ?? 0}/${MAX_ALBUM_RESUMES} upgradeAt=${rec?.upgradeAt ? (rec.upgradeAt <= this.env.now() ? "due" : "later") : "none"} refused=${refused.length} rejected=${rej.size}`
+      );
+    }
     return { sources: out, ttlSec: 3600 };
   }
 
@@ -5922,6 +5932,13 @@ export class AlbumResolver {
     this.cache.delete(this.stageKeyOf(albumId));
     this.cache.delete(this.stageKeyOf(albumId) + "~accepted");
 
+    if (finalReleases.some((v) => v.sourceKind === "plugin") && !finalReleases.some((v) => v.sourceKind === "usenet")) {
+      const left = stage.preRanked.slice(stage.nextIdx).filter((x) => isUsenetCandidate(x.cand)).length;
+      this.env.log(
+        "debug",
+        `resolve-album: thin record ${albumId}: plugin copies only (${finalReleases.length}) usenetExtra=${Boolean(usenetExtra)} archiveFallbacks=${stage.archiveFallbacks?.length ?? 0} usenet candidates left=${left} exhausted=${exhausted} searchIncomplete=${Boolean(stage.searchIncomplete)} trackPhase=${Boolean(stage.trackPhase)}`
+      );
+    }
     this.env.log(
       "info",
       `resolve-album: done ${albumId} verified=${finalReleases.length} labels=${finalReleases.map((v) => v.label).join(", ")}`

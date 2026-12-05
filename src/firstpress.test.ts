@@ -796,3 +796,24 @@ test("earlyCheckMs: NinjaCentral, dead early check: dropped, no second listing",
   h.resolver.resolve({ item: h.items["al-9"] });
   assert.deepEqual(ORDER(h), ["rf:a", "chk:a"]);
 }));
+
+// ---- logging: why a record holds only plugin copies, why an answer carries one source ----
+
+test("logs: an answer from a plugin-only record says its source kinds and the record's state", () => {
+  const h = setup([], () => ({ candidates: [] }));
+  seedRecord(h, [recordRelease("plugin", "easy", 100)]);
+  const r = h.resolver.resolve({ item: h.items["al-9"] });
+  assert.equal(r.sources.length, 1);
+  const line = h.logs.find((l) => l.includes("answer carries 1 source(s)"));
+  assert.ok(line, h.logs.join("\n"));
+  assert.match(line!, /kinds=\[plugin\] record copies=1 usenet copies=0 usenetExtra=false upgradeQueue=0 exhausted=.* resumes=\d\/3 upgradeAt=/);
+});
+
+test("logs: finalizing a record that has plugin copies only says so, with the Usenet candidates left", () => {
+  const slsk = { title: "Some Band - Some Album [FLAC]", indexer: "SlskSource", size: 50_000_000, pluginRelease: { plugin: "community.slsksource", id: "s1" } };
+  const h = setup([slsk, cand(flacA, "a")], (q) => (q.candidate?.pluginRelease ? asListing(q, GOOD) : PENDING));
+  h.press("al-9");
+  const thin = h.logs.filter((l) => l.includes("thin record"));
+  assert.equal(thin.length, 1, h.logs.join("\n"));
+  assert.match(thin[0], /thin record al-9: plugin copies only \(\d+\) .* usenet candidates left=\d+/);
+});
