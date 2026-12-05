@@ -38,7 +38,7 @@ function itemOf(album: CanonicalAlbum): KindItem {
 const cand = (title: string, x: string) => ({ title, nzbUrl: `https://indexer.example/nzb/${x}`, indexer: "NZBgeek", size: 60_000_000 });
 const GOOD = ["01 - First Song.flac", "02 - Second Song.flac"].map((path, index) => ({ index, path, size: 25_000_000 }));
 
-function setup(cands: unknown[], listingOf: (q: SourceQuery) => unknown, userSettings: Record<string, unknown> = {}, check?: (q: SourceQuery) => unknown) {
+function setup(cands: unknown[], listingOf: (q: SourceQuery) => unknown, userSettings: Record<string, unknown> = {}, check?: (q: SourceQuery) => unknown, deadline?: string) {
   const kv = new Map<string, string>();
   const calls: SourceQuery[] = [];
   const logs: string[] = [];
@@ -54,6 +54,7 @@ function setup(cands: unknown[], listingOf: (q: SourceQuery) => unknown, userSet
     },
     http: { fetch: () => ({ status: 404, headers: {}, body: "" }) },
     settings: { get: () => userSettings },
+    ...(deadline ? { runtime: { limits: () => ({ deadline }) } } : {}),
     sources: {
       resolve: (q: SourceQuery) => {
         calls.push(q);
@@ -85,7 +86,7 @@ function setup(cands: unknown[], listingOf: (q: SourceQuery) => unknown, userSet
     return job;
   };
   const listed = (nzb: string) => calls.filter((c) => c.kind === "release_files" && c.candidate?.nzbUrl === nzb).length;
-  return { press, play, calls, logs, kv, listed, cache, resolver, items, advance: (ms: number) => { clock += ms; } };
+  return { press, play, calls, logs, kv, listed, cache, resolver, items, now: () => clock, advance: (ms: number) => { clock += ms; } };
 }
 
 const asListing = (q: SourceQuery, files: unknown[]) => ({ candidates: [{ ...(q.candidate as object), files }] });
@@ -636,4 +637,142 @@ test("F1b: a rescue whose search the host refused runs again on a later call, se
   assert.equal(late, 3, "song searches: the album path's first, the refused rescue's, the retry's: no call in between asked again");
   assert.equal(h.rescueLogs().length, 1, "one served line");
   assert.match(h.rescueLogs()[0], /served SlskSource/);
+});
+
+// ---- earlyCheckMs: a slow listing gets a usenet_check in the same call ----
+
+/** Real call budget for a test (the file otherwise lifts the operation limits): restored after fn. */
+function withRealLimits<T>(fn: () => T): T {
+  const before = setMaxBlockingOpsPerCall(2);
+  try { return fn(); } finally { setMaxBlockingOpsPerCall(before); }
+}
+const flacB = "Some.Band-Some.Album-2020-FLAC-B";
+const flacC = "Some.Band-Some.Album-2020-FLAC-C";
+const flacD = "Some.Band-Some.Album-2020-FLAC-D";
+const ORDER = (h: ReturnType<typeof setup>) => h.calls.filter((c) => c.kind === "release_files" || c.kind === "usenet_check").map((c) => `${c.kind === "release_files" ? "rf" : "chk"}:${nzbOf(c)}`);
+const releaseAsks = (h: ReturnType<typeof setup>) => h.calls.filter((c) => c.kind === "release_files");
+
+test("earlyCheckMs: the first listing ask waits at most earlyCheckMs; a listing that answers inside it gets no check before the match", () => withRealLimits(() => {
+  const h = setup([cand(flacA, "a")], (q) => asListing(q, GOOD), {}, () => verdict(true), "12s");
+  const res = h.resolver.resolve({ item: h.items["al-9"] });
+  assert.ok(res.sources.length > 0);
+  const first = releaseAsks(h)[0];
+  assert.ok(typeof first.timeoutMs === "number" && first.timeoutMs <= 2500, String(first.timeoutMs));
+  assert.deepEqual(ORDER(h), ["rf:a", "chk:a"], "the listing, then only the check after the match (as before)");
+  assert.ok(!h.logs.some((l) => l.includes("early check")), h.logs.join("\n"));
+  assert.ok(!h.logs.some((l) => /chkEarly=/.test(l)));
+}));
+
+test("earlyCheckMs: slow listing, dead check: the candidate is dropped and the next one is listed in the same call", () => withRealLimits(() => {
+  let h: ReturnType<typeof setup>;
+  h = setup(
+    [cand(flacA, "a"), cand(flacB, "b")],
+    (q) => { if (nzbOf(q) === "a") { h.advance(q.timeoutMs ?? 0); return PENDING; } return asListing(q, GOOD); },
+    {},
+    (q) => (nzbOf(q) === "a" ? verdict(false, "segment_absent_from_nzb") : verdict(true)),
+    "12s"
+  );
+  const t0 = h.now();
+  h.resolver.resolve({ item: h.items["al-9"] });
+  assert.deepEqual(ORDER(h).slice(0, 3), ["rf:a", "chk:a", "rf:b"], ORDER(h).join(","));
+  assert.equal(h.listed("https://indexer.example/nzb/a"), 1, "the dead release is not listed again");
+  assert.ok(h.now() - t0 <= 2600, "the dead one cost the early wait, not the whole budget");
+  assert.ok(h.play("al-9").sources.length > 0, "the next candidate serves");
+  assert.ok(h.logs.some((l) => l.includes("drop dead usenet") && l.includes("early check")), h.logs.join("\n"));
+  assert.ok(Array.from(h.kv.keys()).some((k) => k.startsWith("unplayable_v1:")));
+}));
+
+test("earlyCheckMs: slow listing, ok check: the listing is joined once more, no check after the match, one listing operation", () => withRealLimits(() => {
+  let n = 0;
+  let h: ReturnType<typeof setup>;
+  h = setup(
+    [cand(flacA, "a")],
+    (q) => { if (++n === 1) { h.advance(q.timeoutMs ?? 0); return PENDING; } h.advance(300); return asListing(q, GOOD); },
+    {},
+    () => verdict(true),
+    "12s"
+  );
+  const res = h.play("al-9");
+  assert.ok(res.sources.length > 0);
+  assert.deepEqual(ORDER(h), ["rf:a", "chk:a", "rf:a"], ORDER(h).join(","));
+  assert.ok(releaseAsks(h)[0].timeoutMs! <= 2500);
+  assert.ok(releaseAsks(h)[1].timeoutMs! > 2500, "the rejoin waits for the rest of the call");
+  assert.ok(h.logs.some((l) => l.includes("reused from the one started beside the listing")), "no check after the match");
+  assert.equal(h.logs.filter((l) => l.includes("op start release_files")).length, 1, "the rejoin is not a second listing operation");
+  assert.ok(h.logs.some((l) => /chkEarly=1/.test(l)), h.logs.filter((l) => l.startsWith("resolve:")).join("\n"));
+}));
+
+test("earlyCheckMs=0: the listing waits for the whole budget and no early check runs (as before)", () => withRealLimits(() => {
+  let h: ReturnType<typeof setup>;
+  h = setup([cand(flacA, "a")], (q) => { h.advance(q.timeoutMs ?? 0); return PENDING; }, { earlyCheckMs: 0 }, () => verdict(false, "segment_absent_from_nzb"), "12s");
+  h.resolver.resolve({ item: h.items["al-9"] });
+  assert.deepEqual(ORDER(h), ["rf:a"]);
+  assert.equal(releaseAsks(h)[0].timeoutMs, 9000, "hardMs minus elapsed, as at 00a28ae");
+  assert.ok(!h.logs.some((l) => l.includes("early check")));
+}));
+
+test("earlyCheckMs: no deadline known (legacy call) sends no timeoutMs and runs no early check", () => {
+  const h = setup([cand(flacA, "a")], () => PENDING, {}, () => verdict(false, "segment_absent_from_nzb"));
+  h.resolver.resolve({ item: h.items["al-9"] });
+  assert.deepEqual(ORDER(h), ["rf:a"]);
+  assert.equal(releaseAsks(h)[0].timeoutMs, undefined);
+});
+
+test("earlyCheckMs: checkBesideListing=false keeps today's order (no early check, full wait)", () => withRealLimits(() => {
+  const h = setup([cand(flacA, "a")], () => PENDING, { checkBesideListing: false }, () => verdict(false, "segment_absent_from_nzb"), "12s");
+  h.resolver.resolve({ item: h.items["al-9"] });
+  assert.deepEqual(ORDER(h), ["rf:a"]);
+  assert.equal(releaseAsks(h)[0].timeoutMs, 9000);
+}));
+
+test("earlyCheckMs: at most 3 of the album's 4 checks go to early checks; the 4th candidate gets the whole wait", () => withRealLimits(() => {
+  let h: ReturnType<typeof setup>;
+  h = setup(
+    ["a", "b", "c", "d"].map((x) => cand(`Some.Band-Some.Album-2020-FLAC-${x.toUpperCase()}`, x)),
+    (q) => { h.advance(q.timeoutMs ?? 0); return PENDING; },
+    { resolverProbesPerCall: 4 },
+    () => verdict(false, "segment_absent_from_nzb"),
+    "30s"
+  );
+  h.resolver.resolve({ item: h.items["al-9"] });
+  assert.equal(checks(h).length, 3);
+  const d = releaseAsks(h).find((c) => nzbOf(c) === "d");
+  assert.ok(d, "the fourth candidate was listed");
+  assert.ok(d!.timeoutMs! > 2500, `d waits for the budget: ${d!.timeoutMs}`);
+}));
+
+test("earlyCheckMs: a check that answers 'started' falls to the pending path; the check is not asked again in the call", () => withRealLimits(() => {
+  let h: ReturnType<typeof setup>;
+  h = setup([cand(flacA, "a")], (q) => { h.advance(q.timeoutMs ?? 0); return PENDING; }, {}, (q) => { h.advance(q.timeoutMs ?? 0); return { started: true, candidates: [] }; }, "12s");
+  const res = h.resolver.resolve({ item: h.items["al-9"] });
+  assert.equal(res.sources.length, 0);
+  assert.deepEqual(ORDER(h), ["rf:a", "chk:a"]);
+  assert.ok(h.logs.some((l) => l.includes("listing still running on host") && l.includes("polls=1")), h.logs.join("\n"));
+  assert.ok(h.logs.some((l) => l.includes("early usenet_check of") && l.includes("still running")));
+}));
+
+test("earlyCheckMs: a call never runs past its budget (12 s and 5 s deadlines, every host op takes its full wait)", () => {
+  for (const deadline of ["12s", "5s"]) withRealLimits(() => {
+    let h: ReturnType<typeof setup>;
+    const sent: Array<{ kind: string; wait: number; left: number }> = [];
+    let t0 = 0;
+    const hardMs = deadline === "12s" ? 9000 : 3750;
+    const spend = (q: SourceQuery) => {
+      const wait = q.timeoutMs ?? 0;
+      sent.push({ kind: q.kind, wait, left: hardMs - (h.now() - t0) });
+      h.advance(wait);
+    };
+    h = setup(
+      ["a", "b", "c", "d", "e"].map((x) => cand(`Some.Band-Some.Album-2020-FLAC-${x.toUpperCase()}`, x)),
+      (q) => { spend(q); return PENDING; },
+      {},
+      (q) => { spend(q); return { started: true, candidates: [] }; },
+      deadline
+    );
+    t0 = h.now();
+    h.resolver.resolve({ item: h.items["al-9"] });
+    const used = h.now() - t0;
+    assert.ok(used <= hardMs, `${deadline}: call used ${used} ms of ${hardMs}`);
+    for (const s of sent) assert.ok(s.wait <= Math.max(500, s.left), `${deadline}: ${s.kind} wait ${s.wait} with ${s.left} left`);
+  });
 });

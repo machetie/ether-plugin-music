@@ -342,6 +342,8 @@ export interface PluginSettings {
   firstPressRescueMs?: number;
   /** false: no usenet_check is started beside a Usenet listing. Default on. */
   checkBesideListing?: boolean;
+  /** 0 or 500 to 5000, default 2500: a Usenet listing still running after this many ms gets a usenet_check in the same call; a dead release is dropped and the next one listed. 0 = no early check (the listing is waited for as before). */
+  earlyCheckMs?: number;
   /** "on": the host's album-open call (prewarm route) resolves the album in the background. Default "off". */
   prewarmOnOpen?: "off" | "on";
   /** "on": a lossy source is marked `provisional` in the answer while a lossless copy may still be found. Default "off" (nothing changes). */

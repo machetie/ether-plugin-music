@@ -178,6 +178,7 @@ export function readSettings(env: HostEnv, reqSettings?: Record<string, unknown>
     firstPressRescueMs: Number.isFinite(Number(base?.firstPressRescueMs)) && base?.firstPressRescueMs !== null && base?.firstPressRescueMs !== "" ? (Number(base?.firstPressRescueMs) <= 0 ? 0 : Math.min(25000, Math.max(5000, Math.round(Number(base?.firstPressRescueMs))))) : 15000,
     listNextAfterRefusal: base?.listNextAfterRefusal !== false,
     checkBesideListing: base?.checkBesideListing !== false,
+    earlyCheckMs: Number.isFinite(Number(base?.earlyCheckMs)) && base?.earlyCheckMs !== null && base?.earlyCheckMs !== "" ? (Number(base?.earlyCheckMs) <= 0 ? 0 : Math.min(5000, Math.max(500, Math.round(Number(base?.earlyCheckMs))))) : 2500,
     prewarmOnOpen: base?.prewarmOnOpen === "on" ? "on" : "off",
     lossyUpgrade: base?.lossyUpgrade === "on" ? "on" : "off",
     lossyUpgradeTries: Number.isFinite(Number(base?.lossyUpgradeTries)) && base?.lossyUpgradeTries !== null && base?.lossyUpgradeTries !== "" ? Math.min(6, Math.max(1, Math.round(Number(base?.lossyUpgradeTries)))) : 4,

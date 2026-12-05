@@ -222,6 +222,14 @@
           "description": "On (default): when a Usenet release starts its file listing, a usenet_check for the same release starts too. A release the check finds dead is dropped without waiting for the listing, and a check that passed is not repeated after the match. Off keeps the earlier behaviour.",
           "default": true
         },
+        "earlyCheckMs": {
+          "type": "integer",
+          "title": "Early check of a slow Usenet listing (ms)",
+          "description": "0 or 500 to 5000, default 2500. A Usenet release whose file listing is still running after this many ms gets a usenet_check in the same call: a dead release is dropped at once and the next candidate is listed, instead of waiting for the whole listing. A listing that answers sooner gets no extra check. 0 turns it off (the listing is waited for as before).",
+          "default": 2500,
+          "minimum": 0,
+          "maximum": 5000
+        },
         "prewarmOnOpen": {
           "type": "string",
           "title": "Resolve an album when it is opened",

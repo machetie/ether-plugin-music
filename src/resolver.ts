@@ -234,6 +234,9 @@ const MAX_USENET_CHECKS_PER_ALBUM = 4;
 const BESIDE_WAIT_MS = 250;
 const MAX_BESIDE_ASKS = 4;
 const BESIDE_CHECK_WORST_MS = 400;
+/** earlyCheckMs: how long the early usenet_check asks the host to wait, and the least call time that must remain for it. */
+const EARLY_CHECK_WAIT_MS = 1000;
+const EARLY_CHECK_MIN_LEFT_MS = 300;
 /** What an unset checkBesideListing means (on). Only tests that pin the earlier behaviour change it. */
 let checkBesideDefault = true;
 export function setCheckBesideDefault(on: boolean): void {
@@ -345,6 +348,8 @@ interface PlayRecord {
   pMs?: number;
   /** Usenet checks started beside a listing (checkBesideListing). */
   cb?: number;
+  /** Usenet checks started after a listing ran earlyCheckMs. */
+  ce?: number;
   fMs?: number;
   wMs?: number;
   /** How the play started: "cache" (a cached album record on the first call) or "cold". */
@@ -2981,7 +2986,7 @@ export class AlbumResolver {
   private shortDeadline = false;
   private blockingMs = 0;
   /** This call's blocking time by kind (added to the play record in finishCall) and the kind of the operation in flight. */
-  private callStats = { sN: 0, sMs: 0, pN: 0, pMs: 0, fMs: 0, cb: 0 };
+  private callStats = { sN: 0, sMs: 0, pN: 0, pMs: 0, fMs: 0, cb: 0, ce: 0 };
   private openKind: "search" | "probe" | "fetch" = "probe";
   /** Label of the blocking step in flight (only one is open at a time); printed by the op start/end log lines. */
   private openLabel = "";
@@ -3341,7 +3346,7 @@ export class AlbumResolver {
     this.lastPluginListMs = 0;
     this.longOps = 0;
     this.blockingMs = 0;
-    this.callStats = { sN: 0, sMs: 0, pN: 0, pMs: 0, fMs: 0, cb: 0 };
+    this.callStats = { sN: 0, sMs: 0, pN: 0, pMs: 0, fMs: 0, cb: 0, ce: 0 };
     this.heavyStarted = false;
     this.albumSearchLateUntil = 0;
     this.playUnpersisted = false;
@@ -3489,13 +3494,14 @@ export class AlbumResolver {
     play.pN = (play.pN || 0) + st.pN;
     play.pMs = (play.pMs || 0) + st.pMs;
     play.cb = (play.cb || 0) + st.cb;
+    if (st.ce > 0) play.ce = (play.ce || 0) + st.ce;
     play.fMs = (play.fMs || 0) + st.fMs;
     if (this.skippedSeen) play.ps = true;
     play.end = endAt;
     const known = this.playStored || play.first < this.callAt;
     if (known) this.playDirty = true;
     const summary = (what: string): void => {
-      this.env.log("info", `resolve: ${itemId} ${what} after ${Math.max(0, endAt - play.first)}ms via ${play.via || "album"} path=${play.path || "cold"} calls=${play.calls} call=${play.cMs} search=${play.sN}/${play.sMs} probe=${play.pN}/${play.pMs} fetch=${play.fMs} pending=${play.wMs || 0} budget=${this.limits().hardMs}/${this.limits().long} hold=${this.holdLetters()} ${this.copyTimes(play, res)} lprobe=${play.ps ? "s" : "a"} chkBeside=${play.cb || 0}`);
+      this.env.log("info", `resolve: ${itemId} ${what} after ${Math.max(0, endAt - play.first)}ms via ${play.via || "album"} path=${play.path || "cold"} calls=${play.calls} call=${play.cMs} search=${play.sN}/${play.sMs} probe=${play.pN}/${play.pMs} fetch=${play.fMs} pending=${play.wMs || 0} budget=${this.limits().hardMs}/${this.limits().long} hold=${this.holdLetters()} ${this.copyTimes(play, res)} lprobe=${play.ps ? "s" : "a"} chkBeside=${play.cb || 0}${play.ce ? ` chkEarly=${play.ce}` : ""}`);
     };
     if (res.sources.length > 0) {
       // Said only for a play that had something to wait for (not for an answer from a cached record
@@ -6659,9 +6665,94 @@ export class AlbumResolver {
     return "none";
   }
 
+  /**
+   * earlyCheckMs: how long the first release_files ask of this candidate may wait (0 = no early check: the ask waits for the
+   * call's whole budget as before). Decided with no side effects, before the ask, and only when a check can follow it:
+   * a play call with a real deadline, a Usenet candidate with an nzbUrl, checks allowed, this candidate's first listing,
+   * allowance left (the one reserved for the check after the match stays), operation quota and time for the ask plus the check.
+   */
+  private earlyCheckWait(stage: ResolveStage, cand: SourceCandidate, allowUsenetCheck: boolean): number {
+    const ms = this.settings.earlyCheckMs ?? 0;
+    if (!(ms > 0) || !this.fast || !this.deadlineMode) return 0;
+    if ((this.settings.checkBesideListing ?? checkBesideDefault) === false || !allowUsenetCheck || stage.usenetCheckDisabled || stage.besideOff) return 0;
+    if (!cand.nzbUrl || !isUsenetCandidate(cand)) return 0;
+    if (/ninjacentral/i.test(`${cand.indexer || ""} ${cand.indexerId || ""}`)) return 0;
+    const ref = candidateRefOf(cand);
+    if (stage.beside?.[ref] || stage.pendingListing?.ref === ref) return 0;
+    if ((stage.usenetChecksUsed || 0) > MAX_USENET_CHECKS_PER_ALBUM - 2) return 0;
+    if (this.askChecksLeft !== null && this.askChecksLeft <= 0) return 0;
+    const lim = this.limits();
+    // The listing is one operation; the early check is a short one beside it, so a quota of at least two is needed.
+    if (this.blockingOps + 1 >= lim.total) return 0;
+    const elapsed = this.env.now() - this.callAt;
+    const wait = Math.min(ms, lim.hardMs - elapsed);
+    // After the wait the check must still fit in the call.
+    if (elapsed + wait + EARLY_CHECK_MIN_LEFT_MS > lim.hardMs) return 0;
+    return wait;
+  }
+
+  /**
+   * earlyCheckMs: the usenet_check for a candidate whose listing is still running after earlyCheckMs, asked in the same call.
+   * "dead": the release is dropped (a conclusive reason is remembered as unplayable); "ok": kept in stage.beside for after the
+   * match; "none": no verdict (still running, refused, no time): the caller takes the pending path and checkBeside carries on.
+   */
+  private earlyCheck(stage: ResolveStage, cand: SourceCandidate, listedForMs: number): "dead" | "ok" | "none" {
+    const ref = candidateRefOf(cand);
+    const left = this.limits().hardMs - (this.env.now() - this.callAt);
+    const wait = Math.min(EARLY_CHECK_WAIT_MS, left);
+    if (wait < EARLY_CHECK_MIN_LEFT_MS || !this.canStart("short", wait)) return "none";
+    if (!this.takeAskCheck()) return "none";
+    stage.usenetChecksUsed = (stage.usenetChecksUsed || 0) + 1;
+    this.callStats.cb++;
+    this.callStats.ce++;
+    const map = stage.beside || (stage.beside = {});
+    const title = (cand.title || "").slice(0, 60);
+    const startedAt = this.env.now();
+    let res: ReturnType<HostEnv["sources"]["resolve"]>;
+    try {
+      res = this.env.sources.resolve({ kind: "usenet_check", candidate: cand, nzbUrl: cand.nzbUrl, timeoutMs: wait });
+    } catch (err) {
+      rethrowHostFault(err);
+      stage.besideOff = true;
+      this.env.log("debug", `resolve-album: early usenet_check skipped (${String(err).slice(0, 120)})`);
+      return "none";
+    } finally {
+      this.blockingMs += Math.max(0, this.env.now() - startedAt);
+    }
+    const now = this.env.now();
+    const verdict = res?.candidates?.[0]?.usenetCheck;
+    if (!verdict || typeof verdict.available !== "boolean") {
+      if (res?.started === true) {
+        map[ref] = { s: "started", n: 1, last: now };
+        this.env.log("debug", `resolve-album: early usenet_check of "${title}" still running on host after its listing ran ${listedForMs}ms`);
+      } else {
+        stage.besideOff = true;
+      }
+      return "none";
+    }
+    if (!verdict.available) {
+      map[ref] = { s: "dead", n: 1, last: now };
+      this.env.log(
+        "info",
+        `resolve-album: drop dead usenet ${stage.album.id} "${title}" reason=${verdict.reason || "unavailable"} missing=${verdict.missing}/${verdict.checked} cached=${Boolean(verdict.cached)} playbackFailed=${Boolean(verdict.playbackFailed)} early check after its listing ran ${listedForMs}ms, in ${now - startedAt}ms`
+      );
+      if (CONCLUSIVE_DEAD_REASON_RE.test(String(verdict.reason || ""))) this.rememberUnplayable(cand, String(verdict.reason));
+      return "dead";
+    }
+    map[ref] = { s: "ok", n: 1, last: now };
+    this.env.log("info", `resolve-album: usenet_check ok ${stage.album.id} "${title}" early check after its listing ran ${listedForMs}ms checked=${verdict.checked} missing=${verdict.missing} cached=${Boolean(verdict.cached)}`);
+    return "ok";
+  }
+
   /** A candidate's release_files: the answer kept from the slice that deferred its usenet_check,
    * else asked now. Null when listing failed; "pending" when the host is still listing it (its flight goes on). */
-  private listReleaseFiles(stage: { listed?: ListedCandidate }, cand: SourceCandidate, capWait = true): ListedCandidate | null | "pending" {
+  private listReleaseFiles(
+    stage: { listed?: ListedCandidate },
+    cand: SourceCandidate,
+    capWait = true,
+    /** earlyCheckMs: the album's stage and whether checks are allowed; set only by probeSingleCandidate. */
+    earlyCtx?: { stage: ResolveStage; allowUsenetCheck: boolean }
+  ): ListedCandidate | null | "pending" | "dead" {
     const ref = candidateRefOf(cand);
     const kept = stage.listed;
     if (kept && kept.ref === ref) {
@@ -6677,15 +6768,34 @@ export class AlbumResolver {
       this.earlyListings.delete(ref);
       return early;
     }
+    // earlyCheckMs: the first ask waits only that long when a check can follow it (decided before the ask, no side effects).
+    const earlyWait = earlyCtx && capWait ? this.earlyCheckWait(earlyCtx.stage, cand, earlyCtx.allowUsenetCheck) : 0;
     const listAt = this.fast ? this.beginBlocking(this.fallbackListing ? "short" : "long", `release_files "${String(cand.title).slice(0, 50)}"`) : 0;
     this.noteListing();
     try {
       let res: ReturnType<HostEnv["sources"]["resolve"]>;
       try {
-        res = this.env.sources.resolve(this.releaseFilesQuery(cand, false, capWait));
+        res = this.env.sources.resolve(this.releaseFilesQuery(cand, false, capWait, earlyWait));
       } finally {
         if (this.fast) this.endBlocking(listAt);
         if (isPluginCandidate(cand)) this.lastPluginListMs = Math.max(0, this.env.now() - listAt);
+      }
+      if (earlyWait > 0 && earlyCtx && res?.started === true && !(res?.candidates?.[0]?.files && Array.isArray(res.candidates[0].files) && res.candidates[0].files.length > 0)) {
+        const verdict = this.earlyCheck(earlyCtx.stage, cand, this.env.now() - listAt);
+        if (verdict === "dead") return "dead";
+        if (verdict !== "ok") return "pending";
+        // The release is alive: join the host's listing again for what is left of the call. Not a second listing operation
+        // (blockingOps/longOps stay as the first ask counted them); its time counts as blocking time.
+        const left = this.limits().hardMs - (this.env.now() - this.callAt);
+        if (left < LISTING_MIN_TIMEOUT_MS) return "pending";
+        const rejoinAt = this.env.now();
+        try {
+          res = this.env.sources.resolve(this.releaseFilesQuery(cand, false, capWait));
+        } finally {
+          const took = Math.max(0, this.env.now() - rejoinAt);
+          this.blockingMs += took;
+          this.callStats.pMs += took;
+        }
       }
       probeSkipped = res?.probeSkipped === true;
       if (probeSkipped) this.skippedSeen = true;
@@ -6708,7 +6818,7 @@ export class AlbumResolver {
   }
 
   /** The release_files ask for a candidate; skipProbe only when the setting says skip (never otherwise). */
-  private releaseFilesQuery(cand: SourceCandidate, detach = false, capWait = true): SourceQuery {
+  private releaseFilesQuery(cand: SourceCandidate, detach = false, capWait = true, earlyWaitMs = 0): SourceQuery {
     return {
       kind: "release_files",
       candidate: cand,
@@ -6717,7 +6827,7 @@ export class AlbumResolver {
       ...(this.settings.listingProbe === "skip" && isUsenetCandidate(cand) ? { skipProbe: true } : {}),
       ...(detach ? { detach: true } : {}),
       // A play call with a real deadline: the host stops waiting for the listing in time and answers "started" (a host that does not know the field ignores it).
-      ...(capWait && !detach && this.fast && this.deadlineMode && isUsenetCandidate(cand) ? { timeoutMs: Math.max(LISTING_MIN_TIMEOUT_MS, this.limits().hardMs - (this.env.now() - this.callAt)) } : {}),
+      ...(capWait && !detach && this.fast && this.deadlineMode && isUsenetCandidate(cand) ? { timeoutMs: Math.max(LISTING_MIN_TIMEOUT_MS, earlyWaitMs > 0 ? Math.min(earlyWaitMs, this.limits().hardMs - (this.env.now() - this.callAt)) : this.limits().hardMs - (this.env.now() - this.callAt)) } : {}),
     };
   }
 
@@ -6807,7 +6917,12 @@ export class AlbumResolver {
       if (stage.pendingListing?.ref === candidateRefOf(cand)) stage.pendingListing = undefined;
       return false;
     }
-    const listed = this.listReleaseFiles(stage, cand);
+    const listed = this.listReleaseFiles(stage, cand, true, { stage, allowUsenetCheck });
+    if (listed === "dead") {
+      // Dead by the early check: the listing the host may still run is not waited for; the next candidate is listed.
+      if (stage.pendingListing?.ref === candidateRefOf(cand)) stage.pendingListing = undefined;
+      return false;
+    }
     if (listed === "pending") {
       // The host is still listing this release. Not waited on again at once: the next call runs the stalled rule
       // (a ready plugin copy first) and then comes back to it, joining the host's flight.
@@ -7635,7 +7750,7 @@ export class AlbumResolver {
   ): boolean {
     // Concerts keep today's behaviour: no timeoutMs, so the host waits for the listing as before.
     const listed = this.listReleaseFiles(stage, cand, false);
-    if (!listed || listed === "pending") {
+    if (!listed || listed === "pending" || listed === "dead") {
       stage.searchIncomplete = true;
       return false;
     }
