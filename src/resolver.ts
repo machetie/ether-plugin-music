@@ -6627,12 +6627,21 @@ export class AlbumResolver {
   ): "available" | "dead" | "deadFile" | "unknown" | "defer" {
     if (!allowUsenetCheck || stage.usenetCheckDisabled || !cand.nzbUrl) return "unknown";
     // The check started beside this candidate's listing already answered ok: no second check after the match.
-    if (stage.beside?.[candidateRefOf(cand)]?.s === "ok") {
+    // checkWantedFile: that check sampled the whole release (on a loose-file release, maybe only cover art), so for a loose file of the
+    // wanted track it does not stand in for the check of that file; it is the answer only when no further check can be made.
+    const besideOk = stage.beside?.[candidateRefOf(cand)]?.s === "ok";
+    const rehint = besideOk && Boolean(wantedFile) && this.settings.checkWantedFile !== "off";
+    if (besideOk && !rehint) {
       this.env.log("debug", `resolve-album: usenet_check of ${albumId} "${(cand.title || "").slice(0, 60)}" reused from the one started beside the listing`);
       return "available";
     }
+    const noMore = (): "available" | "unknown" => {
+      if (!rehint) return "unknown";
+      this.env.log("debug", `resolve-album: usenet_check of ${albumId} "${(cand.title || "").slice(0, 60)}" no check left for the wanted file; the one beside the listing stands`);
+      return "available";
+    };
     const used = stage.usenetChecksUsed || 0;
-    if (used >= MAX_USENET_CHECKS_PER_ALBUM) return "unknown";
+    if (used >= MAX_USENET_CHECKS_PER_ALBUM) return noMore();
     // The host answered this check "still running" a moment ago: not asked again before PENDING_REASK_MIN_MS (no host call,
     // no token of the host's check limit, no allowance or deferral used).
     {
@@ -6651,12 +6660,12 @@ export class AlbumResolver {
       const deferrals = stage.deferrals || (stage.deferrals = {});
       if ((deferrals[ref] || 0) >= MAX_CHECK_DEFERRALS) {
         this.env.log("debug", `resolve-album: usenet_check for ${albumId} "${(cand.title || "").slice(0, 60)}" put off ${deferrals[ref]} times, verified unchecked`);
-        return "unknown";
+        return noMore();
       }
       deferrals[ref] = (deferrals[ref] || 0) + 1;
       return "defer";
     }
-    if (!this.takeAskCheck()) return "unknown";
+    if (!this.takeAskCheck()) return noMore();
     const checkAt = this.beginBlocking("long", `usenet_check "${cand.title}"`);
     const checkStartedAt = this.env.now();
 

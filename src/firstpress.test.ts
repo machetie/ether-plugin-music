@@ -241,7 +241,7 @@ test("beside-check: a dead answer on the first ask drops the candidate and the n
 });
 
 test("beside-check: an ok check is reused after the match, no second check runs", () => {
-  const h = setup([cand(flacA, "a")], slowListing(3), {}, () => verdict(true));
+  const h = setup([cand(flacA, "a")], slowListing(3), { checkWantedFile: "off" }, () => verdict(true));
   h.play("al-9");
   h.advance(2500);
   h.play("al-9");
@@ -703,7 +703,7 @@ test("earlyCheckMs: slow listing, ok check: the listing is joined once more, no 
   h = setup(
     [cand(flacA, "a")],
     (q) => { if (++n === 1) { h.advance(q.timeoutMs ?? 0); return PENDING; } h.advance(300); return asListing(q, GOOD); },
-    {},
+    { checkWantedFile: "off" },
     () => verdict(true),
     "12s"
   );
@@ -818,7 +818,7 @@ test("earlyCheckMs: NinjaCentral gets the early check after the wait (no check w
   const nc = { ...cand(flacA, "a"), indexer: "NinjaCentral" };
   let n = 0;
   let h: ReturnType<typeof setup>;
-  h = setup([nc], (q) => { if (++n === 1) { h.advance(q.timeoutMs ?? 0); return PENDING; } return asListing(q, GOOD); }, {}, () => verdict(true), "12s");
+  h = setup([nc], (q) => { if (++n === 1) { h.advance(q.timeoutMs ?? 0); return PENDING; } return asListing(q, GOOD); }, { checkWantedFile: "off" }, () => verdict(true), "12s");
   const res = h.play("al-9");
   assert.ok(res.sources.length > 0);
   assert.deepEqual(ORDER(h), ["rf:a", "chk:a", "rf:a"], "the check comes after the first listing ask, not with it");
@@ -1337,4 +1337,60 @@ test("checkWantedFile: an archive release's check names no file", () => {
   playItem(h, trackItem(h, "al-9", 1));
   assert.ok(checks(h).length > 0, "a check ran");
   for (const c of checks(h)) assert.equal(c.candidate?.fileIndex, undefined);
+});
+
+// ---- U7 follow-up: an unhinted ok from a beside check does not stand in for the wanted file's check ----
+
+/** Beside check ok (unhinted), then a hinted check as the check list says. */
+const besideSetup = (check: (q: SourceQuery) => unknown, files: unknown[] = GOOD, settings: Record<string, unknown> = {}) =>
+  setup([cand(flacA, "a")], (q) => asListing(q, files), settings, check);
+const pressSlow = (h: ReturnType<typeof setup>, item: KindItem, listing: { n: number }) => {
+  let res = h.resolver.resolve({ item });
+  for (let i = 0; i < 10 && res.pending; i++) { h.advance(2500); res = h.resolver.resolve({ item }); }
+  return res;
+};
+const slowSetup = (check: (q: SourceQuery) => unknown, files: unknown[] = GOOD, settings: Record<string, unknown> = {}) => {
+  let n = 0;
+  return setup([cand(flacA, "a")], (q) => (++n < 3 ? PENDING : asListing(q, files)), settings, check);
+};
+
+test("beside ok + loose file: the hinted check runs once more and a hole in the wanted track drops the release for that track", () => {
+  const h = slowSetup(holeIn(0));
+  const res = pressSlow(h, trackItem(h, "al-9", 1), { n: 0 });
+  assert.equal(res.sources.length, 0);
+  const c = checks(h);
+  assert.equal(c.length, 2, c.map((x) => String(x.candidate?.fileIndex)).join(","));
+  assert.equal(c[0].candidate?.fileIndex, undefined, "the beside check is unhinted");
+  assert.equal(c[1].candidate?.fileIndex, 0);
+});
+
+test("beside ok + loose file: a hole in another track's file serves the release", () => {
+  const h = slowSetup(holeIn(1));
+  assert.ok(pressSlow(h, trackItem(h, "al-9", 1), { n: 0 }).sources.length > 0);
+  assert.equal(checks(h).length, 2);
+});
+
+test("beside ok + loose file: no check allowance left, the beside ok serves as today", () => {
+  const h = slowSetup((q) => (q.candidate?.fileIndex !== undefined ? verdict(false, "segment_absent_from_nzb") : verdict(true)));
+  const item = trackItem(h, "al-9", 1);
+  let res = h.resolver.resolve({ item });
+  for (let i = 0; i < 10 && checks(h).length === 0; i++) { h.advance(2500); res = h.resolver.resolve({ item }); }
+  assert.equal(checks(h).length, 1, "the beside check ran");
+  // The album's check allowance is used up before the after-match check.
+  const st = h.cache.get<{ usenetChecksUsed?: number }>(albumStageKey("al-9"));
+  assert.ok(st, "stage cached");
+  h.cache.set(albumStageKey("al-9"), { ...st!, usenetChecksUsed: 4 }, DAY);
+  for (let i = 0; i < 10 && res.pending; i++) { h.advance(2500); res = h.resolver.resolve({ item }); }
+  assert.ok(res.sources.length > 0, "served on the beside ok");
+  assert.equal(checks(h).length, 1, "no further check");
+});
+
+test("beside ok + archive release: no extra check", () => {
+  const files = [
+    { index: 0, path: "rel.part01.rar", size: 80_000_000, members: [{ index: 0, path: "01 - First Song.flac", size: 25_000_000, stored: true }, { index: 1, path: "02 - Second Song.flac", size: 25_000_000, stored: true }] },
+    { index: 1, path: "rel.part02.rar", size: 80_000_000 },
+  ];
+  const h = slowSetup(() => verdict(true), files);
+  pressSlow(h, trackItem(h, "al-9", 1), { n: 0 });
+  assert.equal(checks(h).length, 1);
 });
