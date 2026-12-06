@@ -330,6 +330,28 @@ export function computeAlbumOrderIndex(
  * discography, box set, live bootleg, tribute, karaoke, or non-studio pack that must be
  * rejected when the requested item is a studio album.
  */
+/**
+ * "<cover phrase> <requested artist>": the requested artist is the one being covered ("Roberta Flack Sings The Beatles").
+ * The artist must be word-bounded and what follows must read as the end of the artist: end of name, a separator
+ * (" - ", "(", "[", ",", ":"), a year, a format tag, or a cover word (songbook, vol, hits, ...). "Sings Love Songs",
+ * "Sings Queen of Soul", "Sings Yes Please" continue the title instead, so the artist is not the one covered.
+ */
+const COVER_TAIL_WORD_RE = /^(?:song\s*book|songs\s+of|vol(?:ume)?\b|(?:greatest\s+)?hits|classics|collection|tribute|flac|mp3|wav|lossless|cd|web|\d{3}\s*kbps|\d{2}\s*bit|remaster)/;
+function coversRequestedArtist(rel: string, artistName: string): boolean {
+  const words = normalizeText(artistName).replace(/^the\s+/, "").split(/\s+/).filter(Boolean);
+  if (!words.length || words.join("").length < 2) return false;
+  const sep = "[^a-z0-9]+";
+  const art = words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(sep);
+  const re = new RegExp(`(?<![a-z0-9])(?:sings|plays|performs|songs?${sep}of|music${sep}of)${sep}(?:the${sep})?${art}(?![a-z0-9])`, "g");
+  const low = String(rel).toLowerCase();
+  for (let m = re.exec(low); m; m = re.exec(low)) {
+    const rest = low.slice(m.index + m[0].length);
+    if (/^\s*[-\u2013\u2014()\[\],:;]/.test(rest)) return true;
+    const tail = rest.replace(/^[\s._]+/, "");
+    if (tail === "" || /^(?:19|20)\d\d\b/.test(tail) || COVER_TAIL_WORD_RE.test(tail)) return true;
+  }
+  return false;
+}
 /** Names that are collections whatever else they carry. */
 const HARD_DISCOGRAPHY_RE = /\b(?:discography|complete\s+studio\s+albums|complete\s+albums|studio\s+albums\s+collection|all\s+albums|\d{4}\s*-\s*\d{4}|va|various|top\s*\d+)\b/i;
 
@@ -339,7 +361,7 @@ export function isRejectedReleaseForRequest(
   requestedReleaseType: ReleaseType,
   // allowCompilations: the question is whether a release holds one song (or the library's
   // album is itself a various-artists one), so a compilation or soundtrack name is no reason.
-  opts?: { allowCompilations?: boolean; /** The release name carries this album's artist and core title: an edition of it. */ sameAlbumEdition?: boolean }
+  opts?: { allowCompilations?: boolean; /** The release name carries this album's artist and core title: an edition of it. */ sameAlbumEdition?: boolean; /** The requested artist: a cover phrase is a cover only when it names this artist. */ artistName?: string }
 ): { rejected: boolean; reason?: string } {
   const rel = String(releaseTitle || "");
   const reqNorm = normalizeText(requestedAlbumTitle);
@@ -373,8 +395,10 @@ export function isRejectedReleaseForRequest(
       return { rejected: true, reason: "compilation rejected for studio album request" };
     }
     if (
-      /\b(?:tribute\s+to|in\s+the\s+style\s+of|cover\s+version|piano\s+tribute|lullaby\s+renditions)\b/i.test(rel) &&
-      !/\btribute\b/i.test(reqNorm)
+      (/\b(?:tribute\s+to|in\s+the\s+style\s+of|cover\s+version|piano\s+tribute|lullaby\s+renditions)\b/i.test(rel) &&
+        !/\btribute\b/i.test(reqNorm)) ||
+      // "Roberta Flack Sings The Beatles": the artist is named, but only as the one being covered.
+      (!!opts?.artistName && coversRequestedArtist(rel, opts.artistName))
     ) {
       return { rejected: true, reason: "tribute or cover release" };
     }

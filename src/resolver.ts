@@ -1398,6 +1398,7 @@ export function preScoreAlbumCandidate(
   const rej = isRejectedReleaseForRequest(relTitle, album.title, album.releaseType, {
     allowCompilations: Boolean(album.recording) || Boolean(album.lenient) || variousArtists,
     sameAlbumEdition,
+    artistName: album.artistName,
   });
   if (rej.rejected) {
     return { accepted: false, score: 0, reasons: [rej.reason || "rejected release type"] };

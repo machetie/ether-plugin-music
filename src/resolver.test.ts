@@ -8154,3 +8154,97 @@ test("an oversized hi-res pack ranks below a normal-size copy, and is still acce
   ])!;
   assert.match(line, /1\. "CD".*; 2\. "LP"/);
 });
+
+test("a cover release that names the artist after 'sings/plays/songs of/tribute to' is not that artist's release", () => {
+  const song = { artistName: "The Beatles", title: "Come Together", year: 1969, releaseType: "single" as const, durationSec: 259, recording: true, lenient: true };
+  const album = { artistName: "The Beatles", title: "Abbey Road", year: 1969, releaseType: "album" as const, durationSec: 2820 };
+  const accepts = (title: string, a: typeof song | typeof album) =>
+    preScoreAlbumCandidate({ title, nzbUrl: "https://x.test/1", indexer: "x" }, a, "flac_preferred").accepted;
+
+  for (const cover of [
+    "Roberta Flack Sings The Beatles",
+    "Let It Be Roberta (Roberta Flack Sings The Beatles)",
+    "Some Band Plays The Beatles [FLAC]",
+    "Songs of The Beatles (2004) FLAC",
+    "Song of The Beatles FLAC",
+    "A Tribute to The Beatles FLAC",
+    "Jazz Orchestra Performs The Beatles FLAC",
+    "The Music of The Beatles FLAC",
+  ]) {
+    assert.equal(accepts(cover, song), false, `song: ${cover}`);
+    assert.equal(accepts(cover, album), false, `album: ${cover}`);
+  }
+  for (const real of [
+    "The Beatles - Abbey Road [FLAC]",
+    "Beatles, The - Abbey Road (1969) FLAC",
+    "Abbey Road - The Beatles FLAC",
+  ]) {
+    assert.equal(accepts(real, album), true, `album: ${real}`);
+  }
+  const one = { artistName: "The Beatles", title: "1 (2015 Remaster)", year: 2015, releaseType: "album" as const, durationSec: 4800 };
+  assert.equal(accepts("The Beatles - Come Together (1969) FLAC", song), true);
+  assert.equal(accepts("The Beatles - 1 (2015 Remaster) FLAC", one), true);
+});
+
+test("a cover phrase rejects only when the requested artist is the one covered", () => {
+  const song = (artistName: string, title: string) => ({ artistName, title, year: 2000, releaseType: "single" as const, durationSec: 240, recording: true, lenient: true });
+  const album = (artistName: string, title: string) => ({ artistName, title, year: 2000, releaseType: "album" as const, durationSec: 2400 });
+  const accepts = (title: string, a: ReturnType<typeof song> | ReturnType<typeof album>) =>
+    preScoreAlbumCandidate({ title, nzbUrl: "https://x.test/1", indexer: "x" }, a, "flac_preferred").accepted;
+
+  for (const [rel, a] of [
+    ["Nina Simone - Nina Simone Sings the Blues [FLAC]", song("Nina Simone", "Do I Move You?")],
+    ["Nina Simone - Nina Simone Sings the Blues [FLAC]", album("Nina Simone", "Nina Simone Sings the Blues")],
+    ["Ella Fitzgerald Sings the Cole Porter Song Book FLAC", song("Ella Fitzgerald", "Anything Goes")],
+    ["Ella Fitzgerald Sings the Cole Porter Song Book FLAC", album("Ella Fitzgerald", "Ella Fitzgerald Sings the Cole Porter Song Book")],
+    ["Johnny Cash Sings the Ballads of the True West FLAC", song("Johnny Cash", "Ballads of the True West")],
+    ["Johnny Cash Sings the Ballads of the True West FLAC", album("Johnny Cash", "Ballads of the True West")],
+    ["Frank Sinatra Sings the Select Cole Porter FLAC", song("Frank Sinatra", "Night and Day")],
+    ["Bobby Darin Sings the Ray Charles Songbook FLAC", song("Bobby Darin", "Georgia on My Mind")],
+    ["Bobby Darin Sings the Ray Charles Songbook FLAC", album("Bobby Darin", "Bobby Darin Sings the Ray Charles Songbook")],
+    ["Ray Charles - Modern Sounds in Country and Western Music FLAC", album("Ray Charles", "Modern Sounds in Country and Western Music")],
+    ["Billie Holiday - Lady Sings The Blues (2007) FLAC", album("Billie Holiday", "Lady Sings The Blues")],
+    ["Billie Holiday - Lady Sings The Blues (2007) FLAC", song("Billie Holiday", "Strange Fruit")],
+  ] as const) {
+    assert.equal(accepts(rel, a), true, `${a.artistName} / ${a.title}: ${rel}`);
+  }
+  for (const [rel, a] of [
+    ["Bobby Darin Sings the Ray Charles Songbook FLAC", song("Ray Charles", "Georgia on My Mind")],
+    ["Bobby Darin Sings the Ray Charles Songbook FLAC", album("Ray Charles", "Genius of Ray Charles")],
+    ["Roberta Flack Sings Beatles FLAC", song("The Beatles", "Come Together")],
+    ["Songs of The Beatles (2004) FLAC", song("The Beatles", "Help!")],
+  ] as const) {
+    assert.equal(accepts(rel, a), false, `${a.artistName} / ${a.title}: ${rel}`);
+  }
+});
+
+test("a cover phrase names the artist only when the artist ends there (word bound and what follows)", () => {
+  const album = (artistName: string) => ({ artistName, title: "Some Album", year: 2000, releaseType: "single" as const, durationSec: 240, recording: true, lenient: true });
+  const accepts = (title: string, artist: string) =>
+    preScoreAlbumCandidate({ title, nzbUrl: "https://x.test/1", indexer: "x" }, album(artist), "flac_preferred").accepted;
+  for (const [rel, artist] of [
+    ["Roberta Flack Sings The Beatles", "The Beatles"],
+    ["X Plays The Beatles", "The Beatles"],
+    ["X Sings Beatles", "The Beatles"],
+    ["Bobby Darin Sings the Ray Charles Songbook", "Ray Charles"],
+    ["X Sings Queen", "Queen"],
+    ["X Plays Queen - Greatest Hits", "Queen"],
+    ["X Sings The Beatles Vol. 2", "The Beatles"],
+  ] as const) assert.equal(accepts(rel, artist), false, rel);
+  for (const [rel, artist] of [
+    ["Roberta Flack Sings Love Songs", "Love"],
+    ["X Sings Queen of Soul", "Queen"],
+    ["X Sings Yes Please", "Yes"],
+    ["X Sings Lovely Day", "Love"],
+    ["Nina Simone Sings the Blues", "Nina Simone"],
+    ["Ella Fitzgerald Sings the Cole Porter Song Book", "Ella Fitzgerald"],
+    ["Bobby Darin Sings the Ray Charles Songbook", "Bobby Darin"],
+    ["Billie Holiday - Lady Sings The Blues", "Billie Holiday"],
+  ] as const) assert.equal(accepts(rel, artist), true, rel);
+});
+
+test("the cover phrases do not reject an album whose own title holds them", () => {
+  const album = { artistName: "Billie Holiday", title: "Lady Sings The Blues", year: 1956, releaseType: "album" as const, durationSec: 2400 };
+  const r = preScoreAlbumCandidate({ title: "Billie Holiday - Lady Sings The Blues (2007) FLAC", nzbUrl: "https://x.test/1", indexer: "x" }, album, "flac_preferred");
+  assert.equal(r.accepted, true, r.reasons.join(", "));
+});
