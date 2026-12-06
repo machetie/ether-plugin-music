@@ -15,6 +15,7 @@ import { MusicCatalog } from "./catalog.ts";
 import { stripEditionSuffix, normalizeText } from "./normalize.ts";
 import {
   AlbumResolver,
+  capFileListProbes,
   albumCacheKey,
   buildArchiveTrackHint,
   classifyReleaseQuality,
@@ -2484,4 +2485,139 @@ test("cache-only detail and incomplete search results never delay another track'
     assert.equal(resolver.resolve({ item: trackItemFor(album, 2) }).sources[0]?.release?.fileHint, "03 - Digital Love.flac");
     assert.equal(calls.filter((q) => q.kind === "indexer_search").length, previousSearchCount + 1);
   }
+});
+
+function resolverFor(album: CanonicalAlbum, onResolve: (q: SourceQuery) => { candidates: SourceCandidate[] }) {
+  const { env } = makeFakeHost({ onResolve });
+  const cache = new KVCache(env);
+  cache.set(`album_v2:${album.id}`, album, 60_000);
+  const settings = {
+    qualityPreference: "flac_preferred" as const,
+    newznabCategories: "3000,3010,3040",
+    videoQualityPreference: "uhd_preferred" as const,
+    concertNewznabCategories: "2000,2040,2045,3020,5000",
+    curatedSize: "standard" as const,
+    enrichMusicBrainz: false,
+  };
+  const catalog = new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings);
+  return new AlbumResolver(env, cache, catalog, settings);
+}
+
+function resolveUntilAnswered(resolver: AlbumResolver, item: KindItem) {
+  let res = resolver.resolve({ item });
+  for (let i = 0; i < 20 && res.pending; i++) res = resolver.resolve({ item });
+  return res;
+}
+
+// What Ether hands the plugin for a stream_source plugin's lazy release: no hash, magnet or NZB.
+const pluginAlbum: SourceCandidate = {
+  title: "Daft Punk - Discovery (2001) [FLAC]",
+  indexer: "Some Source",
+  size: 130_000_000,
+  pluginRelease: { plugin: "community.example-source", id: "abc123" },
+};
+
+test("a source plugin's album folder is listed and serves the requested track", () => {
+  const album = sampleDiscoveryAlbum();
+  const files = album.tracks.map((t, i) => ({ index: i, path: `${String(i + 1).padStart(2, "0")} - ${t.title}.flac`, size: 30_000_000 }));
+  const listed: SourceCandidate[] = [];
+  const resolver = resolverFor(album, (q) => {
+    if (q.kind === "indexer_search") return { candidates: [pluginAlbum] };
+    if (q.kind === "release_files") {
+      listed.push(q.candidate!);
+      return { candidates: [{ ...q.candidate!, files }] };
+    }
+    return { candidates: [] };
+  });
+  const res = resolveUntilAnswered(resolver, trackItemFor(album, 1));
+  assert.equal(res.sources.length, 1, "the plugin's release is offered");
+  const src = res.sources[0];
+  assert.equal(src.pattern, "release");
+  assert.deepEqual(src.release?.candidate?.pluginRelease, { plugin: "community.example-source", id: "abc123" }, "Ether opens it through the plugin");
+  assert.equal(src.release?.fileIndex, 1, "by the file's place in the plugin's listing");
+  assert.equal(src.release?.file, files[1].path);
+  assert.equal(listed[0]?.pluginRelease?.id, "abc123", "release_files is asked with the plugin release");
+});
+
+test("a source plugin's release that does not hold the track is not served", () => {
+  const album = sampleDiscoveryAlbum();
+  const otherAlbum = [
+    { index: 0, path: "01 - Something Else.flac", size: 30_000_000 },
+    { index: 1, path: "02 - Another Song.flac", size: 30_000_000 },
+  ];
+  const resolver = resolverFor(album, (q) => {
+    if (q.kind === "indexer_search") return { candidates: [pluginAlbum] };
+    if (q.kind === "release_files") return { candidates: [{ ...q.candidate!, files: otherAlbum }] };
+    return { candidates: [] };
+  });
+  const res = resolveUntilAnswered(resolver, trackItemFor(album, 1));
+  assert.equal(res.sources.length, 0, "nothing is offered from a release without the track");
+});
+
+test("a verified Usenet release is offered before a source plugin's, which is not even listed", () => {
+  const album = sampleDiscoveryAlbum();
+  const files = album.tracks.map((t, i) => ({ index: i, path: `${String(i + 1).padStart(2, "0")} - ${t.title}.flac`, size: 30_000_000 }));
+  const usenet: SourceCandidate = { title: "Daft Punk - Discovery (2001) [FLAC]", nzbUrl: "https://althub.test/api?t=get&id=1", indexer: "altHUB", size: 130_000_000 };
+  const asked: string[] = [];
+  const resolver = resolverFor(album, (q) => {
+    if (q.kind === "indexer_search") return { candidates: [pluginAlbum, usenet] };
+    if (q.kind === "release_files") {
+      asked.push(q.candidate?.pluginRelease ? "plugin" : "usenet");
+      return { candidates: [{ ...q.candidate!, files }] };
+    }
+    if (q.kind === "usenet_check") return { candidates: [{ nzbUrl: q.nzbUrl, usenetCheck: { available: true, checked: 4, missing: 0 } }] };
+    return { candidates: [] };
+  });
+  const res = resolveUntilAnswered(resolver, trackItemFor(album, 0));
+  assert.equal(res.sources.length, 1);
+  assert.ok(res.sources[0].release?.candidate?.nzbUrl, "the Usenet release is the one offered");
+  assert.deepEqual(asked, ["usenet"]);
+});
+
+test("a source plugin's release is still listed when 8 other candidates do not verify, and they keep the usual cap", () => {
+  const album = sampleDiscoveryAlbum();
+  const files = album.tracks.map((t, i) => ({ index: i, path: `${String(i + 1).padStart(2, "0")} - ${t.title}.flac`, size: 30_000_000 }));
+  // 6 cached Debrid torrents and 5 distinct Usenet posts: 11 candidates that survive ranking, 8 of them probed.
+  const torrents: SourceCandidate[] = Array.from({ length: 6 }, (_, i) => ({
+    title: `Daft Punk - Discovery (2001) [FLAC] tracker${i}`,
+    infoHash: String(i + 1).repeat(40),
+    indexer: `Tracker ${i}`,
+    seeders: 50 - i,
+    size: 130_000_000,
+  }));
+  const posts: SourceCandidate[] = Array.from({ length: 5 }, (_, i) => ({
+    title: `Daft Punk - Discovery (2001) [FLAC] post${i}`,
+    nzbUrl: `https://althub.test/api?t=get&id=${i}`,
+    indexer: "altHUB",
+    size: 130_000_000,
+  }));
+  const asked = new Set<string>();
+  const resolver = resolverFor(album, (q) => {
+    if (q.kind === "indexer_search") return { candidates: [...torrents, ...posts, pluginAlbum] };
+    if (q.kind === "debrid_check") return { candidates: (q.infoHashes || []).map((h) => ({ infoHash: h, cached: true })) };
+    if (q.kind === "release_files") {
+      if (q.candidate?.pluginRelease) {
+        asked.add("plugin");
+        return { candidates: [{ ...q.candidate, files }] };
+      }
+      asked.add(`other:${q.candidate?.infoHash || q.candidate?.nzbUrl}`);
+      return { candidates: [{ ...q.candidate!, files: [{ index: 0, path: "readme.txt", size: 10 }] }] };
+    }
+    return { candidates: [] };
+  });
+  const res = resolveUntilAnswered(resolver, trackItemFor(album, 0));
+  assert.equal([...asked].filter((a) => a.startsWith("other:")).length, 8, "8 other candidates are probed, as before");
+  assert.equal(Number(asked.has("plugin")), 1, "the plugin's release is probed after them");
+  assert.equal(res.sources.length, 1, "and served");
+  assert.ok(res.sources[0].release?.candidate?.pluginRelease);
+});
+
+test("capFileListProbes keeps the usual 8 other candidates and gives plugin releases a separate allowance of 4", () => {
+  const other = (i: number) => ({ score: 1, cand: { title: `o${i}`, nzbUrl: `https://x.test/${i}` } as SourceCandidate });
+  const plug = (i: number) => ({ score: 1, cand: { title: `p${i}`, pluginRelease: { plugin: "community.example-source", id: `r${i}` } } as SourceCandidate });
+  const ordered = [...Array.from({ length: 20 }, (_, i) => other(i)), ...Array.from({ length: 6 }, (_, i) => plug(i))];
+  const capped = capFileListProbes(ordered);
+  assert.deepEqual(capped.filter((x) => !x.cand.pluginRelease).map((x) => x.cand.title), ordered.slice(0, 8).map((x) => x.cand.title), "same 8 as before");
+  assert.equal(capped.filter((x) => x.cand.pluginRelease).length, 4);
+  assert.deepEqual(capFileListProbes(ordered.slice(0, 20)), ordered.slice(0, 8));
 });
