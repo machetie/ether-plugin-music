@@ -337,7 +337,7 @@ export function computeAlbumOrderIndex(
  * "Sings Queen of Soul", "Sings Yes Please" continue the title instead, so the artist is not the one covered.
  */
 const COVER_TAIL_WORD_RE = /^(?:song\s*book|songs\s+of|vol(?:ume)?\b|(?:greatest\s+)?hits|classics|collection|tribute|flac|mp3|wav|lossless|cd|web|\d{3}\s*kbps|\d{2}\s*bit|remaster)/;
-function coversRequestedArtist(rel: string, artistName: string): boolean {
+export function coversRequestedArtist(rel: string, artistName: string): boolean {
   const words = normalizeText(artistName).replace(/^the\s+/, "").split(/\s+/).filter(Boolean);
   if (!words.length || words.join("").length < 2) return false;
   const sep = "[^a-z0-9]+";

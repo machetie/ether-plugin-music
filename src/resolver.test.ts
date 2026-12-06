@@ -8248,3 +8248,13 @@ test("the cover phrases do not reject an album whose own title holds them", () =
   const r = preScoreAlbumCandidate({ title: "Billie Holiday - Lady Sings The Blues (2007) FLAC", nzbUrl: "https://x.test/1", indexer: "x" }, album, "flac_preferred");
   assert.equal(r.accepted, true, r.reasons.join(", "));
 });
+
+test("a cover release already in the album record (saved before the cover check) is never served", () => {
+  const { album, item, h, put } = excludeFastHarness(false, "12s");
+  put([
+    verifiedFor(album, "Test Band - Greatest Hits [FLAC]", { all: true }),
+    verifiedFor(album, "Other Singer - 2012 Covers (Other Singer Sings Test Band) - - 01 Hit Song 1 .flac", { all: true, kind: "plugin", score: 90 }),
+  ]);
+  const ids = h.play(item).sources.map((s) => s.id);
+  assert.deepEqual(ids, ["nzb:https://nzb.test/Test Band - Greatest Hits [FLAC]"], h.logs.join("\n"));
+});

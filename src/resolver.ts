@@ -44,6 +44,7 @@ import {
   isConcertExtraOrSamplePath,
   isRejectedConcertVideoRelease,
   isRejectedReleaseForRequest,
+  coversRequestedArtist,
   isVariousArtistsName,
   isWrongVersionRelease,
   fileLeadCollaboration,
@@ -7586,6 +7587,8 @@ export class AlbumResolver {
     const durationSec = Number(hints.durationSec || item.fields?.duration || 0) || undefined;
     const sources: PlayableSource[] = [];
     const hostRef = ignoreHostRefused ? null : this.hostRefusedIds(item);
+    // A record saved before the cover check (or by a path that skipped it) may hold "X Sings <this artist>": never served.
+    const coverOf = String(hints.artistName || item.fields?.artistName || "").trim();
 
     // Whole albums first; then partial releases, a plain file before a member of an archive (a
     // box set's member is the likeliest to be another mix, and the host cannot always measure it).
@@ -7604,6 +7607,7 @@ export class AlbumResolver {
       if (isReleaseExcluded(excluded, rel.releaseId, rel.candidate, i)) continue;
       // The host refused this release for this track as contradicting the answer: removed, not demoted.
       if (hostRef && hostRef.ids.size > 0 && isReleaseExcluded(hostRef.ids, rel.releaseId, rel.candidate, i)) continue;
+      if (coverOf && coversRequestedArtist(String(rel.candidate?.title || ""), coverOf)) continue;
       const trackMap = rel.tracks[item.id];
       if (!trackMap) continue;
 
